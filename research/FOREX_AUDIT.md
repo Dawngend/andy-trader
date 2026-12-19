@@ -17,7 +17,7 @@ This report audits every module in `andy_trader/` for hardcoded crypto, 24/7, 1x
    - `_HORIZON_DELTAS`, `close_price_at` (`tolerance_minutes=90`), `SETTLEMENT_MAX_GRACE` (`timedelta(hours=200)`), and `settle_due_predictions` assume continuous 24/7 wall-clock bars; a call whose grace or resolution spans a scheduled FX close stalls or triggers `"latest price before"` fallback instead of distinguishing scheduled closures from missing in-session bars.
    - `settle_due_predictions` scores only binary `outcome_up = 1 if price > reference_price else 0` from one close price, with no bid/ask fill side and no realized volatility or spread outcomes.
    - `Prediction` only accepts binary `probability_up` in `[0, 1]`.
-4. **What forex needs**: Add bid/ask (or mid + spread) columns, pause `settlement_fallback_grace` across scheduled market closures, settle post-reopen `resolves_at` targets on the first valid quote at/after reopening, and store continuous volatility/spread forecasts and outcomes.
+4. **What forex needs**: Add bid/ask (or mid + spread) columns, pause `settlement_fallback_grace` across scheduled market closures, settle `resolves_at` targets (computed via `market_calendar.resolve_horizon`) on the first valid quote moment at or after `resolves_at`, and store continuous volatility/spread forecasts and outcomes.
 5. **Size**: large
 
 #### 2. `andy_trader/collector.py`
@@ -90,7 +90,7 @@ This report audits every module in `andy_trader/` for hardcoded crypto, 24/7, 1x
    - `predict_once` enforces wall-clock `DEFAULT_MAX_DATA_AGE_MINUTES = 90.0` and sets `resolves_at = now + horizon_delta(horizon)`, which blocks predictions at Sunday open using wall-clock age and schedules resolutions inside weekend closes.
    - `main` defaults to `CRYPTO_INSTRUMENTS = ("BTC-USD", "ETH-USD")` and `CRYPTO_HORIZONS = ("1h", "4h")`.
    - `score_all` delegates overlap thinning to `paper_gate.independent_calls` per `(instrument, horizon)` and sums those per-pair counts into `independent_counts[predictor]` while pooling all instruments into one `CalibrationReport`.
-4. **What forex needs**: Apply the unified market-calendar horizon rule in `predict_once`, measure `data_age_minutes` in open-market time, apply currency-time clustering in `score_all`, and allow scoring/predicting volatility and spread tracks.
+4. **What forex needs**: Apply the unified market-calendar horizon rule in `predict_once`, require an open session with a fresh current-session bid/ask quote (abstaining at reopen until a new quote arrives), apply bounded currency-time weighting in `score_all`, and allow scoring/predicting volatility and spread tracks.
 5. **Size**: medium
 
 #### 10. `andy_trader/features.py`
@@ -182,7 +182,7 @@ This report audits every module in `andy_trader/` for hardcoded crypto, 24/7, 1x
    - Spot-style cash accounting (`cash - notional` for longs, `cash + proceeds` for shorts) instead of margin accounting (`used_margin`, `free_margin`, `margin_level`, unrealized P&L, and stop-out liquidation).
    - `check_bracket` evaluates stops/targets on single `high`/`low` without bid/ask spread (shorts stop out on ask, not mid/bid).
    - `run_paper_cycle` computes 7-day vol using `timedelta(days=7)` assuming 24/7 bars; `paper_trade_once` rejects `data_age_minutes > 90.0` across weekend closes; `portfolio_summary` assumes one shared account currency.
-4. **What forex needs**: Margin-account accounting supporting 10x–100x leverage and margin stop-out, bid/ask fills and bracket checks, daily NY 17:00 swap accrual, pip/ATR brackets, quote-to-account currency conversion, and market-hours checks.
+4. **What forex needs**: Margin-account accounting supporting 10x–100x leverage and margin stop-out, bid/ask fills and bracket checks, daily NY 17:00 swap accrual, pip/ATR brackets, quote-to-account currency conversion, and open-session current-session bid/ask quote validity checks.
 5. **Size**: large
 
 #### 19. `andy_trader/sizing.py`
@@ -210,7 +210,7 @@ This report audits every module in `andy_trader/` for hardcoded crypto, 24/7, 1x
    - `risk_score` scales `data_age_minutes / 60` and `24h / 7d` volatility ratio without excluding weekend closures.
    - `recent_stopouts` filters `reason = 'bracket stop'` exactly, missing `'liquidated'` or prefixed reasons.
    - Ignores bid-ask spread spikes and upcoming news events.
-4. **What forex needs**: Include spread-widening and news-proximity terms in `risk_score`, adjust `data_age_minutes` for market hours, and match all stop/liquidation exit reasons.
+4. **What forex needs**: Include spread-widening and news-proximity terms in `risk_score`, require a fresh current-session quote before opening trades, and match all stop/liquidation exit reasons.
 5. **Size**: small
 
 #### 22. `andy_trader/paper_gate.py`
@@ -220,7 +220,7 @@ This report audits every module in `andy_trader/` for hardcoded crypto, 24/7, 1x
    - `independent_calls` removes time-overlapping calls within one `(predictor, instrument, horizon)` group, and `evaluate_paper_eligibility` / `_judge` checks `MINIMUM_SETTLED_CALLS = 200` per pair. However, `final_check` sums `v.sample_size` across all pairs (`independent = sum(v.sample_size for v in verdicts)`) and `_propose` ranks and selects `wanted` per-pair slots (`ranked[:wanted]`) without grouping pairs that share USD/EUR/JPY legs.
    - `_judge` checks `evaluate_horizon(..., round_trip_bps=DEFAULT_ROUND_TRIP_BPS)` (`30.0` bps crypto spot fees) and ignores forex spread, swap, and non-1:1 stop/target payoffs.
    - Only gates directional binary `crypto_predictions`; has no gate for volatility or spread forecasts.
-4. **What forex needs**: Keep per-pair gating while adding currency-time clustering in `final_check`, `_propose`, and cross-pair deployment checks, use per-instrument spread+swap break-even economics, and add gating for the volatility/spread forecast track.
+4. **What forex needs**: Keep per-pair gating while adding bounded currency-time bucketing/weighting in `final_check`, `_propose`, and cross-pair deployment checks, use per-instrument spread+swap break-even economics, and add gating for the volatility/spread forecast track.
 5. **Size**: large
 
 #### 23. `andy_trader/survival.py`
@@ -374,7 +374,7 @@ This report audits every module in `andy_trader/` for hardcoded crypto, 24/7, 1x
 2. **Verdict**: `parameterize`
 3. **Crypto assumptions**:
    - `collect_crypto_portfolios` sums all `paper_portfolio_state` rows together under `"$"` (`format_money`), mixing PHP-funded probe books with USD books and lacking separate forex/gold/options groupings.
-4. **What forex needs**: Separate or currency-normalize forex, gold, options, and crypto books when rolling up `collect_all_groups`.
+4. **What forex needs**: Separate or currency-normalize verified forex, gold, options, and crypto books (excluding `account_currency IS NULL` unverified rows from normalized totals) when rolling up `collect_all_groups`.
 5. **Size**: small
 
 #### 42. `andy_trader/strategy_manager.py`
@@ -524,17 +524,20 @@ Reconciled across all 56 files in `andy_trader/` plus the 2 root runner modules 
 ## Where New Forex Pieces Plug In
 
 1. **Market calendar and sessions**
-   - **Rule across all paths (UTC-to-NY DST, closures vs. outages, and pre-close horizons)**:
+   - **Rule across all paths (UTC-to-NY DST, bar timestamps, closures vs. outages, and one target rule per horizon)**:
      - *UTC & DST mapping*: Store all timestamps in UTC and convert via `zoneinfo.ZoneInfo("America/New_York")` so the weekly close (`Fri 17:00 America/New_York` to `Sun 17:00 America/New_York`) and daily rollover (`17:00 America/New_York`) automatically track EST (`UTC-5`) vs. EDT (`UTC-4`). Gold's daily break window is venue-dependent and **unclear** until a paper feed is selected (verify in the `collector.py` adapter and encode in `instruments.py`).
-     - *Scheduled closures vs. missing in-session bars*: When `is_open(calendar_id, dt)` is `False`, the market is in a scheduled closure (`collector.collect` skips without writing `degraded=True`; freshness checks in `predict.predict_once`, `portfolio.paper_trade_once`, `order_check.risk_score`, `dashboard._collector_health`, and `run_cycle._venues_with_probe_backoff` measure `trading_age_minutes`; and `store.settlement_fallback_grace` pauses across closed time). When `is_open(calendar_id, dt)` is `True` and a bar is missing or `degraded=1`, it is treated as a real feed outage (`degraded=True`, `maximum_data_age_minutes` abstention, normal refetch grace).
-     - *Pre-close horizon rule (`resolve_horizon(calendar_id, created_at, horizon)`)*:
-       - **Intraday horizons (`1m`, `2m`, `5m`, `1h`, `4h`)**: Must complete without crossing a multi-hour scheduled closure. If `[created_at, created_at + horizon]` enters a scheduled closure, live writers **skip** emitting the call and historical paths **exclude** that `(t, t + horizon)` pair identically.
-       - **Multi-day / `1d` horizons (when permitted to span closures)**: Advance `resolves_at = add_trading_time(calendar_id, created_at, horizon)` (or NY 17:00 trading-day boundaries) so a pre-close call **settles after reopening** on the first valid quote at/after `resolves_at` in `store.close_price_at`; training labels, backtests, replay, economics, and analysis resolve targets by timestamp lookup at `add_trading_time` (never raw `closes[k + step]`) so every component follows one consistent rule.
-   - **Hooks**: New `andy_trader/market_calendar.py` (`is_open`, `add_trading_time`, `trading_age_minutes`, `resolve_horizon`) hooked into:
+     - *Bar timestamp semantics*: Existing `crypto_observations.open_time` marks the **start** of each bar (`store.price_moments` computes `bar_end = bar_open + horizon_delta(interval)`, and existing `collector.py` adapters `fetch_bybit`, `fetch_binance`, `fetch_coinbase`, `fetch_kraken`, and `fetch_coingecko` store bar start times). For new FX/gold venue adapters in `collector.py` (including TradingView FX/gold feeds via `tradingview.py` / `_tradingview_bridge.js`), whether a venue's bar timestamp marks start or end—especially for `1d` daily bars around `17:00 America/New_York`—is **unclear** until the feed is chosen and must be verified and normalized to UTC bar `open_time` (bar start) in the `collector.py` adapter.
+     - *Scheduled closures vs. missing in-session bars vs. quote validity*:
+       - *Outage & health monitoring*: When `is_open(calendar_id, dt)` is `False`, the market is in a scheduled closure (`collector.collect` skips without writing `degraded=True`; `dashboard._collector_health` and `run_cycle._venues_with_probe_backoff` use `trading_age_minutes` so closed hours do not trigger stale/backoff alerts; `store.settlement_fallback_grace` pauses across closed time). When `is_open(calendar_id, dt)` is `True` and a bar is missing or `degraded=1`, it is treated as a real feed outage (`degraded=True`, normal refetch grace).
+       - *Trade & prediction quote validity*: `predict.predict_once`, `portfolio.paper_trade_once`, `order_check.check_order`, and `dry_run_executor.evaluate_intent` must **not** rely on paused `trading_age_minutes` alone (which would let Friday's last quote look 1–2 minutes old right after Sunday reopening). Instead, require ALL of: (1) `is_open(calendar_id, now)` is `True`, (2) the latest non-degraded quote belongs to the **current open session** (`quote_time >= current_session_open(calendar_id, now)`), and (3) valid non-null `bid` and `ask` (`bid > 0`, `ask >= bid`) within `maximum_data_age_minutes` of `now`. At reopen before the first new-session quote arrives, `predict_once` and `paper_trade_once` must **skip/abstain** (`"awaiting first current-session quote after reopen"`).
+     - *One target rule per horizon (`resolve_horizon(calendar_id, created_at, horizon)`)*:
+       - **Intraday horizons (`1m`, `2m`, `5m`, `1h`, `4h`)**: Must complete inside one continuous open session (`[created_at, created_at + delta]` must not enter a scheduled closure). Live writers **skip** emitting calls whose window crosses a close; training, baselines, backtests, replay, economics, and analysis **exclude** any bar whose target would cross a close. Target timestamp is `resolves_at = created_at + delta`, settled in `store.close_price_at` on the first valid quote moment at or after `resolves_at`.
+       - **`1d` prediction horizon**: Use **one** rule everywhere: `resolves_at = add_trading_time(calendar_id, created_at, timedelta(hours=24))` (24 open-market hours, advancing past weekend and daily closures so `resolves_at` always lands inside an open session), settled in `store.close_price_at` on the first valid `1h` quote moment at or after `resolves_at`. Training labels (`model.py`, `training.py`), `backtest.py`, `replay.py`, `economics.py`, and `analysis.py` resolve the `1d` target by timestamp lookup at `add_trading_time(calendar_id, t, timedelta(hours=24))` (never raw `closes[k + step]`). Separately, `1d` daily OHLC bars used by `trend_book._completed_daily_closes` align to `17:00 America/New_York` daily bar closes.
+   - **Hooks**: New `andy_trader/market_calendar.py` (`is_open`, `current_session_open`, `add_trading_time`, `trading_age_minutes`, `resolve_horizon`) hooked into:
      - *Collection & health*: `collector.collect`, `run_cycle._venues_with_probe_backoff`, `run_cycle.main`, `dashboard._collector_health`.
      - *All prediction writers*: `predict.predict_once`, `model.record_live_prediction`, `training.predict_with_promoted_model`, `llm_agent.LlmPredictor._load_batch`.
      - *Training labels, features & baselines*: `model.TorchPredictor.fit`, `training.should_retrain`, `training.run_retrain_window`, `training.run_walk_forward_retraining`, `features.engineer_multimodal_features`, `baselines.base_rate`, `trend_book._completed_daily_closes` / `run_once`.
-     - *Backtest, economics, replay & settlement*: `backtest.run_backtest`, `replay._outcome`, `economics.average_absolute_move_bps`, `analysis.returns`, `store.close_price_at`, `store.settlement_fallback_grace`, `store.settle_due_predictions`.
+     - *Backtest, economics, replay, execution & settlement*: `backtest.run_backtest`, `replay._outcome`, `economics.average_absolute_move_bps`, `analysis.returns`, `portfolio.paper_trade_once`, `order_check.check_order`, `dry_run_executor.evaluate_intent`, `store.close_price_at`, `store.settlement_fallback_grace`, `store.settle_due_predictions`.
    - **Schema change**: Add `calendar_id TEXT NOT NULL DEFAULT '24x7'` on the new `instruments` table (`'fx_ny_close'` for spot FX, `'xau_ny_close'` for gold once the chosen feed's break schedule is verified); optionally record `session_label TEXT` on `crypto_observations`.
 
 2. **Spread and swap cost model**
@@ -543,7 +546,7 @@ Reconciled across all 56 files in `andy_trader/` plus the 2 root runner modules 
 
 3. **Pip and lot sizing**
    - **Hooks**: Replace `sizing.size_fraction`'s 1x cash-fraction output with `sizing.size_position` (called by `portfolio.run_paper_cycle`, `scaling_replay.load_calls`, and `order_intent.new_intent`). Uses `pip_size`, `contract_size`, `lot_step`, `min_lot`, `quote_currency`, stop distance, and live quote-to-account FX conversion rate.
-   - **Schema change**: Add `lots REAL`, `units REAL`, and `account_currency TEXT NOT NULL DEFAULT 'USD'` to `paper_portfolio_state`, `paper_trades`, and `order_intents`.
+   - **Schema change**: Add `lots REAL`, `units REAL`, and nullable `account_currency TEXT` (no blind `'USD'` default on historical rows) to `paper_portfolio_state`, `paper_trades`, `paper_equity_curve`, and `order_intents`. Backfill verified existing books from code metadata (`predictor IN ('probe', 'probe_x10')` -> `'PHP'` per `probe_book.STARTING_CASH_PHP`; `predictor IN ('trend40', 'trend_vote', 'acct500')` -> `'USD'` per `trend_book.py`). Leave any historical book whose funding currency cannot be verified as `account_currency IS NULL` and exclude `NULL`-currency rows from normalized totals in `total_pnl.collect_all_groups` and `portfolio.portfolio_summary` until identified; require explicit `account_currency` on all new writes.
 
 4. **Bid/ask candle storage**
    - **Hooks**: `store.Candle`, `store.record_observations`, `store.close_price_at` (return bid, ask, mid), `collector.py` FX fetchers, `predict.load_closes` (plus new `load_quotes`), `backtest.run_backtest`, and `portfolio.check_bracket` / `portfolio.paper_trade_once`.
@@ -558,8 +561,11 @@ Reconciled across all 56 files in `andy_trader/` plus the 2 root runner modules 
    - **Schema change**: Add `used_margin REAL NOT NULL DEFAULT 0.0`, `free_margin REAL`, `margin_level REAL`, and `stop_out_fraction REAL NOT NULL DEFAULT 0.5` to `paper_portfolio_state` and `paper_equity_curve`.
 
 7. **Options pricing from a volatility forecast (paper only, model-priced)**
-   - **Hooks**: New `andy_trader/fx_options.py` reading the active volatility forecast (`vol_forecast` from the vol track) plus spot/bid-ask/rate differentials to price theoretical European FX options via Garman-Kohlhagen (with modeled vol-spread bid/ask markup), mark open option books to market, and settle intrinsic value at expiry. Surface summary in `total_pnl.collect_all_groups` and `dashboard.build_dashboard_state`.
-   - **Schema change**: Add `paper_option_quotes` (underlying, option_type, strike, expiry_at, model_iv, bid_iv, ask_iv, theoretical_price, bid_price, ask_price, delta, vega, vol_forecast_id, quoted_at) and `paper_option_positions` (book, instrument, option_type, side, strike, expiry_at, contracts, entry_price, entry_iv, opened_at, settled_at, settle_spot, payout, pnl).
+   - **Hooks**: New `andy_trader/fx_options.py` reading the active volatility forecast (`vol_forecast` from the vol track) plus spot bid/ask and domestic/foreign rates to price theoretical European FX options via Garman-Kohlhagen (with modeled vol-spread bid/ask markup), mark open option books to market, and settle intrinsic value at expiry. Surface summary in `total_pnl.collect_all_groups` and `dashboard.build_dashboard_state`.
+   - **Forecast-to-expiry rule & rate source**:
+     - *Forecast-to-expiry*: Price paper options only at tenors matching an active `vol_forecast` horizon (`vol_horizon`, e.g., `1h`, `4h`, `1d`), annualizing `vol_forecast` over open FX trading hours (`252 * 24` hours/year per `market_calendar.py`) so `time_to_expiry_years = open_trading_hours(quoted_at, expiry_at) / (252 * 24)`. Multi-horizon term-structure interpolation across mismatched tenors is **unclear** until the vol track in `model.py`/`training.py` and option tenors in `fx_options.py` are designed.
+     - *Rate source (`r_domestic`, `r_foreign`)*: **Unclear** — no interest-rate or forward-curve fetcher exists in the repository yet; check `signals.py` and the chosen `collector.py` FX feed adapter for central-bank policy rates or forward/swap-implied rate differentials, and store them in `crypto_signals` (or a `rates` table).
+   - **Schema change**: Add `paper_option_quotes` (`underlying`, `option_type`, `strike`, `expiry_at`, `vol_forecast_id`, `vol_horizon`, `spot_bid`, `spot_ask`, `spot_mid`, `r_domestic`, `r_foreign`, `rate_source`, `time_to_expiry_years`, `model_iv`, `bid_iv`, `ask_iv`, `theoretical_price`, `bid_price`, `ask_price`, `delta`, `vega`, `quoted_at`) so every model quote is reproducible from stored inputs, and `paper_option_positions` (`book`, `instrument`, `option_type`, `side`, `strike`, `expiry_at`, `contracts`, `entry_price`, `entry_iv`, `opened_at`, `settled_at`, `settle_spot`, `payout`, `pnl`).
 
 8. **Volatility and spread forecast track**
    - **Hooks**: Add EWMA/Parkinson/rolling-spread baselines in `baselines.py`, regression/quantile predictors in `model.py` and `training.py`, continuous scoring (QLIKE, RMSE, MAE, calibration coverage) in a companion evaluator + `promotion.py`, settlement from realized 1m/1h variance and observed spreads in `store.py`, and eligibility gating in `paper_gate.py`. Output feeds `sizing.py`, `order_check.py`, and `fx_options.py`.
@@ -581,13 +587,16 @@ Reconciled across all 56 files in `andy_trader/` plus the 2 root runner modules 
 
 ### What must change for pairs sharing a currency
 1. **Attach currency legs from the instrument registry**: Every instrument maps to its currency pair set, e.g., `EUR-USD -> {"EUR", "USD"}`, `GBP-USD -> {"GBP", "USD"}`, `USD-JPY -> {"USD", "JPY"}`, `XAU-USD -> {"XAU", "USD"}`.
-2. **Keep per-pair and pooled/cluster evidence distinct**:
-   - Keep `evaluate_paper_eligibility`'s per-`(predictor, instrument, horizon)` `MINIMUM_SETTLED_CALLS = 200` check so a weak pair cannot hide behind a strong one.
-   - Add a predictor-level `effective_independent_calls(rows)` helper that builds **currency-time clusters**: two calls `(inst_a, t0_a..t1_a)` and `(inst_b, t0_b..t1_b)` belong to the same cluster when their windows overlap AND `currencies(inst_a) & currencies(inst_b)` is non-empty (transitively within overlapping windows). Count each connected currency-time cluster as 1 effective independent outcome (or weight concurrent shared-currency calls by $1/k$, or compute $N_{\text{eff}}$ from the empirical residual/return correlation matrix).
-3. **Apply currency-time clustering at the exact aggregation/selection paths**:
-   - `predict.score_all`: Compute `independent_counts[predictor]` via `effective_independent_calls` across all scored rows for `predictor` instead of `sum(len(independent_calls(group)))`.
-   - `paper_gate.final_check`: Report both per-pair `sample_size` sums and currency-clustered `effective_independent` outcomes so shared USD evidence is not miscounted.
-   - `paper_gate._propose` & multi-pair portfolio allocation: Require `wanted` selected pairs to clear cluster-level effective sample size and enforce a per-currency exposure / slot cap (e.g., max concurrent risk per currency leg in `risk.check_and_enforce`) so 5 USD pairs cannot stack `5 * stake_php` on one USD thesis.
+2. **Keep the per-pair gate separate**:
+   - Keep `evaluate_paper_eligibility` / `_judge` strictly per `(predictor, instrument, horizon)` using `independent_calls` and `MINIMUM_SETTLED_CALLS = 200` so a strong pair cannot mask a weak pair.
+3. **Use a bounded (non-transitive) currency-time grouping and weighting rule for BOTH pooled scores and effective counts**:
+   - Do **not** cluster by transitive window overlap (staggered calls across USD pairs would chain an entire session into one cluster). Instead, partition time per horizon into fixed, non-overlapping buckets (`bucket = floor(created_at / horizon_duration)`). Within each `(currency_leg, horizon, bucket)`, count the concurrent instruments containing `currency_leg` (`m_{c, horizon, bucket}`). Give each per-pair non-overlapping call `i` weight `w_i = min_{c in currencies(inst_i)} (1 / m_{c, horizon, bucket})` (so two concurrent USD pairs in the same 1h bucket get weight `0.5` each, five get `0.2` each, and separate buckets never chain together).
+   - `predict.score_all`: Compute `independent_counts[predictor] = sum(w_i)` (bounded effective independent outcomes $N_{\text{eff}}$), AND apply `w_i` to compute a currency-weighted pooled `CalibrationReport` (weighted Brier / Brier skill alongside unweighted per-pair reports) so currencies with more pairs do not dominate the pooled score.
+   - `paper_gate.final_check`: Report both per-pair `sample_size` sums and bounded `effective_independent = sum(w_i)` so shared USD evidence is not miscounted.
+   - `paper_gate._propose`: Require proposed multi-pair deployments to clear `effective_independent` across the selected set instead of treating 5 concurrent USD pairs as 5 independent proofs.
+4. **Distinguish statistical evidence overlap from signed currency exposure**:
+   - Evidence overlap in `paper_gate` and `predict.score_all` is **unsigned** (concurrent calls on `EUR-USD` and `USD-JPY` share the same USD regime regardless of quote convention).
+   - Portfolio risk in `portfolio.py` and `risk.check_and_enforce` tracks **signed net currency exposure** (`+1` base, `-1` quote per unit notional, so long `EUR-USD` + long `USD-JPY` partially offset on USD while long `EUR-USD` + short `USD-JPY` double `-USD` risk) and enforces a signed net exposure cap per currency leg.
 
 ---
 
@@ -603,10 +612,10 @@ Reconciled across all 56 files in `andy_trader/` plus the 2 root runner modules 
    - At 50x–100x leverage, `liquidation_price` (`90 / leverage` = `1.8%` at 50x, `0.9%` at 100x) sits closer than `DEFAULT_STOP_PCT = 2.0%`, causing `_bracket_prices` to raise `PortfolioError` or stops to be skipped by gap liquidations. Meanwhile `execute_paper_trade` subtracts full `notional` from `cash` on longs and adds `proceeds` on shorts instead of tracking posted margin, free margin, and stop-out level.
 
 4. **Shared-currency aggregation and stacked deployment across correlated FX pairs (`predict.py`, `paper_gate.py`, `risk.py`)**
-   - Although `paper_gate._judge` enforces `MINIMUM_SETTLED_CALLS = 200` per single `(predictor, instrument, horizon)` group, `predict.score_all` (`sum(len(independent_calls(group)))`), `paper_gate.final_check` (`sum(v.sample_size)`), and `paper_gate._propose` (`ranked[:wanted]`) aggregate and select across pairs without currency-time clustering, and `risk.check_and_enforce` enforces limits per pair only. Five USD-linked pairs (`EUR-USD`, `GBP-USD`, `AUD-USD`, `USD-JPY`, `XAU-USD`) clearing on the same 200-hour USD regime look like 1,000 independent outcomes in `score_all`/`final_check` and let `_propose` stack `5x` capital on one USD bet.
+   - Although `paper_gate._judge` enforces `MINIMUM_SETTLED_CALLS = 200` per single `(predictor, instrument, horizon)` group, `predict.score_all` (`sum(len(independent_calls(group)))` and unweighted pooled `evaluate`), `paper_gate.final_check` (`sum(v.sample_size)`), and `paper_gate._propose` (`ranked[:wanted]`) aggregate, score, and select across pairs without bounded currency-time weighting, and `risk.check_and_enforce` enforces limits per pair only without signed net currency caps. Five USD-linked pairs (`EUR-USD`, `GBP-USD`, `AUD-USD`, `USD-JPY`, `XAU-USD`) clearing on the same 200-hour USD regime look like 1,000 independent outcomes, overweight USD in pooled scores, and let `_propose` stack `5x` capital on one USD bet.
 
-5. **Crypto-sized signal scaling and UTC-midnight / 90m wall-clock clocks (`baselines.py`, `predict.py`, `risk.py`, `dashboard.py`, `run_cycle.py`)**
-   - `baselines.momentum` (`/ 0.01`) and `make_ema_crossover` (`/ 0.02`) squash normal 1h FX moves (~0.05–0.15%) near `0.50` probability. `predict.predict_once` (`DEFAULT_MAX_DATA_AGE_MINUTES = 90.0`), `dashboard._collector_health`, and `run_cycle._venues_with_probe_backoff` treat weekend closes as stale outages or venue failures, and `risk._day_start_iso` resets daily loss limits at `00:00 UTC` rather than NY `17:00` rollover.
+5. **Crypto-sized signal scaling, UTC-midnight rollover, and 90m wall-clock clocks (`baselines.py`, `predict.py`, `portfolio.py`, `risk.py`, `dashboard.py`, `run_cycle.py`)**
+   - `baselines.momentum` (`/ 0.01`) and `make_ema_crossover` (`/ 0.02`) squash normal 1h FX moves (~0.05–0.15%) near `0.50` probability. `predict.predict_once` (`DEFAULT_MAX_DATA_AGE_MINUTES = 90.0`), `portfolio.paper_trade_once`, `dashboard._collector_health`, and `run_cycle._venues_with_probe_backoff` treat weekend closes as stale outages or venue failures, while pausing the freshness clock alone would let Friday's last quote pass right after Sunday reopening before a new-session quote arrives; and `risk._day_start_iso` resets daily loss limits at `00:00 UTC` rather than NY `17:00` rollover.
 
 ---
 
@@ -635,7 +644,7 @@ Each step below must keep existing crypto behavior unchanged as an acceptance cr
    - *Targeted checks*: `pytest tests/test_economics.py tests/test_analysis.py`.
 
 5. **Sizing, margin portfolio, and intents (`sizing.py`, `portfolio.py`, `order_intent.py`, `dry_run_executor.py`)**
-   - *Change*: Add pip/lot sizing, margin-account mode (`10x–100x` per instrument), swap rollover, bid/ask bracket fills, and lot/leverage fields on intents.
+   - *Change*: Add pip/lot sizing, nullable `account_currency` with verified book backfill (`probe`/`probe_x10` -> `PHP`; `trend40`/`trend_vote`/`acct500` -> `USD`), margin-account mode (`10x–100x` per instrument), swap rollover, bid/ask bracket fills, current-session quote validity checks, and lot/leverage fields on intents.
    - *Acceptance criterion*: `leverage=1.0` 1x crypto cash accounting, existing `<=10x` crypto probe rules, and `bybit_sender` remain unchanged.
    - *Targeted checks*: `pytest tests/test_sizing.py tests/test_portfolio.py tests/test_portfolio_summary.py tests/test_order_intent.py tests/test_dry_run_executor.py tests/test_bybit_sender.py`.
 
@@ -650,11 +659,19 @@ Each step below must keep existing crypto behavior unchanged as an acceptance cr
    - *Targeted checks*: `pytest tests/test_features.py tests/test_baselines.py tests/test_model.py tests/test_training.py tests/test_promotion.py tests/test_demotion.py tests/test_backtest.py`.
 
 8. **Effective independence & paper options (`paper_gate.py`, `fx_options.py`)**
-   - *Change*: Add currency-time clustering to `paper_gate.py` (`final_check`, `_propose`, and cluster-aware multi-pair gating) and `predict.score_all`, and implement Garman-Kohlhagen paper options (`fx_options.py`) driven by the volatility forecast track.
+   - *Change*: Add bounded currency-time bucketing and inverse-multiplicity weighting to `paper_gate.py` (`final_check`, `_propose`, and multi-pair gating) and `predict.score_all` (weighted pooled scores and $N_{\text{eff}}$), and implement Garman-Kohlhagen paper options (`fx_options.py`) driven by the volatility forecast track.
    - *Acceptance criterion*: Single-pair `evaluate_paper_eligibility` counts and non-overlapping `24x7` crypto counts are preserved.
    - *Targeted checks*: `pytest tests/test_paper_gate.py tests/test_paper_gate_final_check.py tests/test_predict.py` plus new `fx_options.py` tests.
 
 9. **Runners, LLM context, P&L rollup & UI (`run_cycle.py`, `predict.py`, `llm_agent.py`, `replay.py`, `trend_book.py`, `probe_book.py`, `total_pnl.py`, `dashboard.py`, `strategy_manager.py`, `strategy_board.py`, `loss_review.py`, `loss_rules.py`)**
-   - *Change*: Wire calendar-aware prediction/replay/retrain loops, forex LLM context, NY-close daily trend bars, currency-normalized P&L totals, and dashboard panels for FX spreads, margin, volatility/spread forecasts, and paper options (keeping `run_fast.py` crypto-only).
+   - *Change*: Wire calendar-aware prediction/replay/retrain loops, forex LLM context, NY-close daily trend bars, currency-normalized P&L totals (excluding `account_currency IS NULL` unverified rows), and dashboard panels for FX spreads, margin, volatility/spread forecasts, and paper options (keeping `run_fast.py` crypto-only).
    - *Acceptance criterion*: Existing crypto `run_cycle`, `run_fast`, `predict`, `dashboard`, and Polymarket reporting behavior remains intact.
-   - *Targeted checks*: `pytest tests/test_run_cycle.py tests/test_run_fast.py tests/test_llm_agent.py tests/test_replay.py tests/test_trend_book.py tests/test_probe_book.py tests/test_total_pnl.py tests/test_dashboard.py tests/test_strategy_manager.py tests/test_strategy_board.py tests/test_loss_review.py tests/test_loss_rules.py`.
+   - *Targeted checks*: `pytest tests/test_predict.py tests/test_run_cycle.py tests/test_run_fast.py tests/test_llm_agent.py tests/test_replay.py tests/test_trend_book.py tests/test_probe_book.py tests/test_total_pnl.py tests/test_dashboard.py tests/test_strategy_manager.py tests/test_strategy_board.py tests/test_loss_review.py tests/test_loss_rules.py`.
+
+---
+
+## Verification Scope Note
+
+- **Report-length check**: `len(pathlib.Path('research/FOREX_AUDIT.md').read_text(encoding='utf-8')) > 3000` verifies only that the report file exists and meets the minimum character threshold.
+- **Source verification**: All cited file paths, function/constant names, SQLite table/column names, and existing behaviors were verified directly against `andy_trader/`, `run_cycle.py`, `run_fast.py`, and `tests/`.
+- **Repo-policy review**: No `AGENTS.md` file exists in the repository root.
