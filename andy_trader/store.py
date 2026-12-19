@@ -11,6 +11,7 @@ import sqlite3
 from typing import Collection, Iterable, Mapping, Sequence
 
 from andy_trader.env import REPO_ROOT
+from andy_trader.instruments import INSTRUMENTS
 
 DEFAULT_DB_FILENAME = "crypto_observations.db"
 BUSY_TIMEOUT_SECONDS = 30
@@ -156,7 +157,7 @@ def connect(database_path: Path) -> sqlite3.Connection:
 
 
 def initialize_database(connection: sqlite3.Connection) -> None:
-    """Create the append-only observation and prediction tables."""
+    """Create the store tables and seed instrument metadata."""
 
     connection.execute(
         """
@@ -269,6 +270,51 @@ def initialize_database(connection: sqlite3.Connection) -> None:
             "ALTER TABLE complete_set_observations ADD COLUMN net_mispriced INTEGER "
             "CHECK (net_mispriced IN (0, 1) OR net_mispriced IS NULL)"
         )
+
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS instruments (
+            instrument TEXT PRIMARY KEY,
+            asset_class TEXT NOT NULL,
+            base_currency TEXT NOT NULL,
+            quote_currency TEXT NOT NULL,
+            calendar_id TEXT NOT NULL DEFAULT '24x7',
+            pip_size REAL,
+            contract_size REAL,
+            lot_step REAL,
+            min_lot REAL,
+            max_leverage REAL,
+            venue_symbols_json TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1
+        )
+        """
+    )
+    seeded = {row[0] for row in connection.execute("SELECT instrument FROM instruments")}
+    missing = [row for row in INSTRUMENTS if row.instrument not in seeded]
+    if not missing:
+        return
+
+    # Persist the seed on connect without committing a caller's transaction.
+    commit_seed = not connection.in_transaction
+    connection.executemany(
+        """
+        INSERT OR IGNORE INTO instruments (
+            instrument, asset_class, base_currency, quote_currency, calendar_id,
+            pip_size, contract_size, lot_step, min_lot, max_leverage, venue_symbols_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            (
+                row.instrument, row.asset_class, row.base_currency, row.quote_currency,
+                row.calendar_id, row.pip_size, row.contract_size, row.lot_step,
+                row.min_lot, row.max_leverage, json.dumps(row.venue_symbols),
+            )
+            for row in missing
+        ),
+    )
+    if commit_seed:
+        connection.commit()
 
 
 def record_observations(
