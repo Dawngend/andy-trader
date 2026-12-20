@@ -377,21 +377,38 @@ def default_calendar_check(instrument: str, now: datetime, latest_close_date: da
     return latest_close_date >= _latest_trading_day(now)
 
 
-def _conversion_rates(instrument: str, close: float, account_currency: str, config: Mapping):
+class _Refusal(Exception):
+    def __init__(self, action: str, reason: str):
+        super().__init__(reason)
+        self.action = action
+        self.reason = reason
+
+
+def _conversion_rates(instrument: str, close: float, account_currency: str, config: Mapping) -> tuple[float, float]:
     try:
         info = get_instrument(instrument)
     except KeyError as exc:
-        return None, str(exc)
+        raise ValueError(str(exc)) from exc
     raw = config["quote_to_account_rate"].get(instrument)
     if raw is None:
-        return None, f"missing quote_to_account_rate for {instrument}"
+        raise ValueError(f"missing quote_to_account_rate for {instrument}")
     if raw == "inverse_close":
         if info.base_currency != account_currency or info.quote_currency == account_currency:
-            return None, f"cannot use inverse_close for {instrument} in {account_currency} account"
-        return (1.0 / close, 1.0), None
+            raise ValueError(f"cannot use inverse_close for {instrument} in {account_currency} account")
+        return 1.0 / close, 1.0
     q2a = float(raw)
     b2a = 1.0 if info.base_currency == account_currency else close * q2a
-    return (q2a, b2a), None
+    return q2a, b2a
+
+
+def _build_quote(instrument: str, close: float, config: Mapping) -> tuple[tuple[float, float, float], float, float]:
+    if instrument not in config["assumed_half_spread_bps"]:
+        raise ValueError(f"missing assumed_half_spread_bps for {instrument}")
+    q2a, b2a = _conversion_rates(instrument, close, config["account_currency"], config)
+    half = float(config["assumed_half_spread_bps"][instrument])
+    bid = close * (1.0 - half / 10_000)
+    ask = close * (1.0 + half / 10_000)
+    return (bid, ask, q2a), half, b2a
 
 
 def _load_quotes(connection, instruments, config: Mapping):
@@ -409,27 +426,24 @@ def _load_quotes(connection, instruments, config: Mapping):
     newest_date = max((day for day, _ in latest.values()), default=None)
     quotes = {}
     market = {}
+    last_quotes = {}
     for instrument, (close_date, close) in latest.items():
-        if newest_date is not None and (newest_date - close_date).days > _MAX_STALE_DAYS:
+        is_stale = newest_date is not None and (newest_date - close_date).days > _MAX_STALE_DAYS
+        try:
+            quote, half, b2a = _build_quote(instrument, close, config)
+        except ValueError as exc:
+            skipped[instrument] = str(exc)
+            continue
+        if is_stale:
             skipped[instrument] = (
                 f"stale daily close {close_date.isoformat()} is more than "
                 f"{_MAX_STALE_DAYS} calendar days behind {newest_date.isoformat()}"
             )
+            last_quotes[instrument] = quote
             continue
-        if instrument not in config["assumed_half_spread_bps"]:
-            skipped[instrument] = f"missing assumed_half_spread_bps for {instrument}"
-            continue
-        rates, error = _conversion_rates(instrument, close, config["account_currency"], config)
-        if error is not None:
-            skipped[instrument] = error
-            continue
-        half = float(config["assumed_half_spread_bps"][instrument])
-        q2a, b2a = rates
-        bid = close * (1.0 - half / 10_000)
-        ask = close * (1.0 + half / 10_000)
-        quotes[instrument] = (bid, ask, q2a)
-        market[instrument] = (close_date, close, half, q2a, b2a)
-    return quotes, market, skipped
+        quotes[instrument] = quote
+        market[instrument] = (close_date, close, half, quote[2], b2a)
+    return quotes, market, skipped, last_quotes
 
 
 def _latest_signal(connection, label: str, instrument: str) -> int | None:
@@ -490,80 +504,74 @@ def _log(connection, book_id: str, as_of: str, slot: str | None, action: str, re
 
 
 def _size_position(connection, book: Mapping, spec, side: str, close: float, fill: float,
-                   equity: float, q2a: float, b2a: float):
+                   equity: float, q2a: float, b2a: float) -> tuple[float, float | None, float | None]:
     leverage = float(book["leverage"])
     if book["mode"] == "flat":
         try:
             lots = lots_for_flat_margin(spec, float(book["margin_budget_per_slot"]), leverage, close, b2a)
         except ValueError as exc:
-            return None, None, None, str(exc)
+            raise _Refusal("refused", str(exc)) from exc
         if lots == 0.0:
-            return None, None, None, "below minimum lot"
-        return lots, None, None, None
+            raise _Refusal("refused", "below minimum lot")
+        return lots, None, None
 
     variance = _latest_ewma_variance(connection, spec.instrument)
     if variance is None:
-        return None, None, None, f"no ewma(0.97) volatility forecast for {spec.instrument}"
+        raise _Refusal("refused", f"no ewma(0.97) volatility forecast for {spec.instrument}")
     if equity <= 0:
-        return None, None, None, "non-positive equity"
+        raise _Refusal("refused", "non-positive equity")
     daily_vol = sqrt(variance) * close
     stop_dist = float(book["stop_vol_multiple"]) * daily_vol
     target_dist = float(book["target_vol_multiple"]) * daily_vol
-    if side == "long":
-        stop_price = fill - stop_dist
-        target_price = fill + target_dist
-    else:
-        stop_price = fill + stop_dist
-        target_price = fill - target_dist
+    stop_price = fill - stop_dist if side == "long" else fill + stop_dist
+    target_price = fill + target_dist if side == "long" else fill - target_dist
     if stop_price <= 0 or target_price <= 0:
-        return None, None, None, "non-positive stop or target price"
+        raise _Refusal("refused", "non-positive stop or target price")
     try:
         lots = lots_for_risk(spec, equity, float(book["risk_fraction"]), stop_dist, q2a)
     except ValueError as exc:
-        return None, None, None, str(exc)
+        raise _Refusal("refused", str(exc)) from exc
     if lots == 0.0:
-        return None, None, None, "below minimum lot"
-    return lots, stop_price, target_price, None
+        raise _Refusal("refused", "below minimum lot")
+    return lots, stop_price, target_price
 
 
-def _try_open(connection, book: Mapping, account: MarginAccount, meta: dict, config: Mapping,
-              now: datetime, slot: str, label: str, instrument: str, side: str,
-              market_row, quotes: Mapping, calendar_check):
+def _open_slot(connection, book: Mapping, account: MarginAccount, meta: dict, config: Mapping,
+               now: datetime, slot: str, label: str, instrument: str, side: str,
+               market_row, quotes: Mapping, mark_quotes: Mapping, calendar_check) -> str:
     close_date, close, half, q2a, b2a = market_row
     if not calendar_check(instrument, now, close_date):
-        return "blocked", "market calendar closed"
+        raise _Refusal("blocked", "market calendar closed")
     if fx_calendar.instrument_blackout(
         connection, instrument, now,
         minutes_before=config["blackout_minutes_before"],
         minutes_after=config["blackout_minutes_after"],
         min_impact=config["blackout_min_impact"],
     ):
-        return "blocked", "news blackout"
+        raise _Refusal("blocked", "news blackout")
     breached = _exposure_breaches(account, instrument, side, float(config["exposure_cap_units"]))
     if breached:
-        return "blocked", f"exposure cap exceeded for {', '.join(sorted(breached))}"
+        raise _Refusal("blocked", f"exposure cap exceeded for {', '.join(sorted(breached))}")
     if _swap_rates(config, instrument) is None:
-        return "refused", f"missing swap rate for {instrument}"
+        raise _Refusal("refused", f"missing swap rate for {instrument}")
     try:
         spec = spec_from_registry(instrument)
     except (KeyError, ValueError) as exc:
-        return "refused", str(exc)
+        raise _Refusal("refused", str(exc)) from exc
 
     bid, ask, _ = quotes[instrument]
     fill = ask if side == "long" else bid
-    lots, stop_price, target_price, error = _size_position(
-        connection, book, spec, side, close, fill, account.equity(quotes), q2a, b2a,
+    lots, stop_price, target_price = _size_position(
+        connection, book, spec, side, close, fill, account.equity(mark_quotes), q2a, b2a,
     )
-    if error is not None:
-        return "refused", error
     try:
         pos = account.open_position(
             spec, side, lots, bid, ask, float(book["leverage"]), now,
             stop_price=stop_price, target_price=target_price,
-            base_to_account_rate=b2a, quote_to_account_rate=q2a, prices=quotes,
+            base_to_account_rate=b2a, quote_to_account_rate=q2a, prices=mark_quotes,
         )
     except ValueError as exc:
-        return "refused", str(exc)
+        raise _Refusal("refused", str(exc)) from exc
     meta[pos.id] = {
         "db_id": None,
         "slot": slot,
@@ -571,86 +579,157 @@ def _try_open(connection, book: Mapping, account: MarginAccount, meta: dict, con
         "saved_swap": 0.0,
         "saved_charged_through": pos.charged_through,
     }
-    return "open", f"opened {side} {lots:g} lots at {pos.entry_price:g} (assumed half spread {half:g} bps)"
+    return f"opened {side} {lots:g} lots at {pos.entry_price:g} (assumed half spread {half:g} bps)"
 
 
-def _run_book_cycle(connection, book: Mapping, config: Mapping, now: datetime, eligible,
-                    instruments, quotes: Mapping, market: Mapping, skipped: Mapping, calendar_check):
-    book_id = book["id"]
-    as_of = now.isoformat()
-    counts: Counter = Counter()
-    account, meta = _load_book(connection, book_id, config)
-    triple_day = config.get("triple_swap_weekday")
-
+def _charge_swaps(connection, book_id: str, as_of: str, account: MarginAccount,
+                  meta: Mapping, config: Mapping, now: datetime, counts: Counter) -> None:
     for pos in list(account.positions):
         rates = _swap_rates(config, pos.instrument)
-        if rates is not None:
-            account.charge_swap(pos.id, rates[0], rates[1], now, triple_swap_weekday=triple_day)
+        if rates is None:
+            _log(
+                connection, book_id, as_of, meta[pos.id]["slot"], "refused",
+                f"missing swap rate for {pos.instrument}; swap not charged", counts,
+            )
+            continue
+        account.charge_swap(pos.id, rates[0], rates[1], now)
 
-    missing_open = [pos for pos in account.positions if pos.instrument not in quotes]
-    if missing_open:
-        for pos in missing_open:
-            reason = skipped.get(pos.instrument, f"missing quote for {pos.instrument}")
-            _log(connection, book_id, as_of, meta[pos.id]["slot"], "refused", reason, counts)
-        save_account(connection, book_id, account, now, meta=meta, spreads=config["assumed_half_spread_bps"])
-        return {
-            "book_id": book_id,
-            "balance": account.balance,
-            "equity": None,
-            "used_margin": account.used_margin(),
-            "margin_level": None,
-            "open_positions": len(account.positions),
-            "log_counts": dict(counts),
-        }
 
+def _build_mark_quotes(connection, book_id: str, as_of: str, account: MarginAccount,
+                       meta: Mapping, quotes: Mapping, skipped: Mapping,
+                       last_quotes: Mapping, counts: Counter) -> tuple[dict, set[str]]:
+    mark_quotes = dict(quotes)
+    unquoted_slots = set()
+    for pos in account.positions:
+        if pos.instrument in quotes:
+            continue
+        slot = meta[pos.id]["slot"]
+        unquoted_slots.add(slot)
+        reason = skipped.get(pos.instrument, f"missing quote for {pos.instrument}")
+        if pos.instrument in last_quotes:
+            mark_quotes[pos.instrument] = last_quotes[pos.instrument]
+            _log(connection, book_id, as_of, slot, "refused", f"{reason}; marked at last stored quote", counts)
+        else:
+            mark_quotes.setdefault(pos.instrument, (pos.entry_price, pos.entry_price, 1.0))
+            _log(connection, book_id, as_of, slot, "refused", reason, counts)
+            _log(
+                connection, book_id, as_of, slot, "blocked",
+                f"no usable quote for {pos.instrument}; equity marked at entry price", counts,
+            )
+    return mark_quotes, unquoted_slots
+
+
+def _bracket_reason(pos: Position, mark: float) -> str | None:
+    is_long = pos.side == "long"
+    if pos.stop_price is not None and (mark <= pos.stop_price if is_long else mark >= pos.stop_price):
+        return "stop"
+    if pos.target_price is not None and (mark >= pos.target_price if is_long else mark <= pos.target_price):
+        return "target"
+    return None
+
+
+def _position_unrealized(pos: Position, quote: tuple[float, float, float]) -> float:
+    bid, ask, q2a = quote
+    mark = bid if pos.side == "long" else ask
+    pnl = (mark - pos.entry_price) * pos.lots * pos.contract_size * q2a
+    return pnl if pos.side == "long" else -pnl
+
+
+def _run_exits(connection, book_id: str, as_of: str, account: MarginAccount, meta: Mapping,
+               quotes: Mapping, mark_quotes: Mapping, now: datetime, counts: Counter) -> set[str]:
     exited_slots = set()
-    for trade in account.check_exits(quotes, now):
+    if all(pos.instrument in quotes for pos in account.positions):
+        for trade in account.check_exits(quotes, now):
+            slot = meta[trade.position.id]["slot"]
+            exited_slots.add(slot)
+            _log(connection, book_id, as_of, slot, "close", trade.exit_reason, counts)
+        return exited_slots
+
+    for pos in list(account.positions):
+        if pos.instrument not in quotes:
+            continue
+        bid, ask, q2a = quotes[pos.instrument]
+        mark = bid if pos.side == "long" else ask
+        reason = _bracket_reason(pos, mark)
+        if reason is not None:
+            trade = account.close_position(pos.id, bid, ask, now, q2a, reason=reason)
+            slot = meta[trade.position.id]["slot"]
+            exited_slots.add(slot)
+            _log(connection, book_id, as_of, slot, "close", trade.exit_reason, counts)
+
+    while (level := account.margin_level(mark_quotes)) is not None and level <= account.stop_out_fraction:
+        quoted = [pos for pos in account.positions if pos.instrument in quotes]
+        if not quoted:
+            _log(
+                connection, book_id, as_of, "", "blocked",
+                "stop-out triggered but remaining open positions have no usable quote", counts,
+            )
+            break
+        worst = min(quoted, key=lambda pos: _position_unrealized(pos, quotes[pos.instrument]))
+        bid, ask, q2a = quotes[worst.instrument]
+        trade = account.close_position(worst.id, bid, ask, now, q2a, reason="stop_out")
         slot = meta[trade.position.id]["slot"]
         exited_slots.add(slot)
         _log(connection, book_id, as_of, slot, "close", trade.exit_reason, counts)
+    return exited_slots
 
-    if not eligible:
-        _log(connection, book_id, as_of, "", "blocked", "no eligible label", counts)
-    else:
-        for label in eligible:
-            for instrument in instruments:
-                slot = f"{label}|{instrument}"
-                if slot in exited_slots:
-                    continue
-                if instrument in skipped:
-                    _log(connection, book_id, as_of, slot, "refused", skipped[instrument], counts)
-                    continue
-                signal = _latest_signal(connection, label, instrument)
-                open_pos = next((p for p in account.positions if meta[p.id]["slot"] == slot), None)
-                if signal is None:
-                    action = "hold" if open_pos is not None else "refused"
-                    _log(connection, book_id, as_of, slot, action, "no signal logged", counts)
-                    continue
-                desired = "long" if signal > 0 else "short" if signal < 0 else "flat"
-                if open_pos is not None:
-                    if desired == open_pos.side:
-                        _log(connection, book_id, as_of, slot, "hold", f"already {open_pos.side}", counts)
-                        continue
-                    bid, ask, q2a = quotes[instrument]
-                    account.close_position(open_pos.id, bid, ask, now, q2a, reason="manual")
-                    reason = "signal flat" if desired == "flat" else "signal reversed"
-                    _log(connection, book_id, as_of, slot, "close", reason, counts)
-                    if desired == "flat":
-                        continue
-                elif desired == "flat":
-                    _log(connection, book_id, as_of, slot, "hold", "signal flat", counts)
-                    continue
 
-                action, reason = _try_open(
-                    connection, book, account, meta, config, now, slot, label, instrument,
-                    desired, market[instrument], quotes, calendar_check,
-                )
-                _log(connection, book_id, as_of, slot, action, reason, counts)
+def _process_slot(connection, book: Mapping, account: MarginAccount, meta: dict, config: Mapping,
+                  now: datetime, as_of: str, slot: str, label: str, instrument: str,
+                  quotes: Mapping, mark_quotes: Mapping, market: Mapping, skipped: Mapping,
+                  calendar_check, counts: Counter) -> None:
+    book_id = book["id"]
+    if instrument in skipped:
+        _log(connection, book_id, as_of, slot, "refused", skipped[instrument], counts)
+        return
+    signal = _latest_signal(connection, label, instrument)
+    open_pos = next((pos for pos in account.positions if meta[pos.id]["slot"] == slot), None)
+    if signal is None:
+        action = "hold" if open_pos is not None else "refused"
+        _log(connection, book_id, as_of, slot, action, "no signal logged", counts)
+        return
+    desired = "long" if signal > 0 else "short" if signal < 0 else "flat"
+    if open_pos is not None:
+        if desired == open_pos.side:
+            _log(connection, book_id, as_of, slot, "hold", f"already {open_pos.side}", counts)
+            return
+        bid, ask, q2a = quotes[instrument]
+        account.close_position(open_pos.id, bid, ask, now, q2a, reason="manual")
+        reason = "signal flat" if desired == "flat" else "signal reversed"
+        _log(connection, book_id, as_of, slot, "close", reason, counts)
+        if desired == "flat":
+            return
+    elif desired == "flat":
+        _log(connection, book_id, as_of, slot, "hold", "signal flat", counts)
+        return
 
-    equity = account.equity(quotes)
+    try:
+        detail = _open_slot(
+            connection, book, account, meta, config, now, slot, label, instrument,
+            desired, market[instrument], quotes, mark_quotes, calendar_check,
+        )
+    except _Refusal as refusal:
+        _log(connection, book_id, as_of, slot, refusal.action, refusal.reason, counts)
+        return
+    _log(connection, book_id, as_of, slot, "open", detail, counts)
+
+
+def _log_unmanaged_holds(connection, book_id: str, as_of: str, account: MarginAccount,
+                         meta: Mapping, eligible, handled_slots: set[str], counts: Counter) -> None:
+    eligible_set = set(eligible)
+    for pos in account.positions:
+        info = meta[pos.id]
+        if info["slot"] in handled_slots:
+            continue
+        reason = "label not eligible" if info["label"] not in eligible_set else "instrument not in cycle list"
+        _log(connection, book_id, as_of, info["slot"], "hold", reason, counts)
+
+
+def _record_equity(connection, book_id: str, as_of: str, account: MarginAccount,
+                   mark_quotes: Mapping, counts: Counter) -> dict:
+    equity = account.equity(mark_quotes)
     used_margin = account.used_margin()
-    margin_level = account.margin_level(quotes)
-    save_account(connection, book_id, account, now, meta=meta, spreads=config["assumed_half_spread_bps"])
+    margin_level = account.margin_level(mark_quotes)
     connection.execute(
         """
         INSERT INTO fx_book_equity (book_id, as_of, balance, equity, used_margin, margin_level)
@@ -669,6 +748,42 @@ def _run_book_cycle(connection, book: Mapping, config: Mapping, now: datetime, e
     }
 
 
+def _run_book_cycle(connection, book: Mapping, config: Mapping, now: datetime, eligible,
+                    instruments, quotes: Mapping, market: Mapping, skipped: Mapping,
+                    last_quotes: Mapping, calendar_check):
+    book_id = book["id"]
+    as_of = now.isoformat()
+    counts: Counter = Counter()
+    account, meta = _load_book(connection, book_id, config)
+
+    _charge_swaps(connection, book_id, as_of, account, meta, config, now, counts)
+    mark_quotes, unquoted_slots = _build_mark_quotes(
+        connection, book_id, as_of, account, meta, quotes, skipped, last_quotes, counts,
+    )
+    exited_slots = _run_exits(
+        connection, book_id, as_of, account, meta, quotes, mark_quotes, now, counts,
+    )
+    handled_slots = exited_slots | unquoted_slots
+
+    if not eligible:
+        _log(connection, book_id, as_of, "", "blocked", "no eligible label", counts)
+    else:
+        for label in eligible:
+            for instrument in instruments:
+                slot = f"{label}|{instrument}"
+                if slot in handled_slots:
+                    continue
+                handled_slots.add(slot)
+                _process_slot(
+                    connection, book, account, meta, config, now, as_of, slot, label,
+                    instrument, quotes, mark_quotes, market, skipped, calendar_check, counts,
+                )
+
+    _log_unmanaged_holds(connection, book_id, as_of, account, meta, eligible, handled_slots, counts)
+    save_account(connection, book_id, account, now, meta=meta, spreads=config["assumed_half_spread_bps"])
+    return _record_equity(connection, book_id, as_of, account, mark_quotes, counts)
+
+
 def run_cycle(connection, config: Mapping, now: datetime, eligible, *,
               instruments, calendar_check=default_calendar_check) -> dict[str, dict]:
     validate_config(config)
@@ -683,12 +798,12 @@ def run_cycle(connection, config: Mapping, now: datetime, eligible, *,
             )
         ]
         all_instruments = list(dict.fromkeys([*requested, *open_instruments]))
-        quotes, market, skipped = _load_quotes(connection, all_instruments, config)
+        quotes, market, skipped, last_quotes = _load_quotes(connection, all_instruments, config)
         summaries = {}
         for book in config["books"]:
             summaries[book["id"]] = _run_book_cycle(
                 connection, book, config, now, eligible_labels, requested,
-                quotes, market, skipped, calendar_check,
+                quotes, market, skipped, last_quotes, calendar_check,
             )
     return summaries
 

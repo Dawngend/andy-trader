@@ -17,8 +17,12 @@ DAY2 = date(2026, 1, 6)  # Tuesday
 DAY3 = date(2026, 1, 7)  # Wednesday
 DAY4 = date(2026, 1, 8)  # Thursday
 LABEL = "fake_eligible(window=20)"
-ALWAYS_OPEN = lambda instrument, now, close_date: True
-ALWAYS_CLOSED = lambda instrument, now, close_date: False
+def always_open(instrument: str, now: datetime, close_date: date) -> bool:
+    return True
+
+
+def always_closed(instrument: str, now: datetime, close_date: date) -> bool:
+    return False
 
 
 def at_utc(day: date, hour: int = 18, minute: int = 0) -> datetime:
@@ -179,7 +183,7 @@ def test_empty_eligible_opens_nothing_logs_blocked_and_writes_equity(db):
          "stop_vol_multiple": 2.0, "target_vol_multiple": 4.0},
     ])
 
-    fx_book.run_cycle(db, cfg, at_utc(DAY1), [], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [], instruments=["EUR-USD"], calendar_check=always_open)
 
     assert db.execute("SELECT COUNT(*) FROM fx_book_positions").fetchone()[0] == 0
     equity_rows = db.execute(
@@ -204,7 +208,7 @@ def test_flat_mode_opens_at_ask_hand_calculated_and_holds_on_repeat(db):
     record_close(db, "EUR-USD", DAY1, close)
     insert_signal(db, "EUR-USD", LABEL, DAY1, 1, close)
 
-    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     # Notional target = 1000 * 10 = $10,000; 1 lot = 100,000 EUR = $125,000 -> 10,000 / 125,000 = 0.08 lots.
     expected_lots = 0.08
@@ -230,7 +234,7 @@ def test_flat_mode_opens_at_ask_hand_calculated_and_holds_on_repeat(db):
     assert [tuple(r) for r in logs] == [("open", f"{LABEL}|EUR-USD")]
 
     # Running again the same day holds and does not open a second position.
-    fx_book.run_cycle(db, cfg, at_utc(DAY1, 19), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1, 19), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
     assert db.execute("SELECT COUNT(*) FROM fx_book_positions").fetchone()[0] == 1
     actions = [r[0] for r in db.execute("SELECT action FROM fx_book_log ORDER BY id")]
     assert actions == ["open", "hold"]
@@ -250,7 +254,7 @@ def test_shared_mode_sizes_from_volatility_forecast_and_refuses_when_missing(db)
     insert_signal(db, "EUR-USD", LABEL, DAY1, 1, close)
 
     # No volatility forecast stored yet -> refused.
-    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
     assert db.execute("SELECT COUNT(*) FROM fx_book_positions").fetchone()[0] == 0
     action, reason = db.execute("SELECT action, reason FROM fx_book_log").fetchone()
     assert action == "refused" and "volatility forecast" in reason
@@ -259,7 +263,7 @@ def test_shared_mode_sizes_from_volatility_forecast_and_refuses_when_missing(db)
     # Risk budget = 10,000 * 0.01 = $100; loss per lot = 0.02 * 100,000 * 1.0 = $2,000 -> 0.05 lots.
     variance = 0.0001
     insert_vol_forecast(db, "EUR-USD", DAY1, variance, close)
-    fx_book.run_cycle(db, cfg, at_utc(DAY1, 19), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1, 19), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     expected_stop_dist = 2.0 * sqrt(variance) * close
     expected_lots = lots_for_risk(spec_from_registry("EUR-USD"), 10_000.0, 0.01, expected_stop_dist, 1.0)
@@ -284,12 +288,12 @@ def test_flip_long_to_flat_closes_at_bid_with_spread_and_writes_trade(db):
     )
     record_close(db, "EUR-USD", DAY1, 1.0)
     insert_signal(db, "EUR-USD", LABEL, DAY1, 1, 1.0)
-    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     # Next day close rises to 1.02 and signal flips to flat.
     record_close(db, "EUR-USD", DAY2, 1.02)
     insert_signal(db, "EUR-USD", LABEL, DAY2, 0, 1.02)
-    fx_book.run_cycle(db, cfg, at_utc(DAY2), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY2), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     # 0.10 lots (10,000 EUR): entry ask = 1.001, exit bid = 1.02 * 0.999 = 1.01898.
     entry_ask = 1.0 * (1 + half_bps / 10_000)
@@ -330,11 +334,11 @@ def test_gap_hits_stop_at_real_quote_and_100x_book_stops_out(db):
     # daily_vol = 0.01 -> stop_price = 0.99; lots_for_risk = 50 / 1000 = 0.05 lots.
     # flat_x100: margin = 1000, leverage = 100 -> 1.0 lot ($100,000 notional).
     insert_vol_forecast(db, "EUR-USD", DAY1, 0.0001, 1.0)
-    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     # Gap down to 0.985 (past 0.99 stop, and loss for 100x 1.0 lot = -$1,500 -> equity = -$500 <= 50% of $1,000).
     record_close(db, "EUR-USD", DAY2, 0.985)
-    fx_book.run_cycle(db, cfg, at_utc(DAY2), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY2), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     trades = {
         row[0]: row[1:]
@@ -371,7 +375,7 @@ def test_swap_accrues_over_weekday_rollovers_and_missing_rate_blocks_open_only(d
     # Monday 18:00 UTC (13:00 NY, before Monday 17:00 NY = 22:00 UTC rollover).
     fx_book.run_cycle(
         db, cfg, at_utc(DAY1, 18), [LABEL],
-        instruments=["EUR-USD", "GBP-USD"], calendar_check=ALWAYS_OPEN,
+        instruments=["EUR-USD", "GBP-USD"], calendar_check=always_open,
     )
     # EUR-USD opened (0.10 lots = $10,000 notional); GBP-USD refused for missing swap rate.
     open_instruments = [r[0] for r in db.execute("SELECT instrument FROM fx_book_positions WHERE closed = 0")]
@@ -386,7 +390,7 @@ def test_swap_accrues_over_weekday_rollovers_and_missing_rate_blocks_open_only(d
     record_close(db, "GBP-USD", DAY3, 1.25)
     fx_book.run_cycle(
         db, cfg, at_utc(DAY3, 23), [LABEL],
-        instruments=["EUR-USD", "GBP-USD"], calendar_check=ALWAYS_OPEN,
+        instruments=["EUR-USD", "GBP-USD"], calendar_check=always_open,
     )
     expected_swap = 0.10 * 100_000 * 1.0 * 2.0 * 3 / 10_000  # $6.00
     accrued_swap, charged_through = db.execute(
@@ -403,9 +407,15 @@ def test_swap_accrues_over_weekday_rollovers_and_missing_rate_blocks_open_only(d
     )
     fx_book.run_cycle(
         db, cfg_no_swap, at_utc(DAY4, 23), [LABEL],
-        instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN,
+        instruments=["EUR-USD"], calendar_check=always_open,
     )
     assert db.execute("SELECT COUNT(*) FROM fx_book_positions WHERE closed = 0").fetchone()[0] == 1
+    day4_logs = db.execute(
+        "SELECT action, reason FROM fx_book_log WHERE as_of = ? ORDER BY id",
+        (at_utc(DAY4, 23).isoformat(),),
+    ).fetchall()
+    assert any(action == "refused" and "swap not charged" in reason for action, reason in day4_logs)
+    assert any(action == "hold" for action, _ in day4_logs)
 
 
 def test_blackout_exposure_cap_and_gold_unknown_spec(db):
@@ -431,7 +441,7 @@ def test_blackout_exposure_cap_and_gold_unknown_spec(db):
     fx_book.run_cycle(
         db, cfg, now, [LABEL],
         instruments=["EUR-USD", "USD-JPY", "USD-CAD", "XAU-USD"],
-        calendar_check=ALWAYS_OPEN,
+        calendar_check=always_open,
     )
 
     logs = {
@@ -468,14 +478,14 @@ def test_account_reproducible_from_tables(db):
 
     fx_book.run_cycle(
         db, cfg, at_utc(DAY1, 18), [LABEL],
-        instruments=["EUR-USD", "USD-JPY"], calendar_check=ALWAYS_OPEN,
+        instruments=["EUR-USD", "USD-JPY"], calendar_check=always_open,
     )
     # Advance to DAY2 with moved prices and swap rollover.
     record_close(db, "EUR-USD", DAY2, 1.11)
     record_close(db, "USD-JPY", DAY2, 148.0)
     summaries = fx_book.run_cycle(
         db, cfg, at_utc(DAY2, 23), [LABEL],
-        instruments=["EUR-USD", "USD-JPY"], calendar_check=ALWAYS_OPEN,
+        instruments=["EUR-USD", "USD-JPY"], calendar_check=always_open,
     )
 
     reloaded = fx_book.load_account(db, "flat_x10", cfg)
@@ -499,7 +509,7 @@ def test_two_books_run_independently_and_append_only_tables_stay_immutable(db):
     )
     record_close(db, "EUR-USD", DAY1, 1.0)
     insert_signal(db, "EUR-USD", LABEL, DAY1, 1, 1.0)
-    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     def snapshot(table: str) -> list[tuple]:
         return [tuple(r) for r in db.execute(f"SELECT * FROM {table} ORDER BY id")]
@@ -513,7 +523,7 @@ def test_two_books_run_independently_and_append_only_tables_stay_immutable(db):
     # Cycle 2: close both via flat signal.
     record_close(db, "EUR-USD", DAY2, 1.01)
     insert_signal(db, "EUR-USD", LABEL, DAY2, 0, 1.01)
-    fx_book.run_cycle(db, cfg, at_utc(DAY2), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY2), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     eq2, log2, tr2 = snapshot("fx_book_equity"), snapshot("fx_book_log"), snapshot("fx_book_trades")
     assert eq2[:len(eq1)] == eq1 and len(eq2) == 4
@@ -525,7 +535,7 @@ def test_two_books_run_independently_and_append_only_tables_stay_immutable(db):
 
     # Cycle 3: hold flat -> trades/equity/log only append, never alter existing rows.
     record_close(db, "EUR-USD", DAY3, 1.02)
-    fx_book.run_cycle(db, cfg, at_utc(DAY3), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY3), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
     assert snapshot("fx_book_equity")[:len(eq2)] == eq2
     assert snapshot("fx_book_log")[:len(log2)] == log2
     assert snapshot("fx_book_trades") == tr2
@@ -545,7 +555,7 @@ def test_stale_missing_unconvertible_calendar_closed_and_below_min_lot(db):
     fx_book.run_cycle(
         db, cfg, at_utc(date(2026, 1, 10)), [LABEL],
         instruments=["EUR-USD", "GBP-USD", "EUR-GBP", "USD-CAD"],
-        calendar_check=ALWAYS_CLOSED,
+        calendar_check=always_closed,
     )
     logs = dict(db.execute("SELECT slot, action || ':' || reason FROM fx_book_log").fetchall())
     assert logs[f"{LABEL}|EUR-USD"].startswith("blocked:") and "calendar" in logs[f"{LABEL}|EUR-USD"]
@@ -556,7 +566,7 @@ def test_stale_missing_unconvertible_calendar_closed_and_below_min_lot(db):
     # With calendar open, $10 budget at 1x leverage < 0.01 lot ($1,100) -> below minimum lot.
     fx_book.run_cycle(
         db, cfg, at_utc(date(2026, 1, 10), 19), [LABEL],
-        instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN,
+        instruments=["EUR-USD"], calendar_check=always_open,
     )
     action, reason = db.execute(
         "SELECT action, reason FROM fx_book_log ORDER BY id DESC LIMIT 1"
@@ -568,7 +578,7 @@ def test_report_includes_metrics_and_assumed_spread_note(db):
     cfg = make_config()
     record_close(db, "EUR-USD", DAY1, 1.10)
     insert_signal(db, "EUR-USD", LABEL, DAY1, 1, 1.10)
-    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=ALWAYS_OPEN)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
 
     text = fx_book.report(db, "flat_x10")
     assert "Book: flat_x10" in text
@@ -614,3 +624,86 @@ def test_cli_missing_config_key_exits_nonzero_and_happy_path_prints_report(tmp_p
     assert "assumed spread" in good_run.stdout
     assert "assumed half-spread" in good_run.stdout
     assert "blocked=1" in good_run.stdout
+
+
+def test_stale_open_position_does_not_block_healthy_exits_slots_or_equity(db):
+    cfg = make_config(
+        assumed_half_spread_bps={"EUR-USD": 0.0, "GBP-USD": 0.0, "USD-JPY": 0.0},
+        swap_bps_per_day={
+            "EUR-USD": {"long": 0.0, "short": 0.0},
+            "GBP-USD": {"long": 0.0, "short": 0.0},
+            "USD-JPY": {"long": 0.0, "short": 0.0},
+        },
+        books=[{
+            "id": "shared_x50", "mode": "shared", "leverage": 50,
+            "risk_fraction": 0.01, "stop_vol_multiple": 1.0, "target_vol_multiple": 2.0,
+        }],
+    )
+    day_open = date(2026, 1, 5)
+    day_later = date(2026, 1, 15)  # 10 calendar days later -> GBP-USD becomes stale (> 5 days)
+    for inst, close in (("EUR-USD", 1.0), ("GBP-USD", 1.25)):
+        record_close(db, inst, day_open, close)
+        insert_signal(db, inst, LABEL, day_open, 1, close)
+        insert_vol_forecast(db, inst, day_open, 0.0001, close)
+
+    fx_book.run_cycle(
+        db, cfg, at_utc(day_open), [LABEL],
+        instruments=["EUR-USD", "GBP-USD"], calendar_check=always_open,
+    )
+    assert db.execute("SELECT COUNT(*) FROM fx_book_positions WHERE closed = 0").fetchone()[0] == 2
+
+    # Advance EUR-USD (hits 0.99 stop at 0.985) and USD-JPY (healthy new open), leaving GBP-USD stale.
+    record_close(db, "EUR-USD", day_later, 0.985)
+    record_close(db, "USD-JPY", day_later, 150.0)
+    insert_signal(db, "USD-JPY", LABEL, day_later, 1, 150.0)
+    insert_vol_forecast(db, "USD-JPY", day_later, 0.0001, 150.0)
+
+    summaries = fx_book.run_cycle(
+        db, cfg, at_utc(day_later), [LABEL],
+        instruments=["EUR-USD", "GBP-USD", "USD-JPY"], calendar_check=always_open,
+    )
+    summary = summaries["shared_x50"]
+    assert summary["equity"] is not None
+
+    # EUR-USD stopped out at real quote; GBP-USD stayed open; USD-JPY opened cleanly.
+    trades = db.execute("SELECT instrument, exit_price, exit_reason FROM fx_book_trades").fetchall()
+    assert [tuple(r) for r in trades] == [("EUR-USD", pytest.approx(0.985), "stop")]
+    open_instruments = sorted(
+        r[0] for r in db.execute("SELECT instrument FROM fx_book_positions WHERE closed = 0")
+    )
+    assert open_instruments == ["GBP-USD", "USD-JPY"]
+
+    # Equity row was written for the cycle, and GBP-USD logged refused once.
+    equity_rows = db.execute("SELECT equity FROM fx_book_equity ORDER BY id").fetchall()
+    assert len(equity_rows) == 2
+    assert equity_rows[-1][0] == pytest.approx(summary["equity"])
+    gbp_logs = db.execute(
+        "SELECT action, reason FROM fx_book_log WHERE as_of = ? AND slot = ?",
+        (at_utc(day_later).isoformat(), f"{LABEL}|GBP-USD"),
+    ).fetchall()
+    assert len(gbp_logs) == 1
+    assert gbp_logs[0][0] == "refused" and "stale" in gbp_logs[0][1]
+
+
+def test_open_position_outside_eligible_logs_hold(db):
+    cfg = make_config(
+        assumed_half_spread_bps={"EUR-USD": 0.0},
+        swap_bps_per_day={"EUR-USD": {"long": 0.0, "short": 0.0}},
+    )
+    record_close(db, "EUR-USD", DAY1, 1.10)
+    insert_signal(db, "EUR-USD", LABEL, DAY1, 1, 1.10)
+    fx_book.run_cycle(db, cfg, at_utc(DAY1), [LABEL], instruments=["EUR-USD"], calendar_check=always_open)
+
+    # Next cycle with empty eligible list logs both blocked (no eligible label) and hold for the open slot.
+    record_close(db, "EUR-USD", DAY2, 1.11)
+    fx_book.run_cycle(db, cfg, at_utc(DAY2), [], instruments=["EUR-USD"], calendar_check=always_open)
+
+    day2_logs = [
+        (slot, action, reason)
+        for slot, action, reason in db.execute(
+            "SELECT slot, action, reason FROM fx_book_log WHERE as_of = ? ORDER BY id",
+            (at_utc(DAY2).isoformat(),),
+        )
+    ]
+    assert ("", "blocked", "no eligible label") in day2_logs
+    assert (f"{LABEL}|EUR-USD", "hold", "label not eligible") in day2_logs
