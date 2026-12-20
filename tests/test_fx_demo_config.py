@@ -133,6 +133,9 @@ def _sample_args(mt5_config_path: Path, kill_switch_path: Path) -> SimpleNamespa
         shared_risk_fraction=0.01,
         stop_vol_multiple=2.0,
         target_vol_multiple=3.0,
+        lifecycle_min_settled=30,
+        lifecycle_alpha=0.05,
+        lifecycle_recent_n=10,
     )
 
 
@@ -173,6 +176,9 @@ def _cli_flags(
         "--shared-risk-fraction", "0.01",
         "--stop-vol-multiple", "2.0",
         "--target-vol-multiple", "3.0",
+        "--lifecycle-min-settled", "30",
+        "--lifecycle-alpha", "0.05",
+        "--lifecycle-recent-n", "10",
     ]
 
 
@@ -274,6 +280,8 @@ def test_build_config_validates_and_excludes_cross_and_bad_swap_mode(tmp_path):
     assert list(config["assumed_half_spread_bps"]) == ["EUR-USD"]
     assert list(config["swap_bps_per_day"]) == ["EUR-USD"]
     assert list(config["quote_to_account_rate"]) == ["EUR-USD"]
+    assert config["instruments"] == ["EUR-USD"]
+    assert config["lifecycle"] == {"min_settled": 30, "alpha": 0.05, "recent_n": 10}
     assert "EUR-GBP" in config["excluded"]
     assert "USD" in config["excluded"]["EUR-GBP"]
     assert "GBP-USD" in config["excluded"]
@@ -360,10 +368,11 @@ def test_cli_missing_option_validation_failure_and_happy_path(tmp_path, capsys):
     base_flags = _cli_flags(source_path, mt5_config, out_path, kill_switch)
 
     # Missing required option exits non-zero.
-    idx = base_flags.index("--magic")
-    with pytest.raises(SystemExit) as exc:
-        fx_demo_config.main(base_flags[:idx] + base_flags[idx + 2:])
-    assert exc.value.code != 0
+    for missing_flag in ("--magic", "--lifecycle-min-settled", "--lifecycle-alpha", "--lifecycle-recent-n"):
+        idx = base_flags.index(missing_flag)
+        with pytest.raises(SystemExit) as exc:
+            fx_demo_config.main(base_flags[:idx] + base_flags[idx + 2:])
+        assert exc.value.code != 0
 
     # Invalid value fails validation before writing output.
     bad_flags = list(base_flags)
@@ -382,6 +391,8 @@ def test_cli_missing_option_validation_failure_and_happy_path(tmp_path, capsys):
     assert exec_db.exists()
 
     written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written["instruments"] == ["EUR-USD"]
+    assert written["lifecycle"] == {"min_settled": 30, "alpha": 0.05, "recent_n": 10}
     fx_book.validate_config(written, require_gate=True)
     fx_orders.validate_config(written)
     mt5_demo_sender.validate_config(written)

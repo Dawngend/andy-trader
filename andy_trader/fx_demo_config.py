@@ -221,6 +221,7 @@ def build_config(connection: sqlite3.Connection, args) -> dict[str, object]:
     return {
         "venue": venue,
         "symbol_map": symbol_map,
+        "instruments": list(half_spreads),
         "account_currency": account_currency,
         "starting_equity": float(args.starting_equity),
         "stop_out_fraction": float(args.stop_out_fraction),
@@ -263,6 +264,11 @@ def build_config(connection: sqlite3.Connection, args) -> dict[str, object]:
             "min_effective_days": float(args.gate_min_effective_days),
             "recent_days": float(args.gate_recent_days),
             "null_labels": null_labels,
+        },
+        "lifecycle": {
+            "min_settled": int(args.lifecycle_min_settled),
+            "alpha": float(args.lifecycle_alpha),
+            "recent_n": int(args.lifecycle_recent_n),
         },
     }
 
@@ -391,6 +397,9 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shared-risk-fraction", type=float, required=True)
     parser.add_argument("--stop-vol-multiple", type=float, required=True)
     parser.add_argument("--target-vol-multiple", type=float, required=True)
+    parser.add_argument("--lifecycle-min-settled", type=int, required=True)
+    parser.add_argument("--lifecycle-alpha", type=float, required=True)
+    parser.add_argument("--lifecycle-recent-n", type=int, required=True)
     return parser
 
 

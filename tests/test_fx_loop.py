@@ -1,0 +1,590 @@
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+import json
+import os
+from pathlib import Path
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from andy_trader import (
+    fx_loop,
+    fx_strategies,
+    mt5_collector,
+    mt5_demo_sender,
+)
+from andy_trader.store import Candle, connect, record_observations
+
+
+# Wednesday midday UTC (forex market open).
+OPEN_NOW = datetime(2026, 6, 3, 12, 0, tzinfo=UTC)
+# Saturday midday UTC (forex market closed).
+CLOSED_NOW = datetime(2026, 6, 6, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_price_venue():
+    previous = os.environ.pop("FX_PRICE_VENUE", None)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("FX_PRICE_VENUE", None)
+        else:
+            os.environ["FX_PRICE_VENUE"] = previous
+
+
+class FakeMT5:
+    ACCOUNT_TRADE_MODE_DEMO = 0
+    ACCOUNT_TRADE_MODE_REAL = 2
+    TIMEFRAME_H1 = 16385
+    TIMEFRAME_D1 = 16408
+    TRADE_ACTION_DEAL = 1
+    ORDER_TYPE_BUY = 0
+    ORDER_TYPE_SELL = 1
+    ORDER_TIME_GTC = 0
+    ORDER_FILLING_FOK = 0
+    ORDER_FILLING_IOC = 1
+    ORDER_FILLING_RETURN = 2
+    TRADE_RETCODE_DONE = 10009
+    TRADE_RETCODE_DONE_PARTIAL = 10010
+
+    def __init__(
+        self,
+        *,
+        trade_mode: int = 0,
+        rates_by_tf: dict[int, list[dict]] | None = None,
+        equity: float = 10_000.0,
+    ):
+        self.trade_mode = trade_mode
+        self.rates_by_tf = rates_by_tf or {}
+        self.equity = equity
+        self.initialized = 0
+        self.shutdown_calls = 0
+        self.order_send_calls = 0
+
+    def initialize(self) -> bool:
+        self.initialized += 1
+        return True
+
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
+
+    def last_error(self) -> tuple[int, str]:
+        return (-1, "fake error")
+
+    def account_info(self):
+        return SimpleNamespace(
+            trade_mode=self.trade_mode,
+            login=123456,
+            server="DemoServer",
+            equity=self.equity,
+        )
+
+    def symbol_select(self, symbol: str, enable: bool = True) -> bool:
+        return True
+
+    def symbol_info(self, symbol: str):
+        return SimpleNamespace(
+            name=symbol,
+            digits=5,
+            point=0.00001,
+            trade_contract_size=100_000.0,
+            volume_min=0.01,
+            volume_max=10.0,
+            volume_step=0.01,
+            filling_mode=1,
+            swap_mode=1,
+            swap_long=-0.7,
+            swap_short=-1.0,
+        )
+
+    def copy_rates_range(self, symbol: str, timeframe: int, start, end):
+        return self.rates_by_tf.get(timeframe, [])
+
+    def history_deals_get(self, *args, **kwargs):
+        return ()
+
+    def positions_get(self, *args, **kwargs):
+        return ()
+
+    def order_send(self, request):
+        self.order_send_calls += 1
+        raise AssertionError("unexpected order_send in test")
+
+
+def _sample_mt5_config() -> dict[str, object]:
+    return {
+        "venue": "mt5_demo",
+        "server_utc_offset_hours": 0.0,
+        "symbol_map": {"EUR-USD": "EURUSD"},
+        "intervals": ["1h", "1d"],
+        "history_days": 5,
+    }
+
+
+def _sample_config(tmp_path: Path) -> dict[str, object]:
+    null_labels = [label for label, _ in fx_strategies.expand("seeded_random")]
+    return {
+        "venue": "mt5_demo",
+        "symbol_map": {"EUR-USD": "EURUSD"},
+        "instruments": ["EUR-USD"],
+        "account_currency": "USD",
+        "starting_equity": 10_000.0,
+        "stop_out_fraction": 0.5,
+        "assumed_half_spread_bps": {"EUR-USD": 1.0},
+        "swap_bps_per_day": {"EUR-USD": {"long": 0.06, "short": 0.09}},
+        "quote_to_account_rate": {"EUR-USD": 1.0},
+        "excluded": {},
+        "books": [
+            {
+                "id": "flat_x10",
+                "mode": "flat",
+                "leverage": 10.0,
+                "margin_budget_per_slot": 500.0,
+            },
+            {
+                "id": "shared_x20",
+                "mode": "shared",
+                "leverage": 20.0,
+                "risk_fraction": 0.01,
+                "stop_vol_multiple": 2.0,
+                "target_vol_multiple": 3.0,
+            },
+        ],
+        "blackout_minutes_before": 30.0,
+        "blackout_minutes_after": 30.0,
+        "blackout_min_impact": "high",
+        "exposure_cap_units": 2.0,
+        "kill_switch_path": str(tmp_path / "kill.switch"),
+        "max_lots_per_order": 1.0,
+        "max_leverage": 20.0,
+        "max_orders_per_hour": 5,
+        "max_price_drift_bps": 10.0,
+        "expiry_seconds": 300.0,
+        "magic": 202612,
+        "deviation_points": 20,
+        "daily_loss_cap": 250.0,
+        "reconcile_after_seconds": 60.0,
+        "gate": {
+            "round_trip_cost_bps": 2.0,
+            "min_effective_days": 20.0,
+            "recent_days": 5.0,
+            "null_labels": null_labels,
+        },
+        "lifecycle": {
+            "min_settled": 30,
+            "alpha": 0.05,
+            "recent_n": 10,
+        },
+    }
+
+
+def _write_configs_and_db(tmp_path: Path, config: dict[str, object] | None = None):
+    cfg = _sample_config(tmp_path) if config is None else config
+    mt5_cfg = _sample_mt5_config()
+    cfg_path = tmp_path / "demo_config.json"
+    mt5_path = tmp_path / "mt5_config.json"
+    db_path = tmp_path / "exec.db"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    mt5_path.write_text(json.dumps(mt5_cfg), encoding="utf-8")
+    with closing(connect(db_path)) as conn:
+        fx_loop.init_tables(conn)
+        conn.commit()
+    return cfg_path, mt5_path, db_path, cfg, mt5_cfg
+
+
+def _seed_daily_bars(connection: sqlite3.Connection, instrument: str, venue: str, days: int = 35):
+    start = OPEN_NOW - timedelta(days=days + 10)
+    candles = []
+    day = start
+    price = 1.1000
+    while len(candles) < days:
+        if day.weekday() < 5:
+            price *= 1.0005 if len(candles) % 2 == 0 else 0.9997
+            candles.append(
+                Candle(
+                    instrument=instrument,
+                    venue=venue,
+                    interval="1d",
+                    open_time=day.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+                    open=price,
+                    high=price * 1.001,
+                    low=price * 0.999,
+                    close=price,
+                    volume=100.0,
+                )
+            )
+        day += timedelta(days=1)
+    record_observations(connection, candles, observed_at=OPEN_NOW.isoformat())
+
+
+def _recording_steps(order: list[str], *, overrides: dict | None = None) -> dict:
+    overrides = overrides or {}
+    steps = {}
+    for name in fx_loop.STEP_ORDER:
+        if name in overrides:
+            steps[name] = overrides[name]
+        else:
+            def _make(step_name: str):
+                def _fn(ctx):
+                    order.append(step_name)
+                    return f"{step_name} ok"
+                return _fn
+            steps[name] = _make(name)
+    return steps
+
+
+def test_step_order_and_audit_rows(tmp_path):
+    _, _, db_path, cfg, mt5_cfg = _write_configs_and_db(tmp_path)
+    order: list[str] = []
+    steps = _recording_steps(order)
+
+    with closing(connect(db_path)) as conn:
+        results = fx_loop.run_loop(conn, cfg, mt5_cfg, OPEN_NOW, steps=steps)
+        rows = conn.execute(
+            "SELECT run_id, step, ok, detail, started_at, finished_at FROM fx_loop_runs ORDER BY id"
+        ).fetchall()
+
+    expected = ["collect", "signals", "volatility", "gate", "book", "intents", "sender"]
+    assert order == expected
+    assert [r.step for r in results] == expected
+    assert all(r.ok and not r.fatal for r in results)
+    assert len(rows) == 7
+    assert [row[1] for row in rows] == expected
+    assert all(row[2] == 1 for row in rows)
+    assert len({row[0] for row in rows}) == 1
+
+
+@pytest.mark.parametrize("failing_step", ["collect", "signals", "gate", "book", "intents"])
+def test_prerequisite_failure_runs_readonly_steps_and_skips_sender(tmp_path, failing_step):
+    cfg_path, mt5_path, db_path, cfg, _ = _write_configs_and_db(tmp_path)
+    order: list[str] = []
+    sender_called = []
+
+    def fail_step(ctx):
+        order.append(failing_step)
+        raise RuntimeError(f"{failing_step} boom")
+
+    def fake_sender(ctx):
+        sender_called.append(True)
+        return "sent"
+
+    steps = _recording_steps(order, overrides={failing_step: fail_step, "sender": fake_sender})
+
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", OPEN_NOW.isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=steps,
+    )
+    assert rc == 0
+    assert sender_called == []
+    assert order == ["collect", "signals", "volatility", "gate", "book", "intents"]
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute("SELECT step, ok, detail FROM fx_loop_runs ORDER BY id").fetchall()
+    by_step = {step: (ok, detail) for step, ok, detail in rows}
+    assert by_step[failing_step][0] == 0
+    assert f"{failing_step} boom" in by_step[failing_step][1]
+    assert by_step["sender"][0] == 0
+    assert by_step["sender"][1] == f"skipped: {failing_step}"
+
+
+def test_volatility_failure_does_not_skip_sender(tmp_path):
+    cfg_path, mt5_path, db_path, _, _ = _write_configs_and_db(tmp_path)
+    order: list[str] = []
+
+    def fail_vol(ctx):
+        order.append("volatility")
+        raise RuntimeError("vol boom")
+
+    steps = _recording_steps(order, overrides={"volatility": fail_vol})
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", OPEN_NOW.isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=steps,
+    )
+    assert rc == 0
+    assert order == list(fx_loop.STEP_ORDER)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        by_step = dict(conn.execute("SELECT step, ok FROM fx_loop_runs").fetchall())
+    assert by_step["volatility"] == 0
+    assert by_step["sender"] == 1
+
+
+def test_collect_open_market_failure_skips_sender_without_calling_run_once(tmp_path, monkeypatch):
+    _, _, db_path, cfg, mt5_cfg = _write_configs_and_db(tmp_path)
+    fake_mt5 = FakeMT5(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_DEMO, rates_by_tf={})
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_mt5)
+
+    sender_calls = []
+    monkeypatch.setattr(mt5_demo_sender, "run_once", lambda *a, **k: sender_calls.append(True))
+
+    order: list[str] = []
+    steps = {
+        name: (lambda n: (lambda ctx: (order.append(n), f"{n} ok")[1]))(name)
+        for name in ("signals", "volatility", "gate", "book", "intents")
+    }
+
+    with closing(connect(db_path)) as conn:
+        results = fx_loop.run_loop(conn, cfg, mt5_cfg, OPEN_NOW, steps=steps)
+
+    assert fake_mt5.shutdown_calls == 1
+    assert order == ["signals", "volatility", "gate", "book", "intents"]
+    assert sender_calls == []
+    assert results[0].step == "collect" and results[0].ok is False and results[0].fatal is False
+    assert results[-1].step == "sender" and results[-1].ok is False
+    assert results[-1].detail == "skipped: collect"
+
+
+def test_non_demo_account_at_collect_stops_run_and_exits_nonzero(tmp_path, monkeypatch):
+    cfg_path, mt5_path, db_path, _, _ = _write_configs_and_db(tmp_path)
+    fake_mt5 = FakeMT5(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_REAL)
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_mt5)
+
+    later_steps_called = []
+    steps = {
+        name: (lambda n: (lambda ctx: later_steps_called.append(n)))(name)
+        for name in fx_loop.STEP_ORDER
+        if name != "collect"
+    }
+
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", OPEN_NOW.isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=steps,
+    )
+    assert rc == 1
+    assert fake_mt5.shutdown_calls == 1
+    assert later_steps_called == []
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute("SELECT step, ok, detail FROM fx_loop_runs ORDER BY id").fetchall()
+    assert len(rows) == 1
+    assert rows[0][0] == "collect"
+    assert rows[0][1] == 0
+    assert "demo" in rows[0][2].lower()
+
+
+@pytest.mark.parametrize("exc_cls", [RuntimeError, mt5_demo_sender.DemoAccountError])
+def test_sender_exception_is_recorded_and_exits_nonzero(tmp_path, exc_cls):
+    cfg_path, mt5_path, db_path, _, _ = _write_configs_and_db(tmp_path)
+    order: list[str] = []
+
+    def exploding_sender(ctx):
+        order.append("sender")
+        raise exc_cls("sender failed")
+
+    steps = _recording_steps(order, overrides={"sender": exploding_sender})
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", OPEN_NOW.isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=steps,
+    )
+    assert rc == 1
+    assert order == list(fx_loop.STEP_ORDER)
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT ok, detail FROM fx_loop_runs WHERE step = 'sender'"
+        ).fetchone()
+    assert row == (0, "sender failed")
+
+
+def test_clean_run_exits_zero_and_sets_price_venue_before_steps(tmp_path, capsys):
+    cfg_path, mt5_path, db_path, _, _ = _write_configs_and_db(tmp_path)
+    seen_venues: list[str | None] = []
+    order: list[str] = []
+
+    def check_venue(ctx):
+        order.append("signals")
+        seen_venues.append(os.environ.get("FX_PRICE_VENUE"))
+        return "signals ok"
+
+    steps = _recording_steps(order, overrides={"signals": check_venue})
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", OPEN_NOW.isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=steps,
+    )
+    assert rc == 0
+    assert seen_venues == ["mt5_demo"]
+    out = capsys.readouterr().out
+    assert "collect: ok" in out
+    assert "sender: ok" in out
+    assert "7/7 steps ok" in out
+
+
+def test_main_refuses_missing_database_and_invalid_config(tmp_path, capsys):
+    cfg_path, mt5_path, db_path, cfg, _ = _write_configs_and_db(tmp_path)
+    missing_db = tmp_path / "does_not_exist.db"
+
+    rc = fx_loop.main([
+        "--config", str(cfg_path),
+        "--mt5-config", str(mt5_path),
+        "--db", str(missing_db),
+        "--now", OPEN_NOW.isoformat(),
+        "--lock-stale-seconds", "3600",
+    ])
+    assert rc == 1
+    assert not missing_db.exists()
+    assert "does not exist" in capsys.readouterr().err.lower()
+
+    for missing_key in ("magic", "lifecycle", "instruments"):
+        bad_cfg = dict(cfg)
+        bad_cfg.pop(missing_key)
+        bad_path = tmp_path / f"bad_{missing_key}.json"
+        bad_path.write_text(json.dumps(bad_cfg), encoding="utf-8")
+
+        rc = fx_loop.main([
+            "--config", str(bad_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", OPEN_NOW.isoformat(),
+            "--lock-stale-seconds", "3600",
+        ])
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert missing_key in err
+
+
+def test_lock_fresh_skips_stale_replaces_and_releases_on_exception(tmp_path, monkeypatch, capsys):
+    cfg_path, mt5_path, db_path, _, _ = _write_configs_and_db(tmp_path)
+    lock_path = Path(f"{db_path}.lock")
+
+    # Fresh lock makes a second run skip with exit 0 and zero steps.
+    assert fx_loop.acquire_lock(lock_path, OPEN_NOW, stale_after_seconds=3600) is True
+    called = []
+    steps = _recording_steps(called)
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", (OPEN_NOW + timedelta(minutes=10)).isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=steps,
+    )
+    assert rc == 0
+    assert called == []
+    assert "skipped" in capsys.readouterr().out.lower()
+    assert lock_path.exists()
+
+    # Stale lock is replaced and released cleanly after the run.
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", (OPEN_NOW + timedelta(hours=2)).isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=steps,
+    )
+    assert rc == 0
+    assert called == list(fx_loop.STEP_ORDER)
+    assert not lock_path.exists()
+
+    # Lock is released even when a step raises (including fatal sender error).
+    def boom(ctx):
+        raise RuntimeError("boom")
+
+    rc = fx_loop.main(
+        [
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", (OPEN_NOW + timedelta(hours=3)).isoformat(),
+            "--lock-stale-seconds", "3600",
+        ],
+        steps=_recording_steps([], overrides={"sender": boom}),
+    )
+    assert rc == 1
+    assert not lock_path.exists()
+
+    # Lock is also released if run_loop itself raises an unhandled error.
+    monkeypatch.setattr(fx_loop, "run_loop", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("crash")))
+    with pytest.raises(RuntimeError, match="crash"):
+        fx_loop.main([
+            "--config", str(cfg_path),
+            "--mt5-config", str(mt5_path),
+            "--db", str(db_path),
+            "--now", (OPEN_NOW + timedelta(hours=4)).isoformat(),
+            "--lock-stale-seconds", "3600",
+        ])
+    assert not lock_path.exists()
+
+
+def test_empty_eligible_still_runs_book_and_calls_sender(tmp_path, monkeypatch):
+    cfg_path, mt5_path, db_path, _, _ = _write_configs_and_db(tmp_path)
+
+    with closing(connect(db_path)) as conn:
+        _seed_daily_bars(conn, "EUR-USD", "mt5_demo", days=35)
+
+    # Closed market returns empty rates without failing collect; all real steps run end-to-end.
+    fake_mt5 = FakeMT5(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_DEMO, rates_by_tf={})
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_mt5)
+
+    sender_invocations = []
+    real_run_once = mt5_demo_sender.run_once
+
+    def spy_run_once(connection, config, now):
+        sender_invocations.append(now)
+        return real_run_once(connection, config, now)
+
+    monkeypatch.setattr(mt5_demo_sender, "run_once", spy_run_once)
+
+    rc = fx_loop.main([
+        "--config", str(cfg_path),
+        "--mt5-config", str(mt5_path),
+        "--db", str(db_path),
+        "--now", CLOSED_NOW.isoformat(),
+        "--lock-stale-seconds", "3600",
+    ])
+    assert rc == 0
+    assert len(sender_invocations) == 1
+    assert fake_mt5.order_send_calls == 0
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute("SELECT step, ok, detail FROM fx_loop_runs ORDER BY id").fetchall()
+        book_logs = conn.execute("SELECT action, reason FROM fx_book_log").fetchall()
+
+    assert [step for step, _, _ in rows] == list(fx_loop.STEP_ORDER)
+    assert all(ok == 1 for _, ok, _ in rows)
+    by_step = {step: detail for step, _, detail in rows}
+    assert by_step["gate"].startswith("eligible=0/")
+    assert any(action == "blocked" and "no eligible label" in reason for action, reason in book_logs)
+
+
+def test_fx_loop_source_never_touches_broker_order_or_position_apis():
+    source = Path(fx_loop.__file__).read_text(encoding="utf-8")
+    for forbidden in ("order_send", "MetaTrader5", "orders_get", "positions_get"):
+        assert forbidden not in source, f"fx_loop.py must not contain {forbidden!r}"
