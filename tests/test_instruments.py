@@ -35,7 +35,7 @@ def test_gold_metadata_and_currency_legs():
     assert gold.calendar_id == "xau_ny_close"
     assert gold.pip_size is gold.contract_size is gold.lot_step is gold.min_lot is None
     assert gold.max_leverage == 100.0
-    assert gold.venue_symbols == {}
+    assert gold.venue_symbols == {"bybit": "XAUUSDT"}
     assert currencies("XAU-USD") == {"XAU", "USD"}
 
 
