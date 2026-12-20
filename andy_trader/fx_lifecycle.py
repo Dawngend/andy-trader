@@ -85,7 +85,7 @@ def _load_settled_losses(connection, instrument, horizon, models):
         FROM continuous_predictions
         WHERE instrument = ? AND horizon = ?
           AND target_type = 'volatility' AND mode = 'forward'
-          AND settled_at IS NOT NULL AND realized_value IS NOT NULL
+          AND settled_at IS NOT NULL AND realized_value IS NOT NULL AND predicted_value IS NOT NULL
         ORDER BY id
         """,
         (instrument, horizon),
