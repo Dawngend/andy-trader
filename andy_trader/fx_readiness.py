@@ -286,6 +286,8 @@ def record_human(connection, kind: str, statement: str, now, *, venue=None, expi
         if expires_at is None or (isinstance(expires_at, str) and not expires_at.strip()):
             raise ValueError("session_arm requires expires_at")
         expires_dt = _as_utc(expires_at)
+        if expires_dt <= now_dt:
+            raise ValueError("session_arm expires_at must be after now")
         if expires_dt - now_dt > timedelta(hours=24):
             raise ValueError("session_arm expires_at cannot be more than 24 hours after now")
         expires_iso = expires_dt.isoformat()
