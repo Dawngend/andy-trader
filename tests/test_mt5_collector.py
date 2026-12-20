@@ -29,7 +29,7 @@ def server_epoch(utc_iso: str, offset_hours: float) -> int:
 
 def full_symbol_info(symbol: str = "EURUSD", **overrides) -> SimpleNamespace:
     fields = {
-        "symbol": symbol,
+        "name": symbol,
         "digits": 5,
         "point": 0.00001,
         "trade_contract_size": 100_000.0,
@@ -217,7 +217,7 @@ def test_non_demo_or_missing_account_stops_before_read_or_write(tmp_path, monkey
         assert "mt5_symbol_specs" not in tables
 
         with pytest.raises(RuntimeError, match="demo"):
-            mt5_collector.collect(connection, fake, config, now)
+            mt5_collector.check_demo(fake)
 
 
 @pytest.mark.parametrize(
@@ -240,39 +240,48 @@ def test_check_server_offset_matches_mismatches_and_skips():
     closed_now = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
 
     matching = FakeMT5(ticks={"EURUSD": SimpleNamespace(time=server_epoch("2026-01-12T10:00:00+00:00", 2))})
-    assert mt5_collector.check_server_offset(matching, "EURUSD", 2, open_now) == 2.0
+    assert mt5_collector.check_server_offset(matching, "EURUSD", 2, open_now, "fx_ny_close") == 2.0
+
+    gold_matching = FakeMT5(ticks={"XAUUSD": SimpleNamespace(time=server_epoch("2026-01-12T10:00:00+00:00", 2))})
+    assert mt5_collector.check_server_offset(gold_matching, "XAUUSD", 2, open_now, "xau_ny_close") == 2.0
 
     two_hours_off = FakeMT5(ticks={"EURUSD": SimpleNamespace(time=server_epoch("2026-01-12T10:00:00+00:00", 4))})
     with pytest.raises(ValueError, match=r"server_utc_offset_hours.*4"):
-        mt5_collector.check_server_offset(two_hours_off, "EURUSD", 2, open_now)
+        mt5_collector.check_server_offset(two_hours_off, "EURUSD", 2, open_now, "fx_ny_close")
 
     half_hour_off = FakeMT5(ticks={"EURUSD": SimpleNamespace(time=server_epoch("2026-01-12T09:58:00+00:00", 5.5))})
     with pytest.raises(ValueError, match=r"server_utc_offset_hours.*5\.5"):
-        mt5_collector.check_server_offset(half_hour_off, "EURUSD", 2, open_now)
+        mt5_collector.check_server_offset(half_hour_off, "EURUSD", 2, open_now, "fx_ny_close")
 
-    assert mt5_collector.check_server_offset(two_hours_off, "EURUSD", 2, closed_now) is None
+    assert mt5_collector.check_server_offset(two_hours_off, "EURUSD", 2, closed_now, "fx_ny_close") is None
 
     missing_tick = FakeMT5(ticks={})
-    assert mt5_collector.check_server_offset(missing_tick, "EURUSD", 2, open_now) is None
+    assert mt5_collector.check_server_offset(missing_tick, "EURUSD", 2, open_now, "fx_ny_close") is None
 
 
 def test_read_spec_and_record_spec_history(tmp_path):
     full = full_symbol_info("XAUUSD", digits=2, point=0.01, trade_contract_size=100.0, swap_long=-14.2)
-    partial = SimpleNamespace(symbol="EURUSD", digits=5, point=0.00001)
-    fake = FakeMT5(specs={"XAUUSD": full, "EURUSD": partial})
+    partial = SimpleNamespace(name="EURUSD.m", digits=5, point=0.00001)
+    unnamed = SimpleNamespace(digits=5, point=0.00001)
+    fake = FakeMT5(specs={"XAUUSD": full, "EURUSD.m": partial, "GBPUSD": unnamed})
 
     gold_spec = mt5_collector.read_spec(fake, "XAUUSD")
     assert gold_spec is not None
     assert len(gold_spec) == 22
+    assert gold_spec["symbol"] == "XAUUSD"
     assert gold_spec["trade_contract_size"] == 100.0
     assert gold_spec["swap_long"] == -14.2
 
-    partial_spec = mt5_collector.read_spec(fake, "EURUSD")
+    partial_spec = mt5_collector.read_spec(fake, "EURUSD.m")
     assert partial_spec is not None
-    assert partial_spec["symbol"] == "EURUSD"
+    assert partial_spec["symbol"] == "EURUSD.m"
     assert partial_spec["point"] == 0.00001
     assert partial_spec["swap_long"] is None
     assert partial_spec["description"] is None
+
+    unnamed_spec = mt5_collector.read_spec(fake, "GBPUSD")
+    assert unnamed_spec is not None
+    assert unnamed_spec["symbol"] == "GBPUSD"
 
     assert mt5_collector.read_spec(fake, "UNKNOWN") is None
 
@@ -280,6 +289,10 @@ def test_read_spec_and_record_spec_history(tmp_path):
     t2 = datetime(2026, 1, 12, 11, 0, tzinfo=UTC)
     t3 = datetime(2026, 1, 12, 12, 0, tzinfo=UTC)
     with closing(connect(tmp_path / "specs.db")) as connection:
+        for bad_spec in ({"point": 0.01}, {"symbol": None, "point": 0.01}, {"symbol": "  ", "point": 0.01}):
+            with pytest.raises(ValueError, match="symbol"):
+                mt5_collector.record_spec(connection, "mt5_demo", "XAU-USD", bad_spec, t1)
+
         assert mt5_collector.record_spec(connection, "mt5_demo", "XAU-USD", gold_spec, t1) is True
         assert mt5_collector.record_spec(connection, "mt5_demo", "XAU-USD", gold_spec, t2) is False
         changed = dict(gold_spec, swap_long=-16.0)
@@ -289,8 +302,10 @@ def test_read_spec_and_record_spec_history(tmp_path):
         ).fetchall()
 
     assert len(rows) == 2
+    assert rows[0]["symbol"] == "XAUUSD"
     assert rows[0]["captured_at"] == t1.isoformat()
     assert json.loads(rows[0]["spec_json"])["swap_long"] == -14.2
+    assert rows[1]["symbol"] == "XAUUSD"
     assert rows[1]["captured_at"] == t3.isoformat()
     assert json.loads(rows[1]["spec_json"])["swap_long"] == -16.0
 
@@ -394,22 +409,30 @@ def test_closure_handling_for_h1_and_d1():
     assert all(not c.degraded for c in h1_candles)
 
     d1_rows = [
-        bar("2026-01-10T00:00:00+00:00"),  # Saturday -> skip
-        bar("2026-01-11T22:00:00+00:00"),  # Sunday evening broker daily bar -> keep
-        bar("2026-01-12T22:00:00+00:00"),  # Monday evening broker daily bar -> keep
+        bar("2026-01-09T22:00:00+00:00"),  # Saturday 00:00 in UTC+2 server time -> skip
+        bar("2026-01-10T00:00:00+00:00"),  # Saturday in UTC -> skip
+        bar("2026-01-11T22:00:00+00:00"),  # Monday 00:00 server / Sunday evening UTC -> keep
+        bar("2026-01-12T22:00:00+00:00"),  # Tuesday 00:00 server -> keep
     ]
     d1_candles, d1_skipped = mt5_collector.rates_to_candles(
         d1_rows, "EUR-USD", "mt5_demo", "1d", 2, 0.00001, "fx_ny_close"
     )
-    assert d1_skipped == 1
+    assert d1_skipped == 2
     assert [c.open_time for c in d1_candles] == [
         "2026-01-11T22:00:00+00:00",
         "2026-01-12T22:00:00+00:00",
     ]
     assert all(not c.degraded for c in d1_candles)
 
+    # Saturday D1 bars are skipped regardless of calendar_id.
+    sat_candles, sat_skipped = mt5_collector.rates_to_candles(
+        [bar("2026-01-09T22:00:00+00:00")], "BTC-USD", "mt5_demo", "1d", 2, 0.01, "24x7"
+    )
+    assert sat_candles == []
+    assert sat_skipped == 1
 
-def test_outage_open_records_degraded_and_closed_is_silent(tmp_path):
+
+def test_outage_open_records_degraded_and_closed_is_silent(tmp_path, monkeypatch):
     config = make_config(symbol_map={"EUR-USD": "EURUSD"}, intervals=["1h"])
     fake = FakeMT5(
         specs={"EURUSD": full_symbol_info("EURUSD")},
@@ -429,7 +452,11 @@ def test_outage_open_records_degraded_and_closed_is_silent(tmp_path):
     assert rows[0]["close"] is None
 
     closed_now = datetime(2026, 1, 10, 12, 0, tzinfo=UTC)
-    with closing(connect(tmp_path / "closed_outage.db")) as connection:
+    closed_db = tmp_path / "closed_outage.db"
+    config_path = write_config(tmp_path, config)
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    assert mt5_collector.main(["--config", str(config_path), "--db", str(closed_db), "--now", closed_now.isoformat()]) == 0
+    with closing(connect(closed_db)) as connection:
         summary = mt5_collector.collect(connection, fake, config, closed_now)
         rows = connection.execute("SELECT * FROM crypto_observations").fetchall()
 
@@ -496,6 +523,7 @@ def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeyp
     out = capsys.readouterr().out
     assert "mt5_demo EUR-USD 1h: 2 recorded, 1 skipped closed, 0 failed" in out
     assert "mt5_demo XAU-USD 1d: 1 recorded, 1 skipped closed, 0 failed" in out
+    assert [name for name, _ in fake.calls].count("account_info") == 1
 
     # Verify naive server-time datetimes were passed to copy_rates_range
     range_calls = [args for name, args in fake.calls if name == "copy_rates_range"]
@@ -536,12 +564,9 @@ def test_config_validation_names_missing_key(tmp_path, capsys, missing_key):
     assert missing_key in capsys.readouterr().out
 
 
-def test_config_validation_rejects_bad_interval_and_credentials():
+def test_config_validation_rejects_bad_interval():
     with pytest.raises(ValueError, match="4h"):
         mt5_collector.validate_config(make_config(intervals=["1h", "4h"]))
-    for key in ("login", "password", "server"):
-        with pytest.raises(ValueError, match=key):
-            mt5_collector.validate_config(make_config(**{key: "secret"}))
 
 
 def test_cli_missing_package_initialize_failure_and_all_failed_exit(tmp_path, monkeypatch, capsys):

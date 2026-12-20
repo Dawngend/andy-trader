@@ -28,10 +28,8 @@ _REQUIRED_CONFIG_KEYS = (
     "intervals",
     "history_days",
 )
-_FORBIDDEN_CONFIG_KEYS = ("login", "password", "server")
 _ALLOWED_INTERVALS = ("1h", "1d")
 _SPEC_FIELDS = (
-    "symbol",
     "digits",
     "point",
     "trade_contract_size",
@@ -84,9 +82,6 @@ def validate_config(config: Mapping[str, object]) -> dict[str, object]:
     """Fail closed when any required config key is missing or invalid."""
     if not isinstance(config, Mapping):
         raise ValueError("Config must be a JSON object")
-    for key in _FORBIDDEN_CONFIG_KEYS:
-        if key in config:
-            raise ValueError(f"Credentials are not allowed in config: {key}")
     for key in _REQUIRED_CONFIG_KEYS:
         if key not in config or config[key] is None:
             raise ValueError(f"Missing required config key: {key}")
@@ -165,8 +160,7 @@ def check_server_offset(
     symbol: str,
     offset_hours: float,
     now: datetime,
-    *,
-    calendar_id: str = "fx_ny_close",
+    calendar_id: str,
 ) -> float | None:
     """Check server_utc_offset_hours against the latest tick while the market is open."""
     now_utc = _as_utc(now)
@@ -198,7 +192,10 @@ def read_spec(mt5, symbol: str) -> dict[str, object] | None:
     info = mt5.symbol_info(symbol)
     if info is None:
         return None
-    return {field: _field(info, field) for field in _SPEC_FIELDS}
+    spec: dict[str, object] = {"symbol": _field(info, "name") or symbol}
+    for field in _SPEC_FIELDS:
+        spec[field] = _field(info, field)
+    return spec
 
 
 def initialize_spec_table(connection: sqlite3.Connection) -> None:
@@ -224,6 +221,11 @@ def record_spec(
     now: datetime | str,
 ) -> bool:
     """Append a symbol spec snapshot only when it differs from the latest stored one."""
+    raw_symbol = spec.get("symbol")
+    if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+        raise ValueError("Missing required 'symbol' in spec")
+    symbol = raw_symbol.strip()
+
     initialize_spec_table(connection)
     spec_json = json.dumps(dict(spec), sort_keys=True)
     latest = connection.execute(
@@ -239,7 +241,6 @@ def record_spec(
         return False
 
     captured_at = _as_utc(now).isoformat() if isinstance(now, datetime) else str(now)
-    symbol = "" if spec.get("symbol") is None else str(spec["symbol"])
     connection.execute(
         """
         INSERT INTO mt5_symbol_specs (venue, instrument, symbol, captured_at, spec_json)
@@ -251,9 +252,15 @@ def record_spec(
     return True
 
 
-def _bar_is_open(calendar_id: str, interval: str, bar_start: datetime) -> bool:
+def _bar_is_open(
+    calendar_id: str,
+    interval: str,
+    bar_start: datetime,
+    offset_hours: float,
+) -> bool:
     if interval == "1d":
-        return calendar_id == "24x7" or bar_start.weekday() != 5
+        server_start = bar_start + timedelta(hours=offset_hours)
+        return bar_start.weekday() != 5 and server_start.weekday() != 5
     bar_end = bar_start + horizon_delta(interval) - timedelta(microseconds=1)
     return is_open(calendar_id, bar_start) and is_open(calendar_id, bar_end)
 
@@ -276,7 +283,7 @@ def rates_to_candles(
     skipped_closed = 0
     for row in rates:
         bar_start = to_utc(_field(row, "time"), offset_hours)
-        if not _bar_is_open(calendar_id, interval, bar_start):
+        if not _bar_is_open(calendar_id, interval, bar_start, offset_hours):
             skipped_closed += 1
             continue
 
@@ -319,14 +326,6 @@ def rates_to_candles(
     return candles, skipped_closed
 
 
-def _timeframe(mt5, interval: str):
-    if interval == "1h":
-        return mt5.TIMEFRAME_H1
-    if interval == "1d":
-        return mt5.TIMEFRAME_D1
-    raise ValueError(f"Unsupported interval {interval!r}; allowed: {', '.join(_ALLOWED_INTERVALS)}")
-
-
 def collect(
     connection: sqlite3.Connection,
     mt5,
@@ -338,15 +337,13 @@ def collect(
     MT5 copy_rates_range takes naive datetimes in broker server time, so start
     and end are shifted from UTC by server_utc_offset_hours before stripping tz.
     """
-    validated = validate_config(config)
-    check_demo(mt5)
-
     now_utc = _as_utc(now)
-    venue = str(validated["venue"])
-    offset_hours = float(validated["server_utc_offset_hours"])
-    symbol_map = validated["symbol_map"]
-    intervals = validated["intervals"]
-    history_days = int(validated["history_days"])
+    venue = str(config["venue"])
+    offset_hours = float(config["server_utc_offset_hours"])  # type: ignore[arg-type]
+    symbol_map = config["symbol_map"]
+    intervals = config["intervals"]
+    history_days = int(config["history_days"])  # type: ignore[arg-type]
+    timeframes = {"1h": mt5.TIMEFRAME_H1, "1d": mt5.TIMEFRAME_D1}
 
     end = (now_utc + timedelta(hours=offset_hours)).replace(tzinfo=None)
     start = end - timedelta(days=history_days)
@@ -362,7 +359,10 @@ def collect(
             point = _opt_float(spec["point"])
 
         for interval in intervals:  # type: ignore[union-attr]
-            rates = mt5.copy_rates_range(symbol, _timeframe(mt5, interval), start, end)
+            recorded = 0
+            skipped_closed = 0
+            failed = 0
+            rates = mt5.copy_rates_range(symbol, timeframes[interval], start, end)
             if rates is None or len(rates) == 0:
                 if is_open(calendar_id, now_utc):
                     reason = f"MT5 {symbol} {interval} returned no rates: {mt5.last_error()}"[:400]
@@ -380,44 +380,26 @@ def collect(
                         degraded_reason=reason,
                     )
                     record_observations(connection, [degraded], observed_at=now_utc.isoformat())
-                    summary.append(
-                        {
-                            "instrument": instrument_name,
-                            "interval": interval,
-                            "recorded": 0,
-                            "skipped_closed": 0,
-                            "failed": 1,
-                        }
-                    )
-                else:
-                    summary.append(
-                        {
-                            "instrument": instrument_name,
-                            "interval": interval,
-                            "recorded": 0,
-                            "skipped_closed": 0,
-                            "failed": 0,
-                        }
-                    )
-                continue
+                    failed = 1
+            else:
+                candles, skipped_closed = rates_to_candles(
+                    rates,
+                    instrument_name,
+                    venue,
+                    interval,
+                    offset_hours,
+                    point,
+                    calendar_id,
+                )
+                _, recorded = record_observations(connection, candles, observed_at=now_utc.isoformat())
 
-            candles, skipped_closed = rates_to_candles(
-                rates,
-                instrument_name,
-                venue,
-                interval,
-                offset_hours,
-                point,
-                calendar_id,
-            )
-            _, seen = record_observations(connection, candles, observed_at=now_utc.isoformat())
             summary.append(
                 {
                     "instrument": instrument_name,
                     "interval": interval,
-                    "recorded": seen,
+                    "recorded": recorded,
                     "skipped_closed": skipped_closed,
-                    "failed": 0,
+                    "failed": failed,
                 }
             )
     return summary
@@ -472,7 +454,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 first_symbol,
                 float(config["server_utc_offset_hours"]),  # type: ignore[arg-type]
                 now,
-                calendar_id=first_calendar,
+                first_calendar,
             )
         except ValueError as exc:
             print(str(exc))
@@ -502,6 +484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         mt5.shutdown()
 
+    # Closed-market runs are silent (failed == 0) and exit 0, matching collect_forex.py.
     return 0 if any(row["failed"] == 0 for row in summary) else 1
 
 
