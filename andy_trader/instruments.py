@@ -66,7 +66,8 @@ INSTRUMENTS = [
     _forex("EUR-JPY"),
     _forex("GBP-JPY"),
     # Gold pip and lot specifications are broker-dependent until a feed is chosen.
-    Instrument("XAU-USD", "gold", "XAU", "USD", "xau_ny_close", max_leverage=100.0),
+    Instrument("XAU-USD", "gold", "XAU", "USD", "xau_ny_close", max_leverage=100.0,
+               venue_symbols={"bybit": "XAUUSDT"}),
 ]
 
 
