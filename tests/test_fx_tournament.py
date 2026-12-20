@@ -20,7 +20,8 @@ def series(trend):
     rng = random.Random(31415)
     dates = []
     day = date(2018, 1, 1)
-    while day < date(2021, 1, 1):
+    end = date(2030 if trend else 2021, 1, 1)
+    while day < end:
         if day.weekday() < 5:
             dates.append(day)
         day += timedelta(days=1)
@@ -133,6 +134,15 @@ def test_noise_loser_log_and_append_only_runs(tmp_path):
                  "Top 10 losers by Sharpe", "Reasons | Next try", "Random null band", "Losers by reason"]:
         assert text in report
     top = max((r for r in losers if r["sharpe"] is not None), key=lambda r: r["sharpe"])
+    rule = dict(expand(top["family"]))[top["label"]]
+    returns = run_backtest(top["label"], "EUR-USD", dates, closes, rule(closes),
+                           leverage=1, round_trip_cost_bps=2).daily_returns
+    mean, sd = fmean(returns), pstdev(returns)
+    trial_sharpes = [r["sharpe"] / math.sqrt(252) for r in losers if r["sharpe"] is not None]
+    expected_dsr = fx.deflated_sharpe(mean / sd, len(losers), pstdev(trial_sharpes)**2, len(returns),
+                                      fmean(((r - mean) / sd)**3 for r in returns),
+                                      fmean(((r - mean) / sd)**4 for r in returns))
+    assert top["deflated_sharpe"] == pytest.approx(expected_dsr)
     assert top["label"] in report and top["next_try"] in report
     count = sum("Deflated Sharpe" in r["reason_types"] for r in losers)
     assert f"| Deflated Sharpe | {count} |" in report
@@ -151,7 +161,11 @@ def test_trend_survives_at_low_cost_but_not_high_cost(tmp_path):
         for r in survivors:
             assert r["family"] not in fx.NULL_FAMILIES and r["sharpe"] > max(0, r["null_band"])
             assert r["deflated_sharpe"] >= 0.95 and r["group_rc_pvalue"] < 0.05 and r["oos_sharpe"] > 0
-        assert len(low["leverage_rows"]) == 2 * len(survivors)
+        assert sorted((r["label"], r["leverage"]) for r in low["leverage_rows"]) == sorted(
+            (r["label"], leverage) for r in survivors for leverage in OPTIONS["leverages"])
+        baseline = db.execute("SELECT label FROM strategy_results WHERE run_id=? AND leverage=1 ORDER BY label",
+                              (low["run_id"],)).fetchall()
+        assert baseline == sorted((r["label"],) for r in low["rows"])
         rule = dict(expand(winner["family"]))[winner["label"]]
         expected = run_backtest(winner["label"], "EUR-USD", dates, closes, rule(closes),
                                 round_trip_cost_bps=2, leverage=3)

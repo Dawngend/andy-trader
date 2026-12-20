@@ -192,7 +192,8 @@ def run_group(instrument, dates, closes, *, round_trip_cost_bps, leverages, trai
     rc = reality_check_pvalue(matrix, bootstrap=bootstrap, mean_block=mean_block, seed=seed)
     band = null_band(results)
     _, _, oos = _walk_forward(dates, closes, positions, train_years, test_years, round_trip_cost_bps)
-    sharpes = [r.sharpe / ANNUAL_SCALE for r in results if r.sharpe is not None]
+    sharpes = [r.sharpe / ANNUAL_SCALE for r in results
+               if _family(r.label) not in NULL_FAMILIES and r.sharpe is not None]
     variance = float(np.var(sharpes)) if sharpes else None
     trials = sum(_family(label) not in NULL_FAMILIES for label in positions)
     rows, leverage_rows = [], []
@@ -254,7 +255,7 @@ def run_tournament(connection, instruments, *, round_trip_cost_bps, leverages, t
         leverage_rows.extend(extra)
     with connection:
         connection.execute(_SCHEMA)
-        for batch in (rows, leverage_rows):
+        for batch in (rows, (row for row in leverage_rows if row["leverage"] != 1.0)):
             connection.executemany(_INSERT, ({**row, "run_id": run_id, "created_at": created,
                                               "reasons": json.dumps(row["reasons"])} for row in batch))
     return dict(run_id=run_id, cost_bps=round_trip_cost_bps, bootstrap=bootstrap, seed=seed,
