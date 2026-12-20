@@ -1,5 +1,7 @@
 """Tests for the pre-model question: can this horizon be traded at all?"""
 
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 import sqlite3
 
 import pytest
@@ -9,6 +11,7 @@ from andy_trader.economics import (
     average_absolute_move_bps,
     evaluate_horizon,
 )
+from andy_trader.fx_costs import round_trip_bps
 from andy_trader.store import Candle, initialize_database, record_observations
 
 
@@ -109,3 +112,49 @@ def test_a_flat_market_has_no_measurable_move() -> None:
     # A market that never moves cannot be traded, and must not report a
     # break-even of 50% as though it were a coin flip worth taking.
     assert evaluate_horizon(connection, instrument="BTC-USD", interval="1h") is None
+
+
+def test_crypto_default_is_unchanged_and_a_lower_cost_only_changes_cost_fields() -> None:
+    connection = _conn()
+    closes = [100_000.0 * (1.001 if i % 2 else 1.0) for i in range(60)]
+    _series(connection, closes, interval="1h")
+
+    result = evaluate_horizon(connection, instrument="BTC-USD", interval="1h")
+    assert result is not None
+    assert result == evaluate_horizon(
+        connection, instrument="BTC-USD", interval="1h", round_trip_bps=30.0
+    )
+    cheaper = evaluate_horizon(
+        connection, instrument="BTC-USD", interval="1h", round_trip_bps=2.0
+    )
+    assert cheaper == replace(
+        result, round_trip_bps=2.0, break_even_win_rate=0.5 + 2.0 / (2.0 * result.average_move_bps)
+    )
+    assert cheaper.cost_share_of_move < result.cost_share_of_move
+    assert cheaper.verdict == "hard"
+
+
+@pytest.mark.parametrize("instrument", ["EUR-USD", "XAU-USD"])
+def test_closing_markets_require_an_explicit_cost_and_exclude_reopening_gaps(instrument):
+    connection = _conn()
+    friday = datetime(2026, 12, 18, 21, tzinfo=UTC)
+    sunday = datetime(2026, 12, 20, 22, tzinfo=UTC)
+    candles = []
+    for start, price in [(friday, 100.0), (sunday, 200.0)]:
+        for i in range(15):
+            when = start + timedelta(minutes=i)
+            close = price * 1.01**i
+            candles.append(
+                Candle(instrument, "paper", "1m", when.isoformat(), close, close, close, close, 1.0)
+            )
+    record_observations(connection, candles)
+
+    with pytest.raises(ValueError, match="explicit round_trip_bps"):
+        evaluate_horizon(connection, instrument=instrument, interval="1m")
+    result = evaluate_horizon(
+        connection, instrument=instrument, interval="1m", round_trip_bps=round_trip_bps(1.0, 0.5)
+    )
+    assert result is not None
+    assert result.average_move_bps == pytest.approx(100.0)
+    assert result.round_trip_bps == 2.0
+    assert result.break_even_win_rate == pytest.approx(0.51)

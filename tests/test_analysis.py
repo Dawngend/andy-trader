@@ -1,12 +1,15 @@
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from andy_trader.analysis import (
     AnalysisError,
+    closes_within_sessions,
     format_profiles,
     profile_closes,
     profile_instruments,
+    reopening_gap_returns,
     returns,
 )
 from andy_trader.store import Candle, connect, record_observations
@@ -119,3 +122,31 @@ def test_report_labels_an_unwinnable_barrier(tmp_path: Path) -> None:
 
 def test_report_handles_having_nothing_to_say() -> None:
     assert "No instrument" in format_profiles([])
+
+
+def test_closing_calendar_profiles_moves_within_sessions_and_reports_the_gap() -> None:
+    friday = datetime(2026, 12, 18, 21, tzinfo=UTC)
+    sunday = datetime(2026, 12, 20, 22, tzinfo=UTC)
+    timestamps = [start + timedelta(minutes=i) for start in (friday, sunday) for i in range(10)]
+    before, after = [100.0, 101.0] * 5, [200.0, 202.0] * 5
+    closes = before + after
+    calendar_id = "fx_ny_close"
+    expected = returns(before) + returns(after)
+
+    assert closes_within_sessions(closes, timestamps, calendar_id) == expected
+    assert reopening_gap_returns(closes, timestamps, calendar_id) == [(200.0 - 101.0) / 101.0]
+    profile = profile_closes("EUR-USD", closes, timestamps=timestamps, calendar_id=calendar_id)
+    assert profile.mean_abs_move == pytest.approx(sum(abs(move) for move in expected) / len(expected))
+    assert profile.volatility < 0.02
+
+    assert closes_within_sessions(closes, timestamps, "24x7") == returns(closes)
+    assert reopening_gap_returns(closes, timestamps, "24x7") == []
+    assert profile_closes("BTC-USD", closes, timestamps=timestamps, calendar_id="24x7") == (
+        profile_closes("BTC-USD", closes)
+    )
+
+
+def test_return_ending_at_friday_close_is_not_within_the_open_session() -> None:
+    close = datetime(2026, 12, 18, 22, tzinfo=UTC)
+    timestamps = [close - timedelta(minutes=1), close]
+    assert closes_within_sessions([100.0, 101.0], timestamps, "fx_ny_close") == []

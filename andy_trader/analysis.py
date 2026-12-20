@@ -18,10 +18,12 @@ matter, and conflating them is the mistake this module is meant to prevent.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import sqlite3
 import statistics
 from typing import Sequence
 
+from andy_trader.market_calendar import current_session_open, is_open
 from andy_trader.predict import load_closes
 
 # 10 bps fee plus 5 bps slippage, charged on entry and on exit. Matches the
@@ -75,11 +77,51 @@ def returns(closes: Sequence[float]) -> list[float]:
     return out
 
 
+def _session_returns(
+    closes: Sequence[float], timestamps: Sequence[datetime], calendar_id: str, *, gaps: bool
+) -> list[float]:
+    if len(closes) != len(timestamps):
+        raise AnalysisError("each close needs a matching timestamp")
+    if calendar_id == "24x7":
+        return [] if gaps or len(closes) < 2 else returns(closes)
+
+    out = []
+    previous_session = None
+    for i, when in enumerate(timestamps):
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        session = current_session_open(calendar_id, when) if is_open(calendar_id, when) else None
+        same_session = session is not None and session == previous_session
+        if i and same_session != gaps:
+            previous = closes[i - 1]
+            if previous <= 0:
+                raise AnalysisError(f"non-positive close {previous!r} makes a return undefined")
+            out.append((closes[i] - previous) / previous)
+        previous_session = session
+    return out
+
+
+def closes_within_sessions(
+    closes: Sequence[float], timestamps: Sequence[datetime], calendar_id: str
+) -> list[float]:
+    """Return close-to-close moves with both timestamps in the same open session."""
+    return _session_returns(closes, timestamps, calendar_id, gaps=False)
+
+
+def reopening_gap_returns(
+    closes: Sequence[float], timestamps: Sequence[datetime], calendar_id: str
+) -> list[float]:
+    """Return the close-to-close moves excluded by the open-session filter."""
+    return _session_returns(closes, timestamps, calendar_id, gaps=True)
+
+
 def profile_closes(
     instrument: str,
     closes: Sequence[float],
     *,
     round_trip: float = DEFAULT_ROUND_TRIP,
+    timestamps: Sequence[datetime] | None = None,
+    calendar_id: str = "24x7",
 ) -> VolatilityProfile:
     if round_trip < 0:
         raise AnalysisError(f"round_trip cannot be negative, got {round_trip!r}")
@@ -88,7 +130,14 @@ def profile_closes(
             f"{instrument} has {len(closes)} closes; need at least {MINIMUM_BARS} "
             "for a volatility estimate that is not noise"
         )
-    rets = returns(closes)
+    if calendar_id == "24x7":
+        rets = returns(closes)
+    else:
+        if timestamps is None:
+            raise AnalysisError("timestamps are required for a closing calendar")
+        rets = closes_within_sessions(closes, timestamps, calendar_id)
+        if not rets:
+            raise AnalysisError(f"{instrument} has no within-session returns")
     mean_abs = statistics.fmean(abs(r) for r in rets)
     # Population standard deviation, not sample: this is a description of the
     # observed window, not an inference about a wider population.
