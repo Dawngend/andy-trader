@@ -1,0 +1,140 @@
+{
+  "venue": "mt5_demo",
+  "symbol_map": {
+    "EUR-USD": "EURUSD",
+    "GBP-USD": "GBPUSD",
+    "USD-JPY": "USDJPY",
+    "AUD-USD": "AUDUSD",
+    "USD-CAD": "USDCAD",
+    "USD-CHF": "USDCHF",
+    "NZD-USD": "NZDUSD",
+    "EUR-GBP": "EURGBP",
+    "EUR-JPY": "EURJPY",
+    "GBP-JPY": "GBPJPY",
+    "XAU-USD": "XAUUSD"
+  },
+  "instruments": [
+    "EUR-USD",
+    "GBP-USD",
+    "USD-JPY",
+    "AUD-USD",
+    "USD-CAD",
+    "USD-CHF",
+    "NZD-USD",
+    "XAU-USD"
+  ],
+  "account_currency": "USD",
+  "starting_equity": 100000.0,
+  "stop_out_fraction": 0.5,
+  "assumed_half_spread_bps": {
+    "EUR-USD": 0.09179533319446138,
+    "GBP-USD": 0.07785191009625993,
+    "USD-JPY": 0.09513450433675641,
+    "AUD-USD": 0.2843534513403,
+    "USD-CAD": 0.107846555920145,
+    "USD-CHF": 0.37554924076429896,
+    "NZD-USD": 0.3470715835144469,
+    "XAU-USD": 0.04750797178032459
+  },
+  "swap_bps_per_day": {
+    "EUR-USD": {
+      "long": 0.06562725593692283,
+      "short": 0.09375322276703263
+    },
+    "GBP-USD": {
+      "long": 0.01566011290941408,
+      "short": 0.17226124200355486
+    },
+    "USD-JPY": {
+      "long": 0.006180966332276388,
+      "short": 0.037085797993658326
+    },
+    "AUD-USD": {
+      "long": -0.9753378849101296,
+      "short": 2.2912699518523683
+    },
+    "USD-CAD": {
+      "long": 0.05544159228253036,
+      "short": 0.02772079614126518
+    },
+    "USD-CHF": {
+      "long": -0.011503640902345595,
+      "short": 0.11503640902345594
+    },
+    "NZD-USD": {
+      "long": -0.5230223218455217,
+      "short": 1.251517698701784
+    },
+    "XAU-USD": {
+      "long": 0.345458184480154,
+      "short": 0.12611965465148478
+    }
+  },
+  "quote_to_account_rate": {
+    "EUR-USD": 1.0,
+    "GBP-USD": 1.0,
+    "USD-JPY": "inverse_close",
+    "AUD-USD": 1.0,
+    "USD-CAD": "inverse_close",
+    "USD-CHF": "inverse_close",
+    "NZD-USD": 1.0,
+    "XAU-USD": 1.0
+  },
+  "excluded": {
+    "EUR-GBP": "cross currency cannot convert to USD",
+    "EUR-JPY": "cross currency cannot convert to USD",
+    "GBP-JPY": "cross currency cannot convert to USD"
+  },
+  "books": [
+    {
+      "id": "flat_x10",
+      "mode": "flat",
+      "leverage": 10.0,
+      "margin_budget_per_slot": 1000.0
+    },
+    {
+      "id": "shared_x50",
+      "mode": "shared",
+      "leverage": 50.0,
+      "risk_fraction": 0.01,
+      "stop_vol_multiple": 2.0,
+      "target_vol_multiple": 4.0
+    }
+  ],
+  "blackout_minutes_before": 30.0,
+  "blackout_minutes_after": 15.0,
+  "blackout_min_impact": "high",
+  "exposure_cap_units": 3.0,
+  "kill_switch_path": "D:/Andy Trader/FX_KILL_SWITCH",
+  "max_lots_per_order": 1.0,
+  "max_leverage": 100.0,
+  "max_orders_per_hour": 6,
+  "max_price_drift_bps": 100.0,
+  "expiry_seconds": 3600.0,
+  "magic": 20261220,
+  "deviation_points": 20,
+  "daily_loss_cap": 3000.0,
+  "reconcile_after_seconds": 600.0,
+  "gate": {
+    "round_trip_cost_bps": 2.0,
+    "min_effective_days": 100.0,
+    "recent_days": 60.0,
+    "null_labels": [
+      "seeded_random(seed=0)",
+      "seeded_random(seed=1)",
+      "seeded_random(seed=2)",
+      "seeded_random(seed=3)",
+      "seeded_random(seed=4)",
+      "seeded_random(seed=5)",
+      "seeded_random(seed=6)",
+      "seeded_random(seed=7)",
+      "seeded_random(seed=8)",
+      "seeded_random(seed=9)"
+    ]
+  },
+  "lifecycle": {
+    "min_settled": 60,
+    "alpha": 0.05,
+    "recent_n": 20
+  }
+}
