@@ -15,6 +15,11 @@ from andy_trader.instruments import INSTRUMENTS
 
 DEFAULT_DB_FILENAME = "crypto_observations.db"
 BUSY_TIMEOUT_SECONDS = 30
+_QUOTE_COLUMNS = (
+    "bid_open", "bid_high", "bid_low", "bid_close",
+    "ask_open", "ask_high", "ask_low", "ask_close", "spread_bps",
+)
+_SETTLEMENT_TOLERANCE_MINUTES = 90
 
 # Horizons the settlement job knows how to resolve. Adding one here without
 # adding it to _HORIZON_DELTAS makes every prediction at that horizon
@@ -75,6 +80,15 @@ class Candle:
     volume: float | None
     degraded: bool = False
     degraded_reason: str | None = None
+    bid_open: float | None = None
+    bid_high: float | None = None
+    bid_low: float | None = None
+    bid_close: float | None = None
+    ask_open: float | None = None
+    ask_high: float | None = None
+    ask_low: float | None = None
+    ask_close: float | None = None
+    spread_bps: float | None = None
 
     def content_hash(self) -> str:
         """Hash the values, not the observation time.
@@ -100,6 +114,12 @@ class Candle:
                 "degraded" if self.degraded else "ok",
             )
         )
+        quotes = (
+            self.bid_open, self.bid_high, self.bid_low, self.bid_close,
+            self.ask_open, self.ask_high, self.ask_low, self.ask_close, self.spread_bps,
+        )
+        if any(value is not None for value in quotes):
+            payload += "|" + "|".join(_fmt(value) for value in quotes)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
@@ -176,10 +196,25 @@ def initialize_database(connection: sqlite3.Connection) -> None:
             degraded_reason TEXT,
             first_seen_at TEXT NOT NULL,
             last_seen_at TEXT NOT NULL,
-            times_seen INTEGER NOT NULL DEFAULT 1
+            times_seen INTEGER NOT NULL DEFAULT 1,
+            bid_open REAL,
+            bid_high REAL,
+            bid_low REAL,
+            bid_close REAL,
+            ask_open REAL,
+            ask_high REAL,
+            ask_low REAL,
+            ask_close REAL,
+            spread_bps REAL
         )
         """
     )
+    observation_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(crypto_observations)")
+    }
+    for column in _QUOTE_COLUMNS:
+        if column not in observation_columns:
+            connection.execute(f"ALTER TABLE crypto_observations ADD COLUMN {column} REAL")
     for index_sql in (
         "CREATE INDEX IF NOT EXISTS crypto_observations_lookup "
         "ON crypto_observations(instrument, interval, open_time)",
@@ -345,8 +380,9 @@ def record_observations(
             """
             INSERT INTO crypto_observations
             (content_hash, instrument, venue, interval, open_time, open, high, low, close,
-             volume, degraded, degraded_reason, first_seen_at, last_seen_at, times_seen)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+             volume, degraded, degraded_reason, first_seen_at, last_seen_at, times_seen,
+             bid_open, bid_high, bid_low, bid_close, ask_open, ask_high, ask_low, ask_close, spread_bps)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(content_hash) DO UPDATE SET
                 -- never backwards: an out-of-order refetch must not erase later evidence
                 last_seen_at = MAX(crypto_observations.last_seen_at, excluded.last_seen_at),
@@ -367,6 +403,15 @@ def record_observations(
                 candle.degraded_reason,
                 now,
                 now,
+                candle.bid_open,
+                candle.bid_high,
+                candle.bid_low,
+                candle.bid_close,
+                candle.ask_open,
+                candle.ask_high,
+                candle.ask_low,
+                candle.ask_close,
+                candle.spread_bps,
             ),
         )
         # rowcount is 1 for both INSERT and the upsert path, so compare timestamps
@@ -445,6 +490,20 @@ def settlement_fallback_grace(interval: str) -> timedelta:
     return min(horizon_delta(interval) * bars, SETTLEMENT_MAX_GRACE)
 
 
+def settlement_grace_elapsed(
+    calendar_id: str, resolves_at: datetime, now: datetime, interval: str
+) -> bool:
+    grace = settlement_fallback_grace(interval)
+    resolves_at, now = _as_utc(resolves_at), _as_utc(now)
+    if calendar_id == "24x7":
+        return now > resolves_at + grace
+
+    # market_calendar imports horizon_delta from this module.
+    from andy_trader.market_calendar import trading_age_minutes
+
+    return trading_age_minutes(calendar_id, resolves_at, now) > grace.total_seconds() / 60
+
+
 def price_moments(row: Mapping[str, object], interval: str) -> tuple[datetime, ...]:
     """The moments at which a stored close is known to have been the price.
 
@@ -480,7 +539,7 @@ def close_price_at(
     at_iso: str,
     *,
     interval: str = "1h",
-    tolerance_minutes: int = 90,
+    tolerance_minutes: int = _SETTLEMENT_TOLERANCE_MINUTES,
     now_iso: str | None = None,
 ) -> tuple[float | None, str]:
     """The first known price at or after `at_iso`, and a note explaining it.
@@ -506,6 +565,50 @@ def close_price_at(
     says so in the note, rather than staying pending forever.
     """
 
+    row, note = _price_row_at(connection, instrument, at_iso, interval, tolerance_minutes, now_iso)
+    return (None if row is None else float(row["close"])), note
+
+
+def quote_at(
+    connection: sqlite3.Connection,
+    instrument: str,
+    venue_or_none: str | None,
+    interval: str,
+    at: str | datetime,
+) -> tuple[float, float, float] | None:
+    """Return the bid, ask, and mid of the bar selected by the close lookup rules."""
+    at_iso = at.isoformat() if isinstance(at, datetime) else at
+    row, _ = _price_row_at(
+        connection, instrument, at_iso, interval, _SETTLEMENT_TOLERANCE_MINUTES,
+        venue=venue_or_none,
+    )
+    if row is None:
+        return None
+    quote = connection.execute(
+        """
+        SELECT bid_close, ask_close FROM crypto_observations
+        WHERE content_hash = ? AND bid_close IS NOT NULL AND ask_close IS NOT NULL
+        """,
+        (row["content_hash"],),
+    ).fetchone()
+    if quote is None:
+        return None
+    bid, ask = quote
+    return bid, ask, (bid + ask) / 2
+
+
+def _price_row_at(
+    connection: sqlite3.Connection,
+    instrument: str,
+    at_iso: str,
+    interval: str,
+    tolerance_minutes: int,
+    now_iso: str | None = None,
+    *,
+    venue: str | None = None,
+    calendar_id: str = "24x7",
+) -> tuple[sqlite3.Row | None, str]:
+
     target = _as_utc(datetime.fromisoformat(at_iso))
     window = timedelta(minutes=tolerance_minutes)
     bar = horizon_delta(interval)
@@ -515,8 +618,10 @@ def close_price_at(
         FROM crypto_observations
         WHERE instrument = ? AND interval = ? AND degraded = 0 AND close IS NOT NULL
           AND open_time BETWEEN ? AND ?
+          AND (? IS NULL OR venue = ?)
         """,
-        (instrument, interval, (target - window - bar).isoformat(), (target + window).isoformat()),
+        (instrument, interval, (target - window - bar).isoformat(), (target + window).isoformat(),
+         venue, venue),
     ).fetchall()
     moments = [(moment, row) for row in rows for moment in price_moments(row, interval)]
 
@@ -534,15 +639,15 @@ def close_price_at(
     after = [(m, row) for m, row in moments if target <= m <= target + window]
     if after:
         moment, row = best(after, latest=False)
-        return float(row["close"]), (
+        return row, (
             f"{row['venue']} {interval} close at {row['open_time']}, price as of {moment.isoformat()}"
         )
 
     now = _as_utc(datetime.fromisoformat(now_iso)) if now_iso else datetime.now(UTC)
     before = [(m, row) for m, row in moments if target - window <= m < target]
-    if now > target + window + settlement_fallback_grace(interval) and before:
+    if before and settlement_grace_elapsed(calendar_id, target + window, now, interval):
         moment, row = best(before, latest=True)
-        return float(row["close"]), (
+        return row, (
             f"{row['venue']} {interval} close at {row['open_time']}, price as of {moment.isoformat()} "
             f"(latest price before {at_iso}; nothing was captured after it)"
         )
@@ -596,7 +701,7 @@ def settle_due_predictions(
     *,
     now_iso: str | None = None,
     interval: str = "1h",
-    tolerance_minutes: int = 90,
+    tolerance_minutes: int = _SETTLEMENT_TOLERANCE_MINUTES,
     horizons: Collection[str] | None = None,
 ) -> dict[str, int]:
     """Resolve every prediction whose horizon has elapsed.
@@ -619,9 +724,11 @@ def settle_due_predictions(
         selected = tuple(horizons)
 
     query = """
-        SELECT id, instrument, reference_price, resolves_at
-        FROM crypto_predictions
-        WHERE settled_at IS NULL AND resolves_at <= ?
+        SELECT p.id, p.instrument, p.reference_price, p.resolves_at,
+               COALESCE(i.calendar_id, '24x7') AS calendar_id
+        FROM crypto_predictions AS p
+        LEFT JOIN instruments AS i ON i.instrument = p.instrument
+        WHERE p.settled_at IS NULL AND p.resolves_at <= ?
     """
     params: list[object] = [now]
     if selected == "exclude_fast":
@@ -640,17 +747,19 @@ def settle_due_predictions(
     settled = 0
     unresolvable = 0
     for row in pending:
-        price, note = close_price_at(
+        observation, note = _price_row_at(
             connection,
             row["instrument"],
             row["resolves_at"],
-            interval=interval,
-            tolerance_minutes=tolerance_minutes,
-            now_iso=now,
+            interval,
+            tolerance_minutes,
+            now,
+            calendar_id=row["calendar_id"],
         )
-        if price is None:
+        if observation is None:
             unresolvable += 1
             continue
+        price = float(observation["close"])
         outcome_up = 1 if price > float(row["reference_price"]) else 0
         connection.execute(
             """

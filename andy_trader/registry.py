@@ -38,8 +38,20 @@ class ModelRegistryEntry:
     id: int | None = None
 
 
+def _add_track_columns(connection: sqlite3.Connection, table: str) -> None:
+    columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+    for name, definition in (
+        ("track", "TEXT NOT NULL DEFAULT 'direction'"),
+        ("metric_name", "TEXT NOT NULL DEFAULT 'brier_skill'"),
+        ("holdout_metric", "REAL"),
+        ("baseline_metric", "REAL"),
+    ):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
 def initialize_registry(connection: sqlite3.Connection) -> None:
-    """Create model_registry table and associated indexes."""
+    """Create model_registry, its indexes, and continuous_predictions."""
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS model_registry (
@@ -62,16 +74,43 @@ def initialize_registry(connection: sqlite3.Connection) -> None:
             base_rate_brier_skill REAL NOT NULL,
             promoted INTEGER NOT NULL DEFAULT 0,
             promotion_reason TEXT NOT NULL,
-            weights_path TEXT
+            weights_path TEXT,
+            track TEXT NOT NULL DEFAULT 'direction',
+            metric_name TEXT NOT NULL DEFAULT 'brier_skill',
+            holdout_metric REAL,
+            baseline_metric REAL
         )
         """
     )
+    _add_track_columns(connection, "model_registry")
     for index_sql in (
         "CREATE INDEX IF NOT EXISTS model_registry_lookup "
         "ON model_registry(instrument, interval, horizon, trained_at)",
         "CREATE INDEX IF NOT EXISTS model_registry_promoted ON model_registry(promoted)",
     ):
         connection.execute(index_sql)
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS continuous_predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            predictor TEXT NOT NULL,
+            instrument TEXT NOT NULL,
+            horizon TEXT NOT NULL,
+            target_type TEXT NOT NULL,
+            predicted_value REAL NOT NULL,
+            lower_bound REAL,
+            upper_bound REAL,
+            reference_value REAL,
+            mode TEXT NOT NULL,
+            features_json TEXT,
+            created_at TEXT NOT NULL,
+            resolves_at TEXT NOT NULL,
+            settled_at TEXT,
+            realized_value REAL,
+            settle_note TEXT
+        )
+        """
+    )
 
 
 def initialize_demotions(connection: sqlite3.Connection) -> None:
@@ -88,10 +127,15 @@ def initialize_demotions(connection: sqlite3.Connection) -> None:
             live_skill REAL NOT NULL,
             live_call_count INTEGER NOT NULL,
             base_rate_live_skill REAL NOT NULL,
-            reason TEXT NOT NULL
+            reason TEXT NOT NULL,
+            track TEXT NOT NULL DEFAULT 'direction',
+            metric_name TEXT NOT NULL DEFAULT 'brier_skill',
+            holdout_metric REAL,
+            baseline_metric REAL
         )
         """
     )
+    _add_track_columns(connection, "model_demotions")
     connection.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS model_demotions_model_id "
         "ON model_demotions(model_id)"
