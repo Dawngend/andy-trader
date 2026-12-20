@@ -761,14 +761,51 @@ def _check_live_send_path() -> ReadinessCheck:
         for name in _find_forbidden_imports(tree):
             forbidden.append(f"{filename}: {name}")
 
-    passed = not problems and send_ok and not forbidden
+    order_send_token = "order_send" + "("
+    sender_name = "mt5_demo_sender.py"
+    stray_senders = []
+    for py_file in sorted(root.glob("*.py")):
+        if py_file.name == sender_name:
+            continue
+        try:
+            text = py_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            problems.append(f"unreadable {py_file.name}: {exc}")
+            continue
+        if order_send_token in text:
+            stray_senders.append(py_file.name)
+
+    demo_guard_ok = False
+    demo_guard_detail = f"missing {sender_name}"
+    sender_path = root / sender_name
+    if sender_path.is_file():
+        try:
+            sender_text = sender_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            problems.append(f"unreadable {sender_name}: {exc}")
+            demo_guard_detail = f"unreadable {sender_name}"
+        else:
+            if "ACCOUNT_TRADE_MODE_DEMO" in sender_text:
+                demo_guard_ok = True
+                demo_guard_detail = f"{sender_name} contains ACCOUNT_TRADE_MODE_DEMO guard"
+            else:
+                demo_guard_detail = f"{sender_name} is missing ACCOUNT_TRADE_MODE_DEMO guard"
+    else:
+        problems.append(f"missing {sender_name}")
+
+    passed = not problems and send_ok and not forbidden and not stray_senders and demo_guard_ok
     parts = [*problems, send_detail]
     if forbidden:
         parts.append(f"forbidden network imports found: {', '.join(forbidden)}")
     else:
         parts.append("forbidden network imports in fx_orders.py and fx_book.py: none")
+    if stray_senders:
+        parts.append(f"unexpected MT5 order send call in: {', '.join(stray_senders)}")
+    else:
+        parts.append(f"MT5 order send calls outside {sender_name}: none")
+    parts.append(demo_guard_detail)
     parts.append(
-        "passing every check does not enable trading because no sender exists in this repository"
+        "the only sender in this repository is demo only and no real money sender exists"
     )
     return ReadinessCheck("live_send_path", passed, "; ".join(parts))
 

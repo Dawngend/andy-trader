@@ -64,7 +64,7 @@ def check_by_name(report: fx_readiness.ReadinessReport, name: str) -> fx_readine
 def copy_clean_sources(dest: Path) -> Path:
     dest.mkdir(parents=True, exist_ok=True)
     src_dir = Path(fx_orders.__file__).resolve().parent
-    for filename in ("fx_orders.py", "fx_book.py"):
+    for filename in ("fx_orders.py", "fx_book.py", "mt5_demo_sender.py"):
         shutil.copy2(src_dir / filename, dest / filename)
     return dest
 
@@ -435,7 +435,35 @@ def test_live_send_path_check_passes_clean_and_fails_on_send_or_network_import(d
     clean_check = check_by_name(clean_report, "live_send_path")
     assert clean_check.passed is True
     assert "NotImplementedError" in clean_check.evidence
-    assert "no sender exists" in clean_check.evidence
+    assert "ACCOUNT_TRADE_MODE_DEMO" in clean_check.evidence
+    assert "demo only" in clean_check.evidence
+    assert "no real money sender exists" in clean_check.evidence
+
+    # Stray order_send( in another file -> fails check 12.
+    src_stray = copy_clean_sources(tmp_path / "src_stray")
+    (src_stray / "stray_sender.py").write_text("mt5.order_send({})\n", encoding="utf-8")
+    monkeypatch.setattr(fx_readiness, "source_root", lambda: src_stray)
+
+    stray_report = fx_readiness.evaluate_readiness(db, cfg, NOW, **DEFAULT_THRESHOLDS)
+    stray_check = check_by_name(stray_report, "live_send_path")
+    assert stray_check.passed is False
+    assert "stray_sender.py" in stray_check.evidence
+
+    # Sender without ACCOUNT_TRADE_MODE_DEMO guard -> fails check 12.
+    src_no_guard = copy_clean_sources(tmp_path / "src_no_guard")
+    sender_file = src_no_guard / "mt5_demo_sender.py"
+    sender_text = sender_file.read_text(encoding="utf-8")
+    assert "ACCOUNT_TRADE_MODE_DEMO" in sender_text
+    sender_file.write_text(
+        sender_text.replace("ACCOUNT_TRADE_MODE_DEMO", "REMOVED_GUARD"),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(fx_readiness, "source_root", lambda: src_no_guard)
+
+    no_guard_report = fx_readiness.evaluate_readiness(db, cfg, NOW, **DEFAULT_THRESHOLDS)
+    no_guard_check = check_by_name(no_guard_report, "live_send_path")
+    assert no_guard_check.passed is False
+    assert "ACCOUNT_TRADE_MODE_DEMO" in no_guard_check.evidence
 
     # Change send_order to return normally -> fails check 12.
     src_return = copy_clean_sources(tmp_path / "src_return")
