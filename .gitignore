@@ -25,6 +25,8 @@ research_data/
 .env
 .env.*
 !.env.example
+.fx-loop-run.log
+FX_KILL_SWITCH
 
 # Python
 __pycache__/
