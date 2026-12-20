@@ -31,6 +31,7 @@ def spec_from_registry(name: str, **overrides) -> InstrumentSpec:
 
 def pip_value_per_lot(spec: InstrumentSpec, quote_to_account_rate: float) -> float:
     """Value one pip using account currency units per unit of quote currency."""
+    _check_positive_finite(quote_to_account_rate, "quote-to-account rate")
     return spec.contract_size * spec.pip_size * quote_to_account_rate
 
 

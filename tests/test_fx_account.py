@@ -12,9 +12,9 @@ EXIT = ENTRY + timedelta(hours=1)
 EUR = spec_from_registry("EUR-USD")
 
 
-def open_eur(account, side="long", lots=0.1, bid=1.0, ask=1.0, leverage=100, **levels):
+def open_eur(account, side="long", lots=0.1, bid=1.0, ask=1.0, leverage=100, *, when=ENTRY, **levels):
     return account.open_position(
-        EUR, side, lots, bid, ask, leverage, ENTRY,
+        EUR, side, lots, bid, ask, leverage, when,
         base_to_account_rate=1.0, quote_to_account_rate=1.0, **levels,
     )
 
@@ -197,6 +197,47 @@ def test_swap_accrues_incrementally_on_entry_notional_and_settles_once(side, tri
     assert trade.swap == pytest.approx(expected)
     assert trade.net_pnl == pytest.approx(-expected)
     assert account.balance == pytest.approx(10_000 - expected)
+
+
+def test_swap_charged_across_the_weekend_matches_a_single_charge():
+    thursday = datetime(2026, 1, 8, 17, tzinfo=UTC)  # 12:00 NY
+    monday = datetime(2026, 1, 12, 23, tzinfo=UTC)  # 18:00 NY
+    wednesday = datetime(2026, 1, 14, 23, tzinfo=UTC)
+    split = MarginAccount("USD", 10_000, 0.5)
+    single = MarginAccount("USD", 10_000, 0.5)
+    split_position = open_eur(split, when=thursday)
+    single_position = open_eur(single, when=thursday)
+    assert split_position.charged_through == thursday
+
+    split.charge_swap(split_position.id, 0.3, 0, monday, triple_swap_weekday=2)
+    monday_position = split.positions[0]
+    assert monday_position.rollovers_charged == 3  # Thursday, Friday, Monday
+    assert monday_position.accrued_swap == pytest.approx(0.9)
+    assert monday_position.charged_through == monday - timedelta(hours=1)
+
+    split.charge_swap(split_position.id, 0.3, 0, wednesday, triple_swap_weekday=2)
+    single.charge_swap(single_position.id, 0.3, 0, wednesday, triple_swap_weekday=2)
+    wednesday_position = split.positions[0]
+    assert wednesday_position.rollovers_charged == 5
+    assert wednesday_position.accrued_swap == pytest.approx(2.1)  # Seven days at $0.30/day
+    assert wednesday_position.accrued_swap == single.positions[0].accrued_swap
+    assert wednesday_position.charged_through == wednesday - timedelta(hours=1)
+
+    split.charge_swap(split_position.id, 0.3, 0, wednesday, triple_swap_weekday=2)
+    assert split.positions[0] == wednesday_position
+
+
+def test_swap_from_friday_afternoon_to_monday_morning_charges_one_day():
+    friday = datetime(2026, 1, 9, 21, tzinfo=UTC)  # 16:00 NY
+    monday = datetime(2026, 1, 12, 15, tzinfo=UTC)  # 10:00 NY
+    account = MarginAccount("USD", 10_000, 0.5)
+    position = open_eur(account, when=friday)
+
+    account.charge_swap(position.id, 1, 0, monday, triple_swap_weekday=2)
+
+    assert account.positions[0].rollovers_charged == 1
+    assert account.positions[0].accrued_swap == 1.0
+    assert account.positions[0].charged_through == friday + timedelta(hours=1)
 
 
 def test_profit_target_releases_margin_before_any_forced_sale():

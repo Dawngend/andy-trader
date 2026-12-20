@@ -40,8 +40,10 @@ def test_invalid_conversion_cannot_create_zero_or_undefined_margin(rate):
 
 
 @pytest.mark.parametrize("rate", [0, -1, float("nan"), float("inf"), float("-inf")])
-def test_lot_sizing_rejects_invalid_conversion_rates(rate):
+def test_pip_value_and_lot_sizing_reject_invalid_conversion_rates(rate):
     spec = spec_from_registry("EUR-USD")
+    with pytest.raises(ValueError, match="quote-to-account rate"):
+        pip_value_per_lot(spec, rate)
     with pytest.raises(ValueError, match="quote-to-account rate"):
         lots_for_risk(spec, 10_000, 0.01, 0.002, rate)
     with pytest.raises(ValueError, match="base-to-account rate"):

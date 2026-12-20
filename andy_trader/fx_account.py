@@ -3,12 +3,11 @@
 from collections import ChainMap
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
 from math import isfinite
-from zoneinfo import ZoneInfo
 
-from andy_trader.fx_costs import count_rollovers, swap_cost_bps
+from andy_trader.fx_costs import rollover_times, swap_cost_bps
 from andy_trader.fx_sizing import InstrumentSpec, margin_required, notional_account
 
 
@@ -31,6 +30,7 @@ class Position:
     contract_size: float
     pip_size: float
     base_to_account_rate_at_entry: float
+    charged_through: datetime
     accrued_swap: float = 0.0
     rollovers_charged: int = 0
 
@@ -79,15 +79,6 @@ def _bracket_exit(position: Position, mark: float) -> str | None:
     if target is not None and (mark >= target if long else mark <= target):
         return "target"
     return None
-
-
-def _next_rollover(position: Position) -> datetime:
-    entry = position.entry_time
-    if entry.tzinfo is None:
-        entry = entry.replace(tzinfo=UTC)
-    local = entry.astimezone(ZoneInfo("America/New_York"))
-    close = local.replace(hour=17, minute=0, second=0, microsecond=0)
-    return close + timedelta(days=position.rollovers_charged + (local >= close))
 
 
 @dataclass
@@ -145,7 +136,7 @@ class MarginAccount:
             side=side, lots=lots, entry_price=fill, entry_time=when, leverage=leverage,
             margin=margin, stop_price=stop_price, target_price=target_price,
             contract_size=spec.contract_size, pip_size=spec.pip_size,
-            base_to_account_rate_at_entry=base_to_account_rate,
+            base_to_account_rate_at_entry=base_to_account_rate, charged_through=when,
         )
         self.positions.append(position)
         return position
@@ -193,16 +184,19 @@ class MarginAccount:
     ) -> None:
         index = self._position_index(position_id)
         position = self.positions[index]
-        total = count_rollovers(position.entry_time, now)
-        unpaid = total - position.rollovers_charged
-        if unpaid <= 0:
+        rollovers = rollover_times(position.charged_through, now)
+        if not rollovers:
             return
-        bps = swap_cost_bps(
-            position.side, swap_long_bps_per_day, swap_short_bps_per_day, unpaid,
-            triple_swap_weekday, _next_rollover(position) if triple_swap_weekday is not None else None,
-        )
         notional = position.lots * position.contract_size * position.base_to_account_rate_at_entry
+        # Add in rollover order so split calls use the same floating-point additions.
+        accrued_swap = position.accrued_swap
+        for rollover in rollovers:
+            bps = swap_cost_bps(
+                position.side, swap_long_bps_per_day, swap_short_bps_per_day, 1,
+                triple_swap_weekday, first_rollover=rollover,
+            )
+            accrued_swap += notional * bps / 10_000
         self.positions[index] = replace(
-            position, accrued_swap=position.accrued_swap + notional * bps / 10_000,
-            rollovers_charged=total,
+            position, charged_through=rollovers[-1], accrued_swap=accrued_swap,
+            rollovers_charged=position.rollovers_charged + len(rollovers),
         )

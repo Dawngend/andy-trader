@@ -1,10 +1,12 @@
 """Paper FX and gold trading costs in basis points."""
 
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time, timedelta
 import sqlite3
 from statistics import median
 from zoneinfo import ZoneInfo
+
+_ROLLOVER_TIME = time(17)
 
 
 def spread_cost_bps(spread_bps: float) -> float:
@@ -16,15 +18,33 @@ def _utc(when: datetime) -> datetime:
     return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
 
 
-def count_rollovers(entry: datetime, exit: datetime) -> int:
-    """Count daily 17:00 New York rollovers after entry and through exit."""
+def next_rollover_after(when: datetime) -> datetime:
+    """Return the first weekday 17:00 New York rollover strictly after when, in UTC."""
+    local = _utc(when).astimezone(ZoneInfo("America/New_York"))
+    rollover = datetime.combine(local.date(), _ROLLOVER_TIME, local.tzinfo)
+    day = timedelta(days=1)
+    if local >= rollover:
+        rollover += day
+    while rollover.weekday() >= 5:
+        rollover += day
+    return rollover.astimezone(UTC)
+
+
+def rollover_times(entry: datetime, exit: datetime) -> list[datetime]:
+    """List weekday rollovers in UTC, excluding entry and including exit."""
     entry, exit = _utc(entry), _utc(exit)
     if exit < entry:
         raise ValueError("exit cannot precede entry")
-    new_york = ZoneInfo("America/New_York")
-    entry, exit = entry.astimezone(new_york), exit.astimezone(new_york)
-    days = (exit.date() - entry.date()).days
-    return days + (exit.hour >= 17) - (entry.hour >= 17)
+    times = []
+    while entry < exit:
+        entry = next_rollover_after(entry)
+        if entry <= exit:
+            times.append(entry)
+    return times
+
+
+def count_rollovers(entry: datetime, exit: datetime) -> int:
+    return len(rollover_times(entry, exit))
 
 
 def swap_cost_bps(
@@ -44,16 +64,25 @@ def swap_cost_bps(
         raise ValueError("side must be 'long' or 'short'")
     if rollovers < 0:
         raise ValueError("rollovers cannot be negative")
-    if triple_swap_weekday is not None and not 0 <= triple_swap_weekday <= 6:
-        raise ValueError("triple_swap_weekday must be between 0 and 6")
-    if triple_swap_weekday is not None and rollovers:
-        if first_rollover is None:
+    if triple_swap_weekday is not None:
+        if not 0 <= triple_swap_weekday <= 4:
+            raise ValueError("triple_swap_weekday must be between 0 and 4")
+        if rollovers and first_rollover is None:
             raise ValueError("first_rollover is required to count triple swaps")
-        first_day = _utc(first_rollover).astimezone(ZoneInfo("America/New_York")).weekday()
-        days_to_triple = (triple_swap_weekday - first_day) % 7
-        weeks, extra_days = divmod(rollovers, 7)
-        rollovers += 2 * (weeks + (days_to_triple < extra_days))
-    return rate * rollovers
+    if first_rollover is None:
+        return rate * rollovers
+    new_york = ZoneInfo("America/New_York")
+    rollover = _utc(first_rollover).astimezone(new_york)
+    if rollover.weekday() >= 5 or rollover.time() != _ROLLOVER_TIME:
+        raise ValueError("first_rollover must be a weekday 17:00 New York rollover")
+    if triple_swap_weekday is None or not rollovers:
+        return rate * rollovers
+    days = rollovers + 2 * (rollover.weekday() == triple_swap_weekday)
+    for _ in range(rollovers - 1):
+        rollover = next_rollover_after(rollover).astimezone(new_york)
+        if rollover.weekday() == triple_swap_weekday:
+            days += 2
+    return rate * days
 
 
 def round_trip_bps(spread_bps: float, slippage_bps: float, swap_bps: float = 0.0) -> float:
