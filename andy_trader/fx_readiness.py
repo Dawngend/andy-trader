@@ -782,16 +782,13 @@ def _check_live_send_path() -> ReadinessCheck:
         try:
             sender_text = sender_path.read_text(encoding="utf-8")
         except OSError as exc:
-            problems.append(f"unreadable {sender_name}: {exc}")
-            demo_guard_detail = f"unreadable {sender_name}"
+            demo_guard_detail = f"unreadable {sender_name}: {exc}"
         else:
             if "ACCOUNT_TRADE_MODE_DEMO" in sender_text:
                 demo_guard_ok = True
                 demo_guard_detail = f"{sender_name} contains ACCOUNT_TRADE_MODE_DEMO guard"
             else:
                 demo_guard_detail = f"{sender_name} is missing ACCOUNT_TRADE_MODE_DEMO guard"
-    else:
-        problems.append(f"missing {sender_name}")
 
     passed = not problems and send_ok and not forbidden and not stray_senders and demo_guard_ok
     parts = [*problems, send_detail]

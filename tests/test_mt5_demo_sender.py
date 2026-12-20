@@ -70,7 +70,7 @@ class FakeMT5:
 
     SYMBOL_FILLING_FOK = 1
     SYMBOL_FILLING_IOC = 2
-    SYMBOL_FILLING_RETURN = 4
+    SYMBOL_TRADE_EXECUTION_EXCHANGE = 3
 
     ORDER_FILLING_FOK = 0
     ORDER_FILLING_IOC = 1
@@ -91,6 +91,7 @@ class FakeMT5:
         positions: list[object] | None = None,
         deals: list[object] | None = None,
         check_result: object = "default",
+        on_check=None,
         send_result: object = "default",
         send_exc: Exception | None = None,
         on_send=None,
@@ -119,6 +120,7 @@ class FakeMT5:
             if check_result == "default"
             else check_result
         )
+        self._on_check = on_check
         self._send_result = send_result
         self._send_exc = send_exc
         self._on_send = on_send
@@ -169,6 +171,8 @@ class FakeMT5:
 
     def order_check(self, request: dict):
         self.calls.append(("order_check", (dict(request),)))
+        if self._on_check is not None:
+            self._on_check(self, request)
         return self._check_result
 
     def order_send(self, request: dict):
@@ -526,7 +530,7 @@ def test_build_request_open_close_filling_modes_and_missing_position(db, tmp_pat
         stop_price=1.0950,
         target_price=1.1150,
     )
-    req = mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=3), cfg)
+    req = mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=3), cfg, db)
     assert req == {
         "action": FakeMT5.TRADE_ACTION_DEAL,
         "symbol": "EURUSD",
@@ -542,15 +546,24 @@ def test_build_request_open_close_filling_modes_and_missing_position(db, tmp_pat
         "type_filling": FakeMT5.ORDER_FILLING_FOK,
     }
 
-    # Filling mode fallback: IOC when FOK unsupported, RETURN when only RETURN, reject when 0.
-    req_ioc = mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=6), cfg)
+    # Filling mode: IOC when FOK unsupported, RETURN on exchange execution, reject when none or BOC bit 4.
+    req_ioc = mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=2), cfg, db)
     assert req_ioc["type_filling"] == FakeMT5.ORDER_FILLING_IOC
-    req_ret = mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=4), cfg)
+    req_ret = mt5_demo_sender.build_request(
+        fake,
+        open_intent,
+        "EURUSD",
+        make_spec("EURUSD", filling_mode=0, trade_exemode=FakeMT5.SYMBOL_TRADE_EXECUTION_EXCHANGE),
+        cfg,
+        db,
+    )
     assert req_ret["type_filling"] == FakeMT5.ORDER_FILLING_RETURN
     with pytest.raises(mt5_demo_sender.RejectAtSendError, match="filling_mode"):
-        mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=0), cfg)
+        mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=0), cfg, db)
+    with pytest.raises(mt5_demo_sender.RejectAtSendError, match="filling_mode"):
+        mt5_demo_sender.build_request(fake, open_intent, "EURUSD", make_spec("EURUSD", filling_mode=4), cfg, db)
 
-    # Short open filled -> short close finds position ticket and sends opposite BUY deal with position volume.
+    # Short open filled -> short close requires magic + ticket + open-intent comment together.
     short_open = add_intent(db, slot="short_slot|EUR-USD", action="open", side="short", lots=0.20)
     with db:
         db.execute(
@@ -566,12 +579,20 @@ def test_build_request_open_close_filling_modes_and_missing_position(db, tmp_pat
         db, slot="short_slot|EUR-USD", action="close", side="short", lots=0.20,
         stop_price=None, target_price=None,
     )
+    # Wrong ticket or wrong comment alone must NOT match.
     fake._positions = [
-        SimpleNamespace(ticket=9999, symbol="EURUSD", magic=111111, comment=f"fxi{short_open['id']}", volume=0.20),
-        SimpleNamespace(ticket=9001, symbol="EURUSD", magic=cfg["magic"], comment=f"fxi{short_open['id']}", volume=0.18),
+        SimpleNamespace(ticket=9999, symbol="EURUSD", magic=cfg["magic"], comment=f"fxi{short_open['id']}", volume=0.20),
+        SimpleNamespace(ticket=9001, symbol="EURUSD", magic=cfg["magic"], comment="other", volume=0.20),
+        SimpleNamespace(ticket=9001, symbol="EURUSD", magic=111111, comment=f"fxi{short_open['id']}", volume=0.20),
     ]
+    with pytest.raises(mt5_demo_sender.NoMatchingPositionError, match="no matching demo position"):
+        mt5_demo_sender.build_request(fake, short_close, "EURUSD", make_spec("EURUSD"), cfg, db)
+
+    fake._positions.append(
+        SimpleNamespace(ticket=9001, symbol="EURUSD", magic=cfg["magic"], comment=f"fxi{short_open['id']}", volume=0.18),
+    )
     close_req = mt5_demo_sender.build_request(
-        fake, short_close, "EURUSD", make_spec("EURUSD"), cfg, connection=db,
+        fake, short_close, "EURUSD", make_spec("EURUSD"), cfg, db,
     )
     assert close_req["type"] == FakeMT5.ORDER_TYPE_BUY
     assert close_req["position"] == 9001
@@ -582,7 +603,7 @@ def test_build_request_open_close_filling_modes_and_missing_position(db, tmp_pat
     # No matching position raises NoMatchingPositionError; send_one records failed without sending.
     fake._positions = []
     with pytest.raises(mt5_demo_sender.NoMatchingPositionError, match="no matching demo position"):
-        mt5_demo_sender.build_request(fake, short_close, "EURUSD", make_spec("EURUSD"), cfg, connection=db)
+        mt5_demo_sender.build_request(fake, short_close, "EURUSD", make_spec("EURUSD"), cfg, db)
     status = mt5_demo_sender.send_one(db, fake, short_close, cfg, NOW)
     assert status == "failed"
     assert fake.sent_requests == []
@@ -751,8 +772,16 @@ def test_idempotence_and_crash_reconciliation(db, tmp_path, monkeypatch):
     assert deal_fill[1] == pytest.approx(1.0)
 
 
-def test_shutdown_always_called_including_on_exception(db, tmp_path, monkeypatch):
+def test_shutdown_always_called_including_on_exception_and_init_failure(db, tmp_path, monkeypatch):
     cfg = make_config(tmp_path)
+
+    # initialize() failure must still call shutdown().
+    fake_init_fail = FakeMT5(init_ok=False)
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_init_fail)
+    with pytest.raises(RuntimeError, match="initialize failed"):
+        mt5_demo_sender.run_once(db, cfg, NOW)
+    assert fake_init_fail.shutdown_called == 1
+
     # Create an old sending row so reconcile triggers positions_get -> raises.
     crashed = add_intent(db, slot="crash|EUR-USD")
     old_ts = (NOW - timedelta(seconds=120)).isoformat()
@@ -771,6 +800,101 @@ def test_shutdown_always_called_including_on_exception(db, tmp_path, monkeypatch
     with pytest.raises(RuntimeError, match="terminal crashed"):
         mt5_demo_sender.run_once(db, cfg, NOW)
     assert fake.shutdown_called == 1
+
+
+def test_never_invents_fill_price_or_volume_in_send_or_reconcile(db, tmp_path):
+    cfg = make_config(tmp_path, reconcile_after_seconds=60)
+
+    # 1. order_send returns DONE with zero/missing price and no matching deal -> failed, no fill row.
+    no_price_intent = add_intent(db, slot="noprice|EUR-USD")
+    fake_no_price = FakeMT5(
+        send_result=SimpleNamespace(
+            retcode=FakeMT5.TRADE_RETCODE_DONE,
+            order=5201,
+            deal=6201,
+            volume=0.10,
+            price=0.0,
+            comment="done without price",
+        ),
+        deals=[],
+    )
+    assert mt5_demo_sender.send_one(db, fake_no_price, no_price_intent, cfg, NOW) == "failed"
+    row = db.execute(
+        "SELECT status, retcode, note FROM fx_demo_orders WHERE intent_id = ?", (no_price_intent["id"],)
+    ).fetchone()
+    assert row[0] == "failed"
+    assert row[1] == FakeMT5.TRADE_RETCODE_DONE
+    assert "no fill recorded" in row[2].lower()
+    assert db.execute("SELECT 1 FROM fx_demo_fills WHERE intent_id = ?", (no_price_intent["id"],)).fetchone() is None
+
+    # 2. reconcile finds deal/position with invalid price or volume -> failed, no fill row.
+    bad_deal = add_intent(db, slot="bdeal|EUR-USD")
+    bad_pos = add_intent(db, slot="bpos|EUR-USD")
+    old_ts = (NOW - timedelta(seconds=120)).isoformat()
+    with db:
+        db.executemany(
+            """
+            INSERT INTO fx_demo_orders (intent_id, status, created_at, updated_at, symbol, volume)
+            VALUES (?, 'sending', ?, ?, 'EURUSD', 0.10)
+            """,
+            [(bad_deal["id"], old_ts, old_ts), (bad_pos["id"], old_ts, old_ts)],
+        )
+    fake_bad_rec = FakeMT5(
+        deals=[
+            SimpleNamespace(
+                ticket=8301, order=7301, position_id=7301,
+                symbol="EURUSD", volume=0.0, price=1.1001, comment=f"fxi{bad_deal['id']}",
+            )
+        ],
+        positions=[
+            SimpleNamespace(
+                ticket=7302, identifier=7302,
+                symbol="EURUSD", volume=0.10, price_open=None, comment=f"fxi{bad_pos['id']}",
+            )
+        ],
+    )
+    rec_counts = mt5_demo_sender.reconcile(db, fake_bad_rec, cfg, NOW)
+    assert rec_counts == {"filled": 0, "failed": 2}
+    for intent_item in (bad_deal, bad_pos):
+        status = db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (intent_item["id"],)).fetchone()[0]
+        assert status == "failed"
+        assert db.execute("SELECT 1 FROM fx_demo_fills WHERE intent_id = ?", (intent_item["id"],)).fetchone() is None
+
+
+def test_send_one_rechecks_demo_and_kill_switch_right_before_order_send_and_skips_unauthorized(db, tmp_path):
+    cfg = make_config(tmp_path)
+
+    # 1. Unauthorized intent on real account writes no blocked row.
+    unauth = add_intent(db, slot="unauth|EUR-USD", decision="rejected", reasons="not allowed")
+    fake_real = FakeMT5(
+        account=SimpleNamespace(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_REAL, equity=10_000.0)
+    )
+    assert mt5_demo_sender.send_one(db, fake_real, unauth, cfg, NOW) is None
+    assert db.execute("SELECT 1 FROM fx_demo_orders WHERE intent_id = ?", (unauth["id"],)).fetchone() is None
+
+    # 2. Account flips to real during order_check -> order_send is never called, sending row becomes blocked.
+    flip_intent = add_intent(db, slot="flip_chk|EUR-USD")
+
+    def flip_during_check(fake_mt5, _request):
+        fake_mt5._account = SimpleNamespace(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_REAL, equity=10_000.0)
+
+    fake_flip = FakeMT5(on_check=flip_during_check)
+    with pytest.raises(mt5_demo_sender.DemoAccountError):
+        mt5_demo_sender.send_one(db, fake_flip, flip_intent, cfg, NOW)
+    assert fake_flip.sent_requests == []
+    assert db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (flip_intent["id"],)).fetchone()[0] == "blocked"
+
+    # 3. Kill switch appears during order_check -> order_send is never called, sending row becomes blocked.
+    kill_intent = add_intent(db, slot="kill_chk|EUR-USD")
+    kill_path = Path(cfg["kill_switch_path"])
+
+    def create_kill_during_check(_fake_mt5, _request):
+        kill_path.write_text("stop now\n", encoding="utf-8")
+
+    fake_kill = FakeMT5(on_check=create_kill_during_check)
+    assert mt5_demo_sender.send_one(db, fake_kill, kill_intent, cfg, NOW) == "blocked"
+    assert fake_kill.sent_requests == []
+    assert db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (kill_intent["id"],)).fetchone()[0] == "blocked"
 
 
 @pytest.mark.parametrize(

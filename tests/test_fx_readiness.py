@@ -465,6 +465,16 @@ def test_live_send_path_check_passes_clean_and_fails_on_send_or_network_import(d
     assert no_guard_check.passed is False
     assert "ACCOUNT_TRADE_MODE_DEMO" in no_guard_check.evidence
 
+    # Missing mt5_demo_sender.py -> fails check 12 and reports missing sender only once.
+    src_missing_sender = copy_clean_sources(tmp_path / "src_missing_sender")
+    (src_missing_sender / "mt5_demo_sender.py").unlink()
+    monkeypatch.setattr(fx_readiness, "source_root", lambda: src_missing_sender)
+
+    missing_sender_report = fx_readiness.evaluate_readiness(db, cfg, NOW, **DEFAULT_THRESHOLDS)
+    missing_sender_check = check_by_name(missing_sender_report, "live_send_path")
+    assert missing_sender_check.passed is False
+    assert missing_sender_check.evidence.count("missing mt5_demo_sender.py") == 1
+
     # Change send_order to return normally -> fails check 12.
     src_return = copy_clean_sources(tmp_path / "src_return")
     orders_file = src_return / "fx_orders.py"

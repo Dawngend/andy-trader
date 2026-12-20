@@ -101,20 +101,25 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
 
 
+def _is_positive(value: object) -> bool:
+    return _is_number(value) and float(value) > 0
+
+
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _opt_ticket(value: object) -> int | None:
+    return int(value) if _is_int(value) and value > 0 else None
+
+
 def _field(obj: object, name: str):
-    if isinstance(obj, Mapping):
-        return obj.get(name)
-    return getattr(obj, name, None)
+    return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
 
 
 def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
     row = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (name,),
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
     ).fetchone()
     return row is not None
 
@@ -165,9 +170,9 @@ def validate_config(config: object) -> None:
         raise ValueError("config key magic must be an integer")
     if not _is_int(config["deviation_points"]) or config["deviation_points"] <= 0:
         raise ValueError("config key deviation_points must be a positive integer")
-    if not _is_number(config["daily_loss_cap"]) or config["daily_loss_cap"] <= 0:
+    if not _is_positive(config["daily_loss_cap"]):
         raise ValueError("config key daily_loss_cap must be a positive finite number")
-    if not _is_number(config["reconcile_after_seconds"]) or config["reconcile_after_seconds"] <= 0:
+    if not _is_positive(config["reconcile_after_seconds"]):
         raise ValueError("config key reconcile_after_seconds must be a positive finite number")
 
 
@@ -187,17 +192,12 @@ def _ensure_equity_start(connection: sqlite3.Connection, account, now_dt: dateti
         raise DemoAccountError(f"MT5 account_info() has missing or invalid equity: {equity!r}")
     day = trading_day(now_dt)
     with connection:
-        init_tables(connection)
         connection.execute(
-            """
-            INSERT OR IGNORE INTO fx_demo_equity_start (day, equity, recorded_at)
-            VALUES (?, ?, ?)
-            """,
+            "INSERT OR IGNORE INTO fx_demo_equity_start (day, equity, recorded_at) VALUES (?, ?, ?)",
             (day, float(equity), now_dt.isoformat()),
         )
     row = connection.execute(
-        "SELECT equity FROM fx_demo_equity_start WHERE day = ?",
-        (day,),
+        "SELECT equity FROM fx_demo_equity_start WHERE day = ?", (day,)
     ).fetchone()
     return float(row[0])
 
@@ -214,7 +214,6 @@ def _insert_order_row(
     note: str | None = None,
 ) -> None:
     with connection:
-        init_tables(connection)
         connection.execute(
             """
             INSERT INTO fx_demo_orders (
@@ -233,7 +232,7 @@ def _finalize_sending_row(
     *,
     retcode: int | None = None,
     note: str | None = None,
-) -> None:
+) -> str:
     connection.execute(
         """
         UPDATE fx_demo_orders
@@ -242,22 +241,13 @@ def _finalize_sending_row(
         """,
         (status, now_iso, retcode, note, intent_id),
     )
-
-
-def _compute_slippage_bps(fill_price: float, reference_price: object) -> float | None:
-    if not _is_number(reference_price) or float(reference_price) <= 0:
-        return None
-    ref = float(reference_price)
-    return abs(float(fill_price) - ref) / ref * 10_000.0
+    return status
 
 
 def _insert_fill_row(
     connection: sqlite3.Connection,
-    *,
     intent_id: int,
-    order_ticket: int | None,
-    deal_ticket: int | None,
-    position_ticket: int | None,
+    tickets: tuple[int | None, int | None, int | None],
     symbol: str,
     side: str,
     action: str,
@@ -269,7 +259,11 @@ def _insert_fill_row(
     comment: str | None,
     filled_at: str,
 ) -> None:
-    slippage_bps = _compute_slippage_bps(fill_price, reference_price)
+    slippage_bps = None
+    if _is_positive(reference_price):
+        ref = float(reference_price)
+        slippage_bps = abs(float(fill_price) - ref) / ref * 10_000.0
+    order_ticket, deal_ticket, position_ticket = tickets
     connection.execute(
         """
         INSERT OR IGNORE INTO fx_demo_fills (
@@ -279,26 +273,15 @@ def _insert_fill_row(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-            intent_id,
-            order_ticket,
-            deal_ticket,
-            position_ticket,
-            symbol,
-            side,
-            action,
-            float(volume),
-            requested_price,
-            float(fill_price),
-            slippage_bps,
-            int(retcode),
-            comment,
-            filled_at,
+            intent_id, order_ticket, deal_ticket, position_ticket,
+            symbol, side, action, float(volume), requested_price, float(fill_price),
+            slippage_bps, int(retcode), comment, filled_at,
         ),
     )
 
 
 def _round_and_validate_volume(raw_lots: object, spec: object, max_lots: float) -> float:
-    if not _is_number(raw_lots) or float(raw_lots) <= 0:
+    if not _is_positive(raw_lots):
         raise RejectAtSendError(f"invalid lots: {raw_lots!r}")
 
     lots_d = Decimal(str(float(raw_lots)))
@@ -306,105 +289,64 @@ def _round_and_validate_volume(raw_lots: object, spec: object, max_lots: float) 
     if lots_d > max_d:
         raise RejectAtSendError(f"lots {float(raw_lots):g} exceeds max_lots_per_order {max_lots:g}")
 
-    vol_min = _field(spec, "volume_min")
-    vol_max = _field(spec, "volume_max")
-    vol_step = _field(spec, "volume_step")
-    if (
-        not _is_number(vol_min) or float(vol_min) <= 0
-        or not _is_number(vol_max) or float(vol_max) < float(vol_min)
-        or not _is_number(vol_step) or float(vol_step) <= 0
-    ):
+    vol_min, vol_max, vol_step = _field(spec, "volume_min"), _field(spec, "volume_max"), _field(spec, "volume_step")
+    if not (_is_positive(vol_min) and _is_positive(vol_max) and _is_positive(vol_step)) or float(vol_max) < float(vol_min):
         raise RejectAtSendError("symbol spec has missing or invalid volume bounds")
 
     step_d = Decimal(str(float(vol_step)))
-    min_d = Decimal(str(float(vol_min)))
-    sym_max_d = Decimal(str(float(vol_max)))
-    steps = (lots_d / step_d).to_integral_value(rounding=ROUND_DOWN)
-    rounded_d = steps * step_d
-
-    if rounded_d < min_d:
-        raise RejectAtSendError(
-            f"rounded volume {float(rounded_d):g} is below volume_min {float(vol_min):g}"
-        )
-    if rounded_d > sym_max_d:
-        raise RejectAtSendError(
-            f"rounded volume {float(rounded_d):g} exceeds volume_max {float(vol_max):g}"
-        )
+    rounded_d = (lots_d / step_d).to_integral_value(rounding=ROUND_DOWN) * step_d
+    if rounded_d < Decimal(str(float(vol_min))):
+        raise RejectAtSendError(f"rounded volume {float(rounded_d):g} is below volume_min {float(vol_min):g}")
+    if rounded_d > Decimal(str(float(vol_max))):
+        raise RejectAtSendError(f"rounded volume {float(rounded_d):g} exceeds volume_max {float(vol_max):g}")
     if rounded_d > max_d:
-        raise RejectAtSendError(
-            f"rounded volume {float(rounded_d):g} exceeds max_lots_per_order {max_lots:g}"
-        )
+        raise RejectAtSendError(f"rounded volume {float(rounded_d):g} exceeds max_lots_per_order {max_lots:g}")
     return float(rounded_d)
 
 
 def _select_filling_mode(mt5, spec: object) -> int:
     filling_mode = _field(spec, "filling_mode")
-    if not _is_int(filling_mode) or filling_mode <= 0:
+    if not _is_int(filling_mode) or filling_mode < 0:
         raise RejectAtSendError(f"unsupported filling_mode: {filling_mode!r}")
 
-    fok_flag = getattr(mt5, "SYMBOL_FILLING_FOK", 1)
-    ioc_flag = getattr(mt5, "SYMBOL_FILLING_IOC", 2)
-    return_flag = getattr(mt5, "SYMBOL_FILLING_RETURN", 4)
-    if filling_mode & fok_flag:
+    if filling_mode & mt5.SYMBOL_FILLING_FOK:
         return mt5.ORDER_FILLING_FOK
-    if filling_mode & ioc_flag:
+    if filling_mode & mt5.SYMBOL_FILLING_IOC:
         return mt5.ORDER_FILLING_IOC
-    if filling_mode & return_flag:
+
+    # MetaTrader5 has no SYMBOL_FILLING_RETURN bit; RETURN applies on exchange execution.
+    exchange_mode = getattr(mt5, "SYMBOL_TRADE_EXECUTION_EXCHANGE", None)
+    if exchange_mode is not None and _field(spec, "trade_exemode") == exchange_mode:
         return mt5.ORDER_FILLING_RETURN
+
     raise RejectAtSendError(f"unsupported filling_mode: {filling_mode!r}")
 
 
-def _lookup_open_refs(connection: sqlite3.Connection | None, intent: Mapping) -> list[tuple[int, int | None]]:
-    if connection is None or not _table_exists(connection, "fx_order_intents"):
+def _lookup_open_refs(connection: sqlite3.Connection, intent: Mapping) -> list[tuple[int, int]]:
+    if not _table_exists(connection, "fx_order_intents"):
         return []
-    if _table_exists(connection, "fx_demo_fills"):
-        rows = connection.execute(
-            """
-            SELECT i.id, f.position_ticket
-            FROM fx_order_intents AS i
-            LEFT JOIN fx_demo_fills AS f ON f.intent_id = i.id
-            WHERE i.book_id = ? AND i.slot = ? AND i.action = 'open'
-            ORDER BY CASE WHEN f.id IS NULL THEN 1 ELSE 0 END ASC, i.id DESC
-            """,
-            (intent["book_id"], intent["slot"]),
-        ).fetchall()
-        return [(int(row[0]), None if row[1] is None else int(row[1])) for row in rows]
-
     rows = connection.execute(
         """
-        SELECT id FROM fx_order_intents
-        WHERE book_id = ? AND slot = ? AND action = 'open'
-        ORDER BY id DESC
+        SELECT i.id, f.position_ticket
+        FROM fx_order_intents AS i
+        JOIN fx_demo_fills AS f ON f.intent_id = i.id
+        WHERE i.book_id = ? AND i.slot = ? AND i.action = 'open'
+          AND f.position_ticket IS NOT NULL
+        ORDER BY i.id DESC
         """,
         (intent["book_id"], intent["slot"]),
     ).fetchall()
-    return [(int(row[0]), None) for row in rows]
+    return [(int(row[0]), int(row[1])) for row in rows]
 
 
-def _find_matching_position(
-    mt5,
-    symbol: str,
-    magic: int,
-    open_refs: Sequence[tuple[int, int | None]],
-):
+def _find_matching_position(mt5, symbol: str, magic: int, open_refs: Sequence[tuple[int, int]]):
     if not open_refs:
         return None
     positions = mt5.positions_get(symbol=symbol) or ()
-    candidates = [pos for pos in positions if _field(pos, "magic") == magic]
-    if not candidates:
-        return None
-
     for open_id, ticket in open_refs:
         tag = intent_comment(open_id)
-        for pos in candidates:
-            pos_ticket = _field(pos, "ticket")
-            pos_comment = _field(pos, "comment")
-            if ticket is not None and pos_ticket == ticket and pos_comment == tag:
-                return pos
-        for pos in candidates:
-            pos_ticket = _field(pos, "ticket")
-            pos_comment = _field(pos, "comment")
-            if (ticket is not None and pos_ticket == ticket) or pos_comment == tag:
+        for pos in positions:
+            if _field(pos, "magic") == magic and _field(pos, "ticket") == ticket and _field(pos, "comment") == tag:
                 return pos
     return None
 
@@ -414,7 +356,7 @@ def _tick_price(mt5, symbol: str, order_type: int) -> float:
     if tick is None:
         raise RejectAtSendError(f"missing tick for {symbol}")
     price = _field(tick, "ask") if order_type == mt5.ORDER_TYPE_BUY else _field(tick, "bid")
-    if not _is_number(price) or float(price) <= 0:
+    if not _is_positive(price):
         raise RejectAtSendError(f"invalid tick price for {symbol}: {price!r}")
     return float(price)
 
@@ -425,11 +367,9 @@ def build_request(
     symbol: str,
     spec: object,
     config: Mapping,
-    *,
-    connection: sqlite3.Connection | None = None,
+    connection: sqlite3.Connection,
 ) -> dict[str, object]:
-    action = intent["action"]
-    side = intent["side"]
+    action, side = intent["action"], intent["side"]
     if action not in ("open", "close"):
         raise RejectAtSendError(f"invalid action: {action!r}")
     if side not in ("long", "short"):
@@ -437,25 +377,24 @@ def build_request(
 
     max_lots = float(config["max_lots_per_order"])
     magic = int(config["magic"])
-    deviation = int(config["deviation_points"])
     type_filling = _select_filling_mode(mt5, spec)
-    comment = intent_comment(int(intent["id"]))
+    base = {
+        "action": mt5.TRADE_ACTION_DEAL,
+        "symbol": symbol,
+        "deviation": int(config["deviation_points"]),
+        "magic": magic,
+        "comment": intent_comment(int(intent["id"])),
+        "type_time": mt5.ORDER_TIME_GTC,
+        "type_filling": type_filling,
+    }
 
     if action == "open":
-        volume = _round_and_validate_volume(intent["lots"], spec, max_lots)
         order_type = mt5.ORDER_TYPE_BUY if side == "long" else mt5.ORDER_TYPE_SELL
-        price = _tick_price(mt5, symbol, order_type)
-        request: dict[str, object] = {
-            "action": mt5.TRADE_ACTION_DEAL,
-            "symbol": symbol,
-            "volume": volume,
+        request = {
+            **base,
+            "volume": _round_and_validate_volume(intent["lots"], spec, max_lots),
             "type": order_type,
-            "price": price,
-            "deviation": deviation,
-            "magic": magic,
-            "comment": comment,
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": type_filling,
+            "price": _tick_price(mt5, symbol, order_type),
         }
         if intent.get("stop_price") is not None:
             request["sl"] = float(intent["stop_price"])
@@ -464,104 +403,181 @@ def build_request(
         return request
 
     _round_and_validate_volume(intent["lots"], spec, max_lots)
-    open_refs = _lookup_open_refs(connection, intent)
-    position = _find_matching_position(mt5, symbol, magic, open_refs)
+    with connection:
+        init_tables(connection)
+    position = _find_matching_position(mt5, symbol, magic, _lookup_open_refs(connection, intent))
     if position is None:
         raise NoMatchingPositionError("no matching demo position")
 
-    pos_volume = _round_and_validate_volume(_field(position, "volume"), spec, max_lots)
     order_type = mt5.ORDER_TYPE_SELL if side == "long" else mt5.ORDER_TYPE_BUY
-    price = _tick_price(mt5, symbol, order_type)
     return {
-        "action": mt5.TRADE_ACTION_DEAL,
-        "symbol": symbol,
-        "volume": pos_volume,
+        **base,
+        "volume": _round_and_validate_volume(_field(position, "volume"), spec, max_lots),
         "type": order_type,
         "position": int(_field(position, "ticket")),
-        "price": price,
-        "deviation": deviation,
-        "magic": magic,
-        "comment": comment,
-        "type_time": mt5.ORDER_TIME_GTC,
-        "type_filling": type_filling,
+        "price": _tick_price(mt5, symbol, order_type),
     }
 
 
 def _intent_is_authorized(connection: sqlite3.Connection, intent: Mapping, now_dt: datetime) -> bool:
     intent_id = int(intent["id"])
-    if _table_exists(connection, "fx_demo_orders"):
-        existing = connection.execute(
-            "SELECT 1 FROM fx_demo_orders WHERE intent_id = ?",
-            (intent_id,),
-        ).fetchone()
-        if existing is not None:
-            return False
-
+    if connection.execute("SELECT 1 FROM fx_demo_orders WHERE intent_id = ?", (intent_id,)).fetchone() is not None:
+        return False
     if not _table_exists(connection, "fx_order_decisions"):
         return False
     decision = connection.execute(
-        "SELECT decision FROM fx_order_decisions WHERE intent_id = ?",
-        (intent_id,),
+        "SELECT decision FROM fx_order_decisions WHERE intent_id = ?", (intent_id,)
     ).fetchone()
     if decision is None or decision[0] != "would_send":
         return False
-
     expires_raw = intent.get("expires_at")
     if not expires_raw:
         return False
     try:
-        expires_dt = _as_utc(expires_raw)
+        return now_dt <= _as_utc(expires_raw)
     except (TypeError, ValueError):
         return False
-    return now_dt <= expires_dt
 
 
-def _order_exists(connection: sqlite3.Connection, intent_id: int) -> bool:
-    if not _table_exists(connection, "fx_demo_orders"):
-        return False
-    row = connection.execute(
-        "SELECT 1 FROM fx_demo_orders WHERE intent_id = ?",
-        (intent_id,),
-    ).fetchone()
-    return row is not None
+def _check_kill_switch_and_loss_cap(
+    connection: sqlite3.Connection, account, config: Mapping, now_dt: datetime,
+) -> str | None:
+    kill_path = Path(config["kill_switch_path"])
+    if kill_path.exists():
+        return f"kill switch active: {kill_path}"
+
+    equity_start = _ensure_equity_start(connection, account, now_dt)
+    current_equity = float(_field(account, "equity"))
+    loss = Decimal(str(equity_start)) - Decimal(str(current_equity))
+    cap = Decimal(str(float(config["daily_loss_cap"])))
+    if loss >= cap:
+        reason = (
+            f"{now_dt.isoformat()} daily loss cap tripped: loss {loss} >= cap {cap} "
+            f"(equity_start={equity_start:g}, current_equity={current_equity:g})"
+        )
+        kill_path.parent.mkdir(parents=True, exist_ok=True)
+        kill_path.write_text(f"{reason}\n", encoding="utf-8")
+        return reason
+    return None
 
 
-def _resolve_fill_details(mt5, request: Mapping, result: object, action: str) -> tuple[float, float, int | None, int | None, int | None]:
-    order_ticket = _field(result, "order")
-    deal_ticket = _field(result, "deal")
-    position_ticket = _field(result, "position")
+def _prepare_request(
+    connection: sqlite3.Connection, mt5, intent: Mapping, config: Mapping,
+) -> tuple[str | None, dict[str, object] | None, str, str]:
+    instrument = intent["instrument"]
+    symbol_map = config["symbol_map"]
+    if instrument not in symbol_map:
+        return None, None, "rejected_at_send", f"instrument {instrument} not in symbol_map"
 
-    order_id = int(order_ticket) if _is_int(order_ticket) and order_ticket > 0 else None
-    deal_id = int(deal_ticket) if _is_int(deal_ticket) and deal_ticket > 0 else None
-    pos_id = int(position_ticket) if _is_int(position_ticket) and position_ticket > 0 else None
+    symbol = str(symbol_map[instrument])
+    mt5.symbol_select(symbol, True)
+    spec = mt5.symbol_info(symbol)
+    if spec is None:
+        return symbol, None, "rejected_at_send", f"symbol_info returned None for {symbol}"
 
-    if action == "close":
-        pos_id = int(request["position"])
-    elif pos_id is None and order_id is not None:
-        pos_id = order_id
+    try:
+        return symbol, build_request(mt5, intent, symbol, spec, config, connection), "", ""
+    except RejectAtSendError as exc:
+        return symbol, None, "rejected_at_send", str(exc)
+    except NoMatchingPositionError as exc:
+        return symbol, None, "failed", str(exc)
 
-    raw_price = _field(result, "price")
-    fill_price = float(raw_price) if _is_number(raw_price) and float(raw_price) > 0 else None
 
-    if (fill_price is None or pos_id is None) and deal_id is not None:
+def _run_order_check(
+    connection: sqlite3.Connection, mt5, intent_id: int, request: Mapping, now_iso: str,
+) -> str | None:
+    try:
+        check = mt5.order_check(request)
+    except Exception as exc:
+        with connection:
+            return _finalize_sending_row(connection, intent_id, "failed", now_iso, note=f"order_check exception: {exc}")
+
+    check_retcode = _field(check, "retcode") if check is not None else None
+    if check is None or check_retcode not in (0, mt5.TRADE_RETCODE_DONE):
+        comment = _field(check, "comment") if check is not None else f"last_error={mt5.last_error()}"
+        with connection:
+            return _finalize_sending_row(
+                connection,
+                intent_id,
+                "rejected_at_send",
+                now_iso,
+                retcode=int(check_retcode) if _is_int(check_retcode) else None,
+                note=f"order_check failed ({check_retcode}): {comment}",
+            )
+    return None
+
+
+def _resolve_fill_details(
+    mt5, request: Mapping, result: object, action: str,
+) -> tuple[float | None, float | None, tuple[int | None, int | None, int | None]]:
+    order_id = _opt_ticket(_field(result, "order"))
+    deal_id = _opt_ticket(_field(result, "deal"))
+    pos_id = int(request["position"]) if action == "close" else (_opt_ticket(_field(result, "position")) or order_id)
+
+    raw_price, raw_volume = _field(result, "price"), _field(result, "volume")
+    fill_price = float(raw_price) if _is_positive(raw_price) else None
+    volume = float(raw_volume) if _is_positive(raw_volume) else None
+
+    if (fill_price is None or volume is None or pos_id is None) and deal_id is not None:
         deals = mt5.history_deals_get(ticket=deal_id) or ()
         if deals:
             deal = deals[0]
-            if fill_price is None:
-                deal_price = _field(deal, "price")
-                if _is_number(deal_price) and float(deal_price) > 0:
-                    fill_price = float(deal_price)
+            if fill_price is None and _is_positive(_field(deal, "price")):
+                fill_price = float(_field(deal, "price"))
+            if volume is None and _is_positive(_field(deal, "volume")):
+                volume = float(_field(deal, "volume"))
             if pos_id is None:
-                deal_pos = _field(deal, "position_id") or _field(deal, "position")
-                if _is_int(deal_pos) and deal_pos > 0:
-                    pos_id = int(deal_pos)
+                pos_id = _opt_ticket(_field(deal, "position_id") or _field(deal, "position"))
 
-    if fill_price is None:
-        fill_price = float(request["price"])
+    return fill_price, volume, (order_id, deal_id, pos_id)
 
-    raw_volume = _field(result, "volume")
-    volume = float(raw_volume) if _is_number(raw_volume) and float(raw_volume) > 0 else float(request["volume"])
-    return fill_price, volume, order_id, deal_id, pos_id
+
+def _execute_order_send(
+    connection: sqlite3.Connection, mt5, intent: Mapping, request: Mapping, symbol: str, now_iso: str,
+) -> str:
+    intent_id = int(intent["id"])
+    try:
+        result = mt5.order_send(request)
+    except Exception as exc:
+        with connection:
+            return _finalize_sending_row(connection, intent_id, "failed", now_iso, note=f"order_send exception: {exc}")
+
+    if result is None:
+        with connection:
+            return _finalize_sending_row(
+                connection, intent_id, "failed", now_iso, note=f"order_send returned None: {mt5.last_error()}",
+            )
+
+    retcode, comment = _field(result, "retcode"), _field(result, "comment")
+    if retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_DONE_PARTIAL):
+        fill_price, filled_volume, tickets = _resolve_fill_details(mt5, request, result, intent["action"])
+        if fill_price is None or filled_volume is None:
+            with connection:
+                return _finalize_sending_row(
+                    connection,
+                    intent_id,
+                    "failed",
+                    now_iso,
+                    retcode=int(retcode),
+                    note="fill price or volume missing from MT5 result and deal history; no fill recorded",
+                )
+        with connection:
+            _insert_fill_row(
+                connection, intent_id, tickets, symbol, intent["side"], intent["action"],
+                filled_volume, float(request["price"]), fill_price, intent.get("reference_price"),
+                int(retcode), str(comment) if comment is not None else str(request["comment"]), now_iso,
+            )
+            return _finalize_sending_row(
+                connection, intent_id, "filled", now_iso, retcode=int(retcode),
+                note=str(comment) if comment is not None else "filled",
+            )
+
+    with connection:
+        return _finalize_sending_row(
+            connection, intent_id, "failed", now_iso,
+            retcode=int(retcode) if _is_int(retcode) else None,
+            note=f"order_send failed ({retcode}): {comment}",
+        )
 
 
 def send_one(
@@ -574,196 +590,84 @@ def send_one(
     now_dt = _as_utc(now)
     now_iso = now_dt.isoformat()
     intent_id = int(intent["id"])
+    with connection:
+        init_tables(connection)
 
-    # Rule 1: demo account check immediately before every send.
-    try:
-        account = _require_demo_account(mt5)
-    except DemoAccountError as exc:
-        if not _order_exists(connection, intent_id):
-            _insert_order_row(connection, intent_id, "blocked", now_iso, note=str(exc))
-        raise
-
-    # Rule 4 & 7: only dry-run approved, unexpired, unattempted intents may be sent.
     if not _intent_is_authorized(connection, intent, now_dt):
         return None
 
-    # Rule 2: kill switch must not exist.
+    try:
+        account = _require_demo_account(mt5)
+    except DemoAccountError as exc:
+        _insert_order_row(connection, intent_id, "blocked", now_iso, note=str(exc))
+        raise
+
+    block_reason = _check_kill_switch_and_loss_cap(connection, account, config, now_dt)
+    if block_reason is not None:
+        _insert_order_row(connection, intent_id, "blocked", now_iso, note=block_reason)
+        return "blocked"
+
+    symbol, request, prep_status, prep_note = _prepare_request(connection, mt5, intent, config)
+    if request is None:
+        _insert_order_row(connection, intent_id, prep_status, now_iso, symbol=symbol, note=prep_note)
+        return prep_status
+
+    _insert_order_row(connection, intent_id, "sending", now_iso, symbol=symbol, volume=float(request["volume"]))
+
+    check_status = _run_order_check(connection, mt5, intent_id, request, now_iso)
+    if check_status is not None:
+        return check_status
+
+    try:
+        _require_demo_account(mt5)
+    except DemoAccountError as exc:
+        with connection:
+            _finalize_sending_row(connection, intent_id, "blocked", now_iso, note=str(exc))
+        raise
+
     kill_path = Path(config["kill_switch_path"])
     if kill_path.exists():
-        _insert_order_row(
-            connection, intent_id, "blocked", now_iso, note=f"kill switch active: {kill_path}",
-        )
-        return "blocked"
-
-    # Rule 3: daily loss cap against start-of-day equity.
-    equity_start = _ensure_equity_start(connection, account, now_dt)
-    current_equity = float(_field(account, "equity"))
-    loss = Decimal(str(equity_start)) - Decimal(str(current_equity))
-    cap = Decimal(str(float(config["daily_loss_cap"])))
-    if loss >= cap:
-        reason = (
-            f"{now_iso} daily loss cap tripped: loss {loss} >= cap {cap} "
-            f"(equity_start={equity_start:g}, current_equity={current_equity:g})"
-        )
-        kill_path.parent.mkdir(parents=True, exist_ok=True)
-        kill_path.write_text(f"{reason}\n", encoding="utf-8")
-        _insert_order_row(connection, intent_id, "blocked", now_iso, note=reason)
-        return "blocked"
-
-    # Rule 6: symbol mapping and send-time caps.
-    instrument = intent["instrument"]
-    symbol_map = config["symbol_map"]
-    if instrument not in symbol_map:
-        _insert_order_row(
-            connection,
-            intent_id,
-            "rejected_at_send",
-            now_iso,
-            note=f"instrument {instrument} not in symbol_map",
-        )
-        return "rejected_at_send"
-
-    symbol = str(symbol_map[instrument])
-    mt5.symbol_select(symbol, True)
-    spec = mt5.symbol_info(symbol)
-    if spec is None:
-        _insert_order_row(
-            connection,
-            intent_id,
-            "rejected_at_send",
-            now_iso,
-            symbol=symbol,
-            note=f"symbol_info returned None for {symbol}",
-        )
-        return "rejected_at_send"
-
-    try:
-        request = build_request(mt5, intent, symbol, spec, config, connection=connection)
-    except RejectAtSendError as exc:
-        _insert_order_row(
-            connection,
-            intent_id,
-            "rejected_at_send",
-            now_iso,
-            symbol=symbol,
-            note=str(exc),
-        )
-        return "rejected_at_send"
-    except NoMatchingPositionError as exc:
-        _insert_order_row(
-            connection,
-            intent_id,
-            "failed",
-            now_iso,
-            symbol=symbol,
-            note=str(exc),
-        )
-        return "failed"
-
-    volume = float(request["volume"])
-    _insert_order_row(connection, intent_id, "sending", now_iso, symbol=symbol, volume=volume)
-
-    try:
-        check = mt5.order_check(request)
-    except Exception as exc:
         with connection:
-            _finalize_sending_row(
-                connection, intent_id, "failed", now_iso, note=f"order_check exception: {exc}",
+            return _finalize_sending_row(
+                connection, intent_id, "blocked", now_iso, note=f"kill switch active: {kill_path}",
             )
-        return "failed"
 
-    check_retcode = _field(check, "retcode") if check is not None else None
-    if check is None or check_retcode not in (0, mt5.TRADE_RETCODE_DONE):
-        comment = _field(check, "comment") if check is not None else f"last_error={mt5.last_error()}"
-        with connection:
-            _finalize_sending_row(
-                connection,
-                intent_id,
-                "rejected_at_send",
-                now_iso,
-                retcode=int(check_retcode) if _is_int(check_retcode) else None,
-                note=f"order_check failed ({check_retcode}): {comment}",
-            )
-        return "rejected_at_send"
-
-    try:
-        result = mt5.order_send(request)
-    except Exception as exc:
-        with connection:
-            _finalize_sending_row(
-                connection, intent_id, "failed", now_iso, note=f"order_send exception: {exc}",
-            )
-        return "failed"
-
-    if result is None:
-        with connection:
-            _finalize_sending_row(
-                connection,
-                intent_id,
-                "failed",
-                now_iso,
-                note=f"order_send returned None: {mt5.last_error()}",
-            )
-        return "failed"
-
-    retcode = _field(result, "retcode")
-    comment = _field(result, "comment")
-    if retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_DONE_PARTIAL):
-        fill_price, filled_volume, order_id, deal_id, pos_id = _resolve_fill_details(
-            mt5, request, result, intent["action"],
-        )
-        with connection:
-            _insert_fill_row(
-                connection,
-                intent_id=intent_id,
-                order_ticket=order_id,
-                deal_ticket=deal_id,
-                position_ticket=pos_id,
-                symbol=symbol,
-                side=intent["side"],
-                action=intent["action"],
-                volume=filled_volume,
-                requested_price=float(request["price"]),
-                fill_price=fill_price,
-                reference_price=intent.get("reference_price"),
-                retcode=int(retcode),
-                comment=str(comment) if comment is not None else str(request["comment"]),
-                filled_at=now_iso,
-            )
-            _finalize_sending_row(
-                connection,
-                intent_id,
-                "filled",
-                now_iso,
-                retcode=int(retcode),
-                note=str(comment) if comment is not None else "filled",
-            )
-        return "filled"
-
-    with connection:
-        _finalize_sending_row(
-            connection,
-            intent_id,
-            "failed",
-            now_iso,
-            retcode=int(retcode) if _is_int(retcode) else None,
-            note=f"order_send failed ({retcode}): {comment}",
-        )
-    return "failed"
+    return _execute_order_send(connection, mt5, intent, request, symbol, now_iso)
 
 
 def _load_intent(connection: sqlite3.Connection, intent_id: int) -> dict | None:
     if not _table_exists(connection, "fx_order_intents"):
         return None
-    cursor = connection.execute(
-        "SELECT * FROM fx_order_intents WHERE id = ?",
-        (intent_id,),
-    )
+    cursor = connection.execute("SELECT * FROM fx_order_intents WHERE id = ?", (intent_id,))
     row = cursor.fetchone()
-    if row is None:
-        return None
-    columns = [col[0] for col in cursor.description]
-    return dict(zip(columns, row))
+    return None if row is None else dict(zip([col[0] for col in cursor.description], row))
+
+
+def _match_order_trace(tag: str, row_symbol: object, deals, positions):
+    matched_deal = next((d for d in deals if _field(d, "comment") == tag), None)
+    if matched_deal is not None:
+        return (
+            _field(matched_deal, "symbol") or row_symbol,
+            _field(matched_deal, "price"),
+            _field(matched_deal, "volume"),
+            (
+                _opt_ticket(_field(matched_deal, "order")),
+                _opt_ticket(_field(matched_deal, "ticket")),
+                _opt_ticket(_field(matched_deal, "position_id") or _field(matched_deal, "position")),
+            ),
+            "reconciled from MT5 deal history",
+        )
+    matched_pos = next((p for p in positions if _field(p, "comment") == tag), None)
+    if matched_pos is not None:
+        pos_id = _opt_ticket(_field(matched_pos, "ticket"))
+        return (
+            _field(matched_pos, "symbol") or row_symbol,
+            _field(matched_pos, "price_open"),
+            _field(matched_pos, "volume"),
+            (_opt_ticket(_field(matched_pos, "identifier")) or pos_id, None, pos_id),
+            "reconciled from MT5 open position",
+        )
+    return None
 
 
 def reconcile(
@@ -777,18 +681,14 @@ def reconcile(
     threshold = float(config["reconcile_after_seconds"])
     counts = {"filled": 0, "failed": 0}
 
-    init_tables(connection)
+    with connection:
+        init_tables(connection)
     rows = connection.execute(
-        """
-        SELECT intent_id, created_at, symbol, volume
-        FROM fx_demo_orders
-        WHERE status = 'sending'
-        ORDER BY id ASC
-        """
+        "SELECT intent_id, created_at, symbol FROM fx_demo_orders WHERE status = 'sending' ORDER BY id ASC"
     ).fetchall()
     stale = [
-        (int(intent_id), created_at, symbol, volume)
-        for intent_id, created_at, symbol, volume in rows
+        (int(intent_id), row_symbol)
+        for intent_id, created_at, row_symbol in rows
         if (now_dt - _as_utc(created_at)).total_seconds() > threshold
     ]
     if not stale:
@@ -797,97 +697,42 @@ def reconcile(
     deals = mt5.history_deals_get(now_dt - timedelta(days=1), now_dt) or ()
     positions = mt5.positions_get() or ()
 
-    for intent_id, _, row_symbol, row_volume in stale:
+    for intent_id, row_symbol in stale:
         tag = intent_comment(intent_id)
+        trace = _match_order_trace(tag, row_symbol, deals, positions)
+        if trace is None:
+            with connection:
+                _finalize_sending_row(
+                    connection, intent_id, "failed", now_iso,
+                    note="no trace of the order after a crash; not retried",
+                )
+            counts["failed"] += 1
+            continue
+
+        symbol, raw_price, raw_volume, tickets, note = trace
+        if not (_is_positive(raw_price) and _is_positive(raw_volume) and isinstance(symbol, str) and symbol.strip()):
+            with connection:
+                _finalize_sending_row(
+                    connection, intent_id, "failed", now_iso,
+                    note="reconcile found order trace without valid fill price or volume; not retried",
+                )
+            counts["failed"] += 1
+            continue
+
         intent = _load_intent(connection, intent_id)
         side = str(intent["side"]) if intent is not None else "unknown"
         action = str(intent["action"]) if intent is not None else "unknown"
         ref_price = intent.get("reference_price") if intent is not None else None
-
-        matched_deal = next((d for d in deals if _field(d, "comment") == tag), None)
-        if matched_deal is not None:
-            fill_price = float(_field(matched_deal, "price"))
-            deal_vol = _field(matched_deal, "volume")
-            volume = float(deal_vol) if _is_number(deal_vol) else float(row_volume or 0.0)
-            symbol = str(_field(matched_deal, "symbol") or row_symbol or "")
-            order_id = _field(matched_deal, "order")
-            deal_id = _field(matched_deal, "ticket")
-            pos_id = _field(matched_deal, "position_id") or _field(matched_deal, "position")
-            with connection:
-                _insert_fill_row(
-                    connection,
-                    intent_id=intent_id,
-                    order_ticket=int(order_id) if _is_int(order_id) else None,
-                    deal_ticket=int(deal_id) if _is_int(deal_id) else None,
-                    position_ticket=int(pos_id) if _is_int(pos_id) else None,
-                    symbol=symbol,
-                    side=side,
-                    action=action,
-                    volume=volume,
-                    requested_price=None,
-                    fill_price=fill_price,
-                    reference_price=ref_price,
-                    retcode=mt5.TRADE_RETCODE_DONE,
-                    comment=tag,
-                    filled_at=now_iso,
-                )
-                _finalize_sending_row(
-                    connection,
-                    intent_id,
-                    "filled",
-                    now_iso,
-                    retcode=mt5.TRADE_RETCODE_DONE,
-                    note="reconciled from MT5 deal history",
-                )
-            counts["filled"] += 1
-            continue
-
-        matched_pos = next((p for p in positions if _field(p, "comment") == tag), None)
-        if matched_pos is not None:
-            fill_price = float(_field(matched_pos, "price_open"))
-            pos_vol = _field(matched_pos, "volume")
-            volume = float(pos_vol) if _is_number(pos_vol) else float(row_volume or 0.0)
-            symbol = str(_field(matched_pos, "symbol") or row_symbol or "")
-            pos_id = _field(matched_pos, "ticket")
-            order_id = _field(matched_pos, "identifier") or pos_id
-            with connection:
-                _insert_fill_row(
-                    connection,
-                    intent_id=intent_id,
-                    order_ticket=int(order_id) if _is_int(order_id) else None,
-                    deal_ticket=None,
-                    position_ticket=int(pos_id) if _is_int(pos_id) else None,
-                    symbol=symbol,
-                    side=side,
-                    action=action,
-                    volume=volume,
-                    requested_price=None,
-                    fill_price=fill_price,
-                    reference_price=ref_price,
-                    retcode=mt5.TRADE_RETCODE_DONE,
-                    comment=tag,
-                    filled_at=now_iso,
-                )
-                _finalize_sending_row(
-                    connection,
-                    intent_id,
-                    "filled",
-                    now_iso,
-                    retcode=mt5.TRADE_RETCODE_DONE,
-                    note="reconciled from MT5 open position",
-                )
-            counts["filled"] += 1
-            continue
-
         with connection:
-            _finalize_sending_row(
-                connection,
-                intent_id,
-                "failed",
-                now_iso,
-                note="no trace of the order after a crash; not retried",
+            _insert_fill_row(
+                connection, intent_id, tickets, symbol.strip(), side, action,
+                float(raw_volume), None, float(raw_price), ref_price,
+                mt5.TRADE_RETCODE_DONE, tag, now_iso,
             )
-        counts["failed"] += 1
+            _finalize_sending_row(
+                connection, intent_id, "filled", now_iso, retcode=mt5.TRADE_RETCODE_DONE, note=note,
+            )
+        counts["filled"] += 1
 
     return counts
 
@@ -918,33 +763,22 @@ def _qualifying_intents(connection: sqlite3.Connection, now_dt: datetime) -> lis
         except (TypeError, ValueError):
             continue
         intents.append(intent)
-    intents.sort(
-        key=lambda item: (
-            0 if item["action"] == "close" else 1,
-            _as_utc(item["created_at"]),
-            int(item["id"]),
-        )
-    )
+    intents.sort(key=lambda item: (0 if item["action"] == "close" else 1, _as_utc(item["created_at"]), int(item["id"])))
     return intents
 
 
-def run_once(
-    connection: sqlite3.Connection,
-    config: Mapping,
-    now: datetime | str,
-) -> dict[str, int]:
-    validate_config(config)
+def _run_once_validated(connection: sqlite3.Connection, config: Mapping, now: datetime | str) -> dict[str, int]:
     now_dt = _as_utc(now)
     now_iso = now_dt.isoformat()
     with connection:
         init_tables(connection)
 
     mt5 = mt5_collector._mt5()
-    if not mt5.initialize():
-        raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
-
     counts = {status: 0 for status in _FINAL_STATUSES}
     try:
+        if not mt5.initialize():
+            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+
         try:
             account = _require_demo_account(mt5)
         except DemoAccountError as exc:
@@ -966,6 +800,11 @@ def run_once(
         mt5.shutdown()
 
     return counts
+
+
+def run_once(connection: sqlite3.Connection, config: Mapping, now: datetime | str) -> dict[str, int]:
+    validate_config(config)
+    return _run_once_validated(connection, config, now)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -995,18 +834,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             connection.execute("SELECT COALESCE(MAX(id), 0) FROM fx_demo_fills").fetchone()[0]
         )
         try:
-            counts = run_once(connection, config, now)
+            counts = _run_once_validated(connection, config, now)
         except (ImportError, RuntimeError) as exc:
             print(f"mt5_demo_sender failed: {exc}", file=sys.stderr)
             return 1
 
         fills = connection.execute(
-            """
-            SELECT symbol, side, volume, fill_price, slippage_bps
-            FROM fx_demo_fills
-            WHERE id > ?
-            ORDER BY id ASC
-            """,
+            "SELECT symbol, side, volume, fill_price, slippage_bps FROM fx_demo_fills WHERE id > ? ORDER BY id ASC",
             (last_fill_id,),
         ).fetchall()
 
