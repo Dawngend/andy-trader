@@ -28,6 +28,10 @@ _SENDER_KEYS = (
     "reconcile_after_seconds",
 )
 _FORBIDDEN_CONFIG_KEYS = ("login", "password", "server")
+# The MetaTrader5 Python package does not export these symbol filling flags; the values are
+# the MQL5 documented bit flags of symbol_info().filling_mode (FOK=1, IOC=2).
+_SYMBOL_FILLING_FOK = 1
+_SYMBOL_FILLING_IOC = 2
 _FINAL_STATUSES = ("filled", "failed", "rejected_at_send", "blocked")
 
 _TABLES = (
@@ -309,9 +313,9 @@ def _select_filling_mode(mt5, spec: object) -> int:
     if not _is_int(filling_mode) or filling_mode < 0:
         raise RejectAtSendError(f"unsupported filling_mode: {filling_mode!r}")
 
-    if filling_mode & mt5.SYMBOL_FILLING_FOK:
+    if filling_mode & _SYMBOL_FILLING_FOK:
         return mt5.ORDER_FILLING_FOK
-    if filling_mode & mt5.SYMBOL_FILLING_IOC:
+    if filling_mode & _SYMBOL_FILLING_IOC:
         return mt5.ORDER_FILLING_IOC
 
     # MetaTrader5 has no SYMBOL_FILLING_RETURN bit; RETURN applies on exchange execution.
