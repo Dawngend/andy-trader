@@ -39,6 +39,15 @@ def test_invalid_conversion_cannot_create_zero_or_undefined_margin(rate):
         notional_account(spec_from_registry("EUR-JPY"), 0.25, rate)
 
 
+@pytest.mark.parametrize("rate", [0, -1, float("nan"), float("inf"), float("-inf")])
+def test_lot_sizing_rejects_invalid_conversion_rates(rate):
+    spec = spec_from_registry("EUR-USD")
+    with pytest.raises(ValueError, match="quote-to-account rate"):
+        lots_for_risk(spec, 10_000, 0.01, 0.002, rate)
+    with pytest.raises(ValueError, match="base-to-account rate"):
+        lots_for_flat_margin(spec, 1000, 50, 1.12, rate)
+
+
 @pytest.mark.parametrize(("equity", "expected"), [
     (10_000, 0.50),  # $100 risk / $200 per lot
     (10_199, 0.50),  # $101.99 / $200 = 0.50995
@@ -71,6 +80,11 @@ def test_only_supplied_spec_caps_leverage():
     spec = spec_from_registry("EUR-USD", max_leverage=50)
     with pytest.raises(ValueError, match="leverage"):
         margin_required(100_000, 51, spec)
+
+
+def test_infinite_leverage_cannot_eliminate_margin_without_a_spec():
+    with pytest.raises(ValueError, match="leverage"):
+        margin_required(100_000, float("inf"))
 
 
 @pytest.mark.parametrize("leverage", [0, -1, 101])
