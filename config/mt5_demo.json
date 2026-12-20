@@ -1,0 +1,19 @@
+{
+  "venue": "mt5_demo",
+  "server_utc_offset_hours": 2,
+  "symbol_map": {
+    "EUR-USD": "EURUSD",
+    "GBP-USD": "GBPUSD",
+    "USD-JPY": "USDJPY",
+    "AUD-USD": "AUDUSD",
+    "USD-CAD": "USDCAD",
+    "USD-CHF": "USDCHF",
+    "NZD-USD": "NZDUSD",
+    "EUR-GBP": "EURGBP",
+    "EUR-JPY": "EURJPY",
+    "GBP-JPY": "GBPJPY",
+    "XAU-USD": "XAUUSD"
+  },
+  "intervals": ["1h", "1d"],
+  "history_days": 365
+}
