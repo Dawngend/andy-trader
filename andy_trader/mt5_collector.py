@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
 from math import isfinite
 from pathlib import Path
 import sqlite3
+import time
 
 from andy_trader.instruments import get_instrument
 from andy_trader.market_calendar import is_open
@@ -326,6 +327,66 @@ def rates_to_candles(
     return candles, skipped_closed
 
 
+def _prepare_symbol(
+    connection: sqlite3.Connection,
+    mt5,
+    venue: str,
+    instrument_name: str,
+    symbol: str,
+    now_utc: datetime,
+) -> tuple[str, float | None]:
+    calendar_id = get_instrument(instrument_name).calendar_id
+    mt5.symbol_select(symbol, True)
+    spec = read_spec(mt5, symbol)
+    point: float | None = None
+    if spec is not None:
+        record_spec(connection, venue, instrument_name, spec, now_utc)
+        point = _opt_float(spec["point"])
+    return calendar_id, point
+
+
+def _record_degraded_candle(
+    connection: sqlite3.Connection,
+    mt5,
+    venue: str,
+    instrument_name: str,
+    symbol: str,
+    interval: str,
+    open_time: datetime,
+    observed_at: datetime,
+    label: str = "",
+) -> None:
+    prefix = f"MT5 {symbol} {interval}" + (f" ({label})" if label else "")
+    reason = f"{prefix} returned no rates: {mt5.last_error()}"[:400]
+    degraded = Candle(
+        instrument=instrument_name,
+        venue=venue,
+        interval=interval,
+        open_time=open_time.isoformat(),
+        open=None,
+        high=None,
+        low=None,
+        close=None,
+        volume=None,
+        degraded=True,
+        degraded_reason=reason,
+    )
+    record_observations(connection, [degraded], observed_at=observed_at.isoformat())
+
+
+def year_chunks(start_year: int, end_dt: datetime) -> list[tuple[datetime, datetime]]:
+    """Return naive (start, end) calendar-year chunks from start_year through end_dt."""
+    end_naive = end_dt.replace(tzinfo=None)
+    if start_year > end_naive.year:
+        raise ValueError(f"start_year ({start_year}) must not be after {end_naive.year}")
+    chunks: list[tuple[datetime, datetime]] = []
+    for year in range(start_year, end_naive.year + 1):
+        chunk_start = datetime(year, 1, 1)
+        chunk_end = end_naive if year == end_naive.year else datetime(year, 12, 31, 23, 59, 59)
+        chunks.append((chunk_start, chunk_end))
+    return chunks
+
+
 def collect(
     connection: sqlite3.Connection,
     mt5,
@@ -350,13 +411,9 @@ def collect(
 
     summary: list[dict[str, object]] = []
     for instrument_name, symbol in symbol_map.items():  # type: ignore[union-attr]
-        calendar_id = get_instrument(instrument_name).calendar_id
-        mt5.symbol_select(symbol, True)
-        spec = read_spec(mt5, symbol)
-        point: float | None = None
-        if spec is not None:
-            record_spec(connection, venue, instrument_name, spec, now_utc)
-            point = _opt_float(spec["point"])
+        calendar_id, point = _prepare_symbol(
+            connection, mt5, venue, instrument_name, symbol, now_utc
+        )
 
         for interval in intervals:  # type: ignore[union-attr]
             recorded = 0
@@ -365,21 +422,16 @@ def collect(
             rates = mt5.copy_rates_range(symbol, timeframes[interval], start, end)
             if rates is None or len(rates) == 0:
                 if is_open(calendar_id, now_utc):
-                    reason = f"MT5 {symbol} {interval} returned no rates: {mt5.last_error()}"[:400]
-                    degraded = Candle(
-                        instrument=instrument_name,
-                        venue=venue,
-                        interval=interval,
-                        open_time=now_utc.isoformat(),
-                        open=None,
-                        high=None,
-                        low=None,
-                        close=None,
-                        volume=None,
-                        degraded=True,
-                        degraded_reason=reason,
+                    _record_degraded_candle(
+                        connection,
+                        mt5,
+                        venue,
+                        instrument_name,
+                        symbol,
+                        interval,
+                        now_utc,
+                        now_utc,
                     )
-                    record_observations(connection, [degraded], observed_at=now_utc.isoformat())
                     failed = 1
             else:
                 candles, skipped_closed = rates_to_candles(
@@ -405,11 +457,114 @@ def collect(
     return summary
 
 
+def backfill(
+    connection: sqlite3.Connection,
+    mt5,
+    config: Mapping[str, object],
+    now: datetime,
+    *,
+    start_year: int,
+    intervals: Sequence[str] = ("1d",),
+    sleeper: Callable[[float], None] = time.sleep,
+) -> list[dict[str, object]]:
+    """Backfill historical bid/ask candles in calendar-year chunks."""
+    now_utc = _as_utc(now)
+    venue = str(config["venue"])
+    offset_hours = float(config["server_utc_offset_hours"])  # type: ignore[arg-type]
+    symbol_map = config["symbol_map"]
+    configured_intervals = config["intervals"]
+    if isinstance(intervals, (str, bytes)) or not intervals:
+        raise ValueError("Backfill intervals must be a non-empty sequence")
+    selected_intervals = list(dict.fromkeys(intervals))
+    for interval in selected_intervals:
+        if interval not in configured_intervals:  # type: ignore[operator]
+            raise ValueError(
+                f"Backfill interval {interval!r} is not configured; "
+                f"configured: {', '.join(configured_intervals)}"  # type: ignore[arg-type]
+            )
+
+    timeframes = {"1h": mt5.TIMEFRAME_H1, "1d": mt5.TIMEFRAME_D1}
+    end = (now_utc + timedelta(hours=offset_hours)).replace(tzinfo=None)
+    chunks = year_chunks(start_year, end)
+    year_range = f"{start_year}-{end.year}"
+
+    summary: list[dict[str, object]] = []
+    first_call = True
+    for instrument_name, symbol in symbol_map.items():  # type: ignore[union-attr]
+        calendar_id, point = _prepare_symbol(
+            connection, mt5, venue, instrument_name, symbol, now_utc
+        )
+
+        for interval in selected_intervals:
+            has_data = False
+            first_bar_date: str | None = None
+            recorded = 0
+            skipped_closed = 0
+            failed = 0
+
+            for chunk_start, chunk_end in chunks:
+                if first_call:
+                    first_call = False
+                else:
+                    sleeper(0.2)
+                rates = mt5.copy_rates_range(symbol, timeframes[interval], chunk_start, chunk_end)
+                if rates is None or len(rates) == 0:
+                    if has_data:
+                        chunk_open_utc = (chunk_start - timedelta(hours=offset_hours)).replace(tzinfo=UTC)
+                        _record_degraded_candle(
+                            connection,
+                            mt5,
+                            venue,
+                            instrument_name,
+                            symbol,
+                            interval,
+                            chunk_open_utc,
+                            now_utc,
+                            str(chunk_start.year),
+                        )
+                        failed += 1
+                    continue
+
+                candles, chunk_skipped = rates_to_candles(
+                    rates,
+                    instrument_name,
+                    venue,
+                    interval,
+                    offset_hours,
+                    point,
+                    calendar_id,
+                )
+                skipped_closed += chunk_skipped
+                if candles:
+                    has_data = True
+                    if first_bar_date is None:
+                        first_bar_date = min(candle.open_time for candle in candles)[:10]
+                    _, chunk_recorded = record_observations(
+                        connection, candles, observed_at=now_utc.isoformat()
+                    )
+                    recorded += chunk_recorded
+
+            summary.append(
+                {
+                    "instrument": instrument_name,
+                    "interval": interval,
+                    "year_range": year_range,
+                    "recorded": recorded,
+                    "skipped_closed": skipped_closed,
+                    "failed": failed,
+                    "first_bar_date": first_bar_date,
+                }
+            )
+    return summary
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--db", type=Path)
     parser.add_argument("--now", metavar="ISO")
+    parser.add_argument("--backfill-from", metavar="YEAR")
+    parser.add_argument("--backfill-intervals", nargs="+", default=["1d"], metavar="INTERVAL")
     args = parser.parse_args(argv)
 
     if args.now is not None:
@@ -426,6 +581,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"Invalid config: {exc}")
         return 1
+
+    backfill_from: int | None = None
+    backfill_intervals: list[str] = []
+    if args.backfill_from is not None:
+        raw_year = args.backfill_from.strip()
+        if not raw_year.isdigit():
+            print(f"Invalid --backfill-from year: {args.backfill_from!r}")
+            return 1
+        backfill_from = int(raw_year)
+        if backfill_from < 1990 or backfill_from > now.year:
+            print(
+                f"Invalid --backfill-from year {backfill_from}: "
+                f"must be between 1990 and {now.year}"
+            )
+            return 1
+
+        backfill_intervals = [
+            part.strip()
+            for item in args.backfill_intervals
+            for part in item.split(",")
+            if part.strip()
+        ]
+        configured_intervals = config["intervals"]
+        if not backfill_intervals:
+            print("Invalid --backfill-intervals: must not be empty")
+            return 1
+        for interval in backfill_intervals:
+            if interval not in _ALLOWED_INTERVALS or interval not in configured_intervals:  # type: ignore[operator]
+                print(
+                    f"Invalid --backfill-intervals {interval!r}; "
+                    f"configured intervals: {', '.join(configured_intervals)}"  # type: ignore[arg-type]
+                )
+                return 1
 
     try:
         mt5 = _mt5()
@@ -471,16 +659,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         with closing(connect(args.db or default_database_path())) as connection:
-            summary = collect(connection, mt5, config, now)
+            if backfill_from is not None:
+                summary = backfill(
+                    connection,
+                    mt5,
+                    config,
+                    now,
+                    start_year=backfill_from,
+                    intervals=backfill_intervals,
+                    sleeper=time.sleep,
+                )
+            else:
+                summary = collect(connection, mt5, config, now)
 
         venue = config["venue"]
         for row in summary:
-            print(
-                f"{venue} {row['instrument']} {row['interval']}: "
-                f"{row['recorded']} recorded, "
-                f"{row['skipped_closed']} skipped closed, "
-                f"{row['failed']} failed"
-            )
+            if backfill_from is not None:
+                first_bar = row["first_bar_date"] or "none"
+                print(
+                    f"{venue} {row['instrument']} {row['interval']} ({row['year_range']}): "
+                    f"{row['recorded']} recorded, "
+                    f"{row['skipped_closed']} skipped closed, "
+                    f"{row['failed']} failed, "
+                    f"first bar {first_bar}"
+                )
+            else:
+                print(
+                    f"{venue} {row['instrument']} {row['interval']}: "
+                    f"{row['recorded']} recorded, "
+                    f"{row['skipped_closed']} skipped closed, "
+                    f"{row['failed']} failed"
+                )
     finally:
         mt5.shutdown()
 
