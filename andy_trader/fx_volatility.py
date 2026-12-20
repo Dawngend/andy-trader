@@ -297,6 +297,7 @@ def settle_forecasts(connection, now):
 
 
 def forward_scores(connection, model_names, baseline, *, min_settled):
+    initialize_registry(connection)
     names = set(model_names)
     groups = defaultdict(dict)
     for instrument, horizon, model, origin, forecast, target, settled in connection.execute("""
