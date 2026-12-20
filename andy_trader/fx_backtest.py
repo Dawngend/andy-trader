@@ -1,5 +1,6 @@
 """Cost-aware close-to-close backtests for paper FX research."""
 
+import os
 from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -7,7 +8,10 @@ from math import isfinite, sqrt
 from statistics import fmean, pstdev
 
 
-def load_daily_closes(connection, instrument, venue="ecb"):
+def load_daily_closes(connection, instrument, venue=None):
+    """Venue defaults to FX_PRICE_VENUE or 'ecb'; MT5 daily bars are labelled by start (22:00 UTC prior day), so stick to one venue per run."""
+    if venue is None:
+        venue = os.environ.get("FX_PRICE_VENUE") or "ecb"
     rows = connection.execute(
         """
         SELECT open_time, close
