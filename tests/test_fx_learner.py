@@ -1,0 +1,415 @@
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from math import fsum, sqrt
+from statistics import pstdev
+from types import SimpleNamespace
+
+import pytest
+
+from andy_trader import fx_learner, fx_orders, fx_strategies, mt5_collector, mt5_demo_sender
+from andy_trader.store import Candle, connect, record_observations
+
+
+NOW = datetime(2026, 6, 3, 12, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+OFFSET = 2
+EUR = "EUR-USD"
+GBP = "GBP-USD"
+VENUE = "mt5_demo"
+MAGIC = 721
+
+
+class DemoTerminal:
+    ACCOUNT_TRADE_MODE_DEMO = 0
+    POSITION_TYPE_BUY = ORDER_TYPE_BUY = 0
+    POSITION_TYPE_SELL = ORDER_TYPE_SELL = 1
+    DEAL_ENTRY_IN = 0
+    DEAL_ENTRY_OUT = 1
+    DEAL_ENTRY_OUT_BY = 3
+
+    def __init__(self):
+        self.account = SimpleNamespace(trade_mode=0, leverage=200, equity=50_000, currency="USD")
+        self.positions = ()
+        self.history = {}
+        self.shutdowns = 0
+
+    def initialize(self):
+        return True
+
+    def shutdown(self):
+        self.shutdowns += 1
+
+    def account_info(self):
+        return self.account
+
+    def positions_get(self):
+        return self.positions
+
+    def history_deals_get(self, *, position):
+        return self.history.get(position, ())
+
+    def last_error(self):
+        return (-1, "terminal data unavailable")
+
+
+@pytest.fixture
+def broker(monkeypatch):
+    terminal = DemoTerminal()
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: terminal)
+    monkeypatch.setenv("FX_PRICE_VENUE", VENUE)
+    return terminal
+
+
+@pytest.fixture
+def db(tmp_path):
+    with closing(connect(tmp_path / "learner.db")) as connection:
+        fx_orders.init_tables(connection)
+        mt5_demo_sender.init_tables(connection)
+        fx_learner.init_tables(connection)
+        yield connection
+
+
+@pytest.fixture
+def config():
+    return {
+        "instruments": [EUR], "venue": VENUE, "magic": MAGIC,
+        "symbol_map": {EUR: "EURUSD", GBP: "GBPUSD"},
+        "account_currency": "USD", "quote_to_account_rate": {EUR: 1, GBP: 1},
+        "max_lots_per_order": 0.12, "max_leverage": 50, "exposure_cap_units": 2,
+        "learner": {
+            "bars": 300, "half_life_bars": 24, "trade_weight": 3,
+            "risk_fraction": 0.005, "stop_vol_multiple": 2,
+            "target_vol_multiple": 4, "expiry_seconds": 1800,
+        },
+    }
+
+
+def candle(instrument, at, price, *, interval="1h", spread=1, venue=VENUE, degraded=False):
+    return Candle(instrument, venue, interval, at.isoformat(), price, price, price,
+                  price, 100, spread_bps=spread, degraded=degraded)
+
+
+def seed(db, instrument=EUR, *, end=NOW, count=300, slope=0.0002, spread=1):
+    prices = [1 + slope * (i + 0.25 * (i % 2)) for i in range(count)]
+    bars = [candle(instrument, end - (count - i) * HOUR, price, spread=spread)
+            for i, price in enumerate(prices)]
+    bars.append(candle(instrument, end - 2 * timedelta(days=1), 1.02, interval="1d"))
+    record_observations(db, bars, observed_at=end.isoformat())
+    return prices
+
+
+def run(db, config, now=NOW):
+    return fx_learner.run_once(db, config, now, OFFSET)
+
+
+def decision(db, instrument=EUR):
+    return db.execute("SELECT * FROM fx_learner_decisions WHERE instrument = ? "
+                      "ORDER BY decided_at DESC LIMIT 1", (instrument,)).fetchone()
+
+
+def intents(db):
+    return db.execute("SELECT * FROM fx_order_intents ORDER BY id").fetchall()
+
+
+def position(intent, *, comment=None, volume=0.08):
+    return SimpleNamespace(ticket=81, magic=MAGIC, symbol=intent["instrument"].replace("-", ""),
+                           type=0 if intent["side"] == "long" else 1, volume=volume,
+                           comment=f"fxi{intent['id']}" if comment is None else comment)
+
+
+def fill(db, intent, volume=0.08, price=1.06):
+    db.execute("""INSERT INTO fx_demo_fills
+        (intent_id, position_ticket, symbol, side, action, volume, fill_price, retcode, filled_at)
+        VALUES (?, 81, ?, ?, 'open', ?, ?, 10009, ?)""",
+        (intent["id"], intent["instrument"].replace("-", ""), intent["side"], volume, price, NOW.isoformat()))
+    db.commit()
+
+
+def deal(at, entry, volume, price, *, profit=0, swap=0, commission=0, fee=0):
+    return SimpleNamespace(position_id=81, time=int((at + OFFSET * HOUR).timestamp()),
+                           entry=entry, volume=volume, price=price, profit=profit,
+                           swap=swap, commission=commission, fee=fee)
+
+
+def test_disabled_learner_needs_no_terminal(db, config, monkeypatch):
+    del config["learner"]
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: pytest.fail("disabled learner queried MT5"))
+    fx_learner.validate_config(config)
+    assert run(db, config) == "off"
+    assert not intents(db)
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"bars": 1500}])
+def test_present_incomplete_settings_are_not_off(config, invalid):
+    config["learner"] = invalid
+    with pytest.raises(ValueError):
+        fx_learner.validate_config(config)
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("bars", 299), ("half_life_bars", 0), ("trade_weight", -1),
+    ("risk_fraction", float("nan")), ("stop_vol_multiple", 0),
+    ("target_vol_multiple", -1), ("expiry_seconds", False),
+])
+def test_invalid_settings_are_rejected(config, key, value):
+    config["learner"][key] = value
+    with pytest.raises(ValueError):
+        fx_learner.validate_config(config)
+
+
+def test_open_uses_finished_revised_bars_and_caps_lots(db, config, broker):
+    prices = seed(db)
+    # These would reverse the pick or corrupt its score/stop if treated as valid closes.
+    record_observations(db, [candle(EUR, NOW - HOUR, 0.4)],
+                        observed_at=(NOW - timedelta(minutes=2)).isoformat())
+    record_observations(db, [candle(EUR, NOW, 0.1), candle(EUR, NOW - HOUR, 0.2, degraded=True),
+                             candle(EUR, NOW - HOUR, 0.3, venue="other")], observed_at=NOW.isoformat())
+    run(db, config)
+
+    picked = decision(db)
+    assert (picked["action"], picked["target"], picked["trade_count"]) == ("open", 1, 0)
+    assert picked["label"] == "breakout(window=100)"  # first label among tied long strategies
+    returns = [b / a - 1 for a, b in zip(prices, prices[1:])]
+    weights = [0.5 ** (age / 24) for age in reversed(range(len(returns) - 250))]
+    expected_score = fsum(r * w for r, w in zip(returns[250:], weights)) / fsum(weights)
+    assert picked["score"] == pytest.approx(expected_score)
+    order, = intents(db)
+    assert (order["source"], order["book_id"], order["slot"], order["instrument"], order["label"]) == (
+        "fx_learner", "learner", EUR, EUR, picked["label"])
+    assert (order["action"], order["side"], order["lots"], order["leverage"]) == ("open", "long", 0.12, 50)
+    assert datetime.fromisoformat(order["created_at"]) == NOW
+    assert datetime.fromisoformat(order["expires_at"]) == NOW + timedelta(minutes=30)
+    assert order["reference_price"] == 1.02  # same daily close the dry-run drift check will see
+    distance = prices[-1] * sqrt(24) * pstdev(returns[-240:])
+    # Both 240 closes and 240 returns give the same economic distance here (within 1%).
+    assert prices[-1] - order["stop_price"] == pytest.approx(2 * distance, rel=0.01)
+    assert order["target_price"] - prices[-1] == pytest.approx(4 * distance, rel=0.01)
+    assert broker.shutdowns == 1
+
+
+def test_uncapped_lots_use_current_demo_equity(db, config, broker):
+    prices = seed(db)
+    broker.account.equity = 1_000
+    config["max_lots_per_order"] = 10
+    run(db, config)
+    order, = intents(db)
+    loss_per_lot = (prices[-1] - order["stop_price"]) * 100_000
+    risk_budget = broker.account.equity * config["learner"]["risk_fraction"]
+    assert order["lots"] * loss_per_lot <= risk_budget < (order["lots"] + 0.01) * loss_per_lot
+
+
+def test_score_charges_half_mean_spread_per_unit_of_turnover(db, config, broker):
+    # The trend changes inside the scored window, so the winner must pay to reverse.
+    prices = [1 + 0.001 * min(i, 520 - i) for i in range(300)]
+    spreads = [1 if i % 3 else 4 for i in range(300)]
+    bars = [candle(EUR, NOW - (300 - i) * HOUR, price, spread=spreads[i])
+            for i, price in enumerate(prices)]
+    bars.append(candle(EUR, NOW - 48 * HOUR, 1.25, interval="1d"))
+    record_observations(db, bars, observed_at=NOW.isoformat())
+    run(db, config)
+    pick = decision(db)
+    family = pick["label"].split("(")[0]
+    positions = dict(fx_strategies.expand(family))[pick["label"]](prices)
+    gross = cost = total_weight = 0
+    for t in range(250, 299):
+        weight = 0.5 ** ((298 - t) / 24)
+        gross += weight * positions[t] * (prices[t + 1] / prices[t] - 1)
+        cost += weight * abs(positions[t] - positions[t - 1]) * 2 / 20_000
+        total_weight += weight
+    assert cost > 0
+    assert pick["score"] == pytest.approx((gross - cost) / total_weight)
+
+
+@pytest.mark.parametrize("bad_data", ["stale", "too few", "no spread"])
+def test_unusable_history_skips_instrument(db, config, broker, bad_data):
+    seed(db, count=299 if bad_data == "too few" else 300,
+         end=NOW - (2 * HOUR + timedelta(seconds=1)) if bad_data == "stale" else NOW,
+         spread=None if bad_data == "no spread" else 1)
+    run(db, config)
+    assert not intents(db)
+    assert decision(db)["action"] == "skip"
+    assert decision(db)["reason"]
+
+
+def test_zero_score_means_flat(db, config, broker):
+    seed(db, slope=0)
+    # A breakout at the very last close signals long but has earned no return yet.
+    now = NOW + timedelta(minutes=1)
+    record_observations(db, [candle(EUR, NOW - HOUR, 1.01)], observed_at=now.isoformat())
+    run(db, config, now)
+    picked = decision(db)
+    assert (picked["score"], picked["target"], picked["action"]) == (0, 0, "flat")
+    assert not intents(db)
+
+
+@pytest.mark.parametrize("mapping", ["intent comment only", "fill ticket only"])
+def test_existing_same_side_holds_even_if_label_changed(db, config, broker, mapping):
+    seed(db)
+    run(db, config)
+    order, = intents(db)
+    db.execute("UPDATE fx_order_intents SET label='momentum(lookback=20)' WHERE id=?", (order["id"],))
+    if mapping == "fill ticket only":
+        fill(db, order)
+    broker.positions = (position(order, comment="broker text" if mapping == "fill ticket only" else None),)
+    run(db, config, NOW + HOUR)
+    assert decision(db)["action"] == "hold"
+    assert decision(db)["label"] != "momentum(lookback=20)"
+    assert [row["action"] for row in intents(db)] == ["open"]
+
+
+@pytest.mark.parametrize("next_slope", [0.0002, 0])
+def test_close_real_lots_before_reversal_or_flat(db, config, broker, next_slope):
+    seed(db, slope=-0.0002)
+    run(db, config)
+    opened, = intents(db)
+    assert opened["side"] == "short"
+    broker.positions = (position(opened, volume=0.07),)
+    later = NOW + 300 * HOUR
+    seed(db, end=later, slope=next_slope)
+    run(db, config, later)
+    _, close = intents(db)
+    assert decision(db)["action"] == "close"
+    assert (close["action"], close["side"], close["label"], close["lots"]) == (
+        "close", "short", opened["label"], 0.07)
+    broker.positions = ()
+    run(db, config, later + HOUR)
+    if next_slope:
+        _, _, reopened = intents(db)
+        assert (reopened["action"], reopened["side"]) == ("open", "long")
+    else:
+        assert decision(db)["action"] == "flat"
+        assert [row["action"] for row in intents(db)] == ["open", "close"]
+
+
+def test_positions_unavailable_is_not_an_empty_account(db, config, broker):
+    seed(db)
+    broker.positions = None
+    with pytest.raises(RuntimeError):
+        run(db, config)
+    assert not intents(db)
+    assert broker.shutdowns == 1
+
+
+def test_non_demo_is_fatal(db, config, broker):
+    seed(db)
+    broker.account.trade_mode = 2
+    with pytest.raises(mt5_demo_sender.DemoAccountError):
+        run(db, config)
+    assert not intents(db)
+    assert broker.shutdowns == 1
+
+
+def test_unmapped_position_blocks_only_its_symbol(db, config, broker):
+    config["instruments"] = [EUR, GBP]
+    for instrument in config["instruments"]:
+        seed(db, instrument)
+    broker.positions = (SimpleNamespace(ticket=123, magic=MAGIC, symbol="EURUSD", type=0,
+                                        volume=0.1, comment="fxi999"),)
+    run(db, config)
+    assert decision(db)["action"] == "skip"
+    assert decision(db)["reason"]
+    assert [order["instrument"] for order in intents(db)] == [GBP]
+
+
+def test_exposure_cap_prefers_best_score_and_counts_real_positions(db, config, broker):
+    config.update(instruments=[EUR, GBP], exposure_cap_units=1)
+    seed(db, EUR)
+    seed(db, GBP, slope=0.0005)
+    run(db, config)
+    first, = intents(db)
+    assert first["instrument"] == GBP
+    assert decision(db, GBP)["score"] > decision(db, EUR)["score"]
+    assert decision(db, EUR)["action"] == "skip"
+    broker.positions = (position(first),)
+    # The higher-ranking EUR trade cannot consume USD exposure already held by GBP.
+    later = NOW + 300 * HOUR
+    seed(db, EUR, end=later, slope=0.001)
+    seed(db, GBP, end=later)
+    run(db, config, later)
+    assert decision(db, EUR)["score"] > decision(db, GBP)["score"]
+    assert decision(db, GBP)["action"] == "hold"
+    assert decision(db, EUR)["action"] == "skip"
+    assert len(intents(db)) == 1
+
+
+def test_broker_stop_pending_until_fully_closed_then_loss_changes_pick(db, config, broker):
+    seed(db)
+    run(db, config)
+    order, = intents(db)
+    fill(db, order)
+    opened = NOW + timedelta(minutes=2)
+    closed = NOW + timedelta(minutes=35)
+    entry = deal(opened, 0, 0.08, 1.06, commission=-1)
+    stop = deal(closed, 1, 0.05, 1.05, profit=-50, swap=-2, commission=-1, fee=-0.25)
+    final = deal(closed, 1, 0.03, 1.05, profit=-30, commission=-0.75)
+
+    run(db, config, NOW + HOUR)  # no history from broker yet
+    assert not db.execute("SELECT 1 FROM fx_learner_trades").fetchall()
+    assert decision(db)["label"] == order["label"]
+    broker.history[81] = (entry, stop)
+    run(db, config, NOW + 1.5 * HOUR)
+    assert not db.execute("SELECT 1 FROM fx_learner_trades").fetchall()
+    assert decision(db)["label"] == order["label"]
+    broker.history[81] = (entry, stop, final)
+    # Keep the very same scoreable bars; only new evidence can change this pick.
+    run(db, config, NOW + 2 * HOUR)
+    result, = db.execute("SELECT * FROM fx_learner_trades").fetchall()
+    assert (result["intent_id"], result["instrument"], result["label"], result["side"],
+            result["volume"]) == (order["id"], EUR, order["label"], "long", 0.08)
+    assert datetime.fromisoformat(result["opened_at"]) == opened
+    assert datetime.fromisoformat(result["closed_at"]) == closed
+    assert result["net_pnl"] == -85
+    assert result["net_return"] == pytest.approx(-85 / (100_000 * 0.08 * 1.06))
+    picked = decision(db)
+    assert picked["label"] != order["label"] and picked["target"] == 1
+    run(db, config, NOW + 3 * HOUR)
+    assert db.execute("SELECT count(*) FROM fx_learner_trades").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("duration", [0.5, 1.5])
+def test_real_trade_adds_decayed_per_bar_evidence(db, config, broker, duration):
+    seed(db)
+    config["learner"]["half_life_bars"] = 2
+    run(db, config)
+    paper_score = decision(db)["score"]
+    order, = intents(db)
+    fill(db, order)
+    broker.history[81] = (deal(NOW, 0, 0.08, 1.06),
+                          deal(NOW + duration * HOUR, 1, 0.08, 1.07, profit=80))
+    run(db, config, NOW + 2 * HOUR)
+    picked = decision(db)
+    hours = max(1, duration)
+    age = 2 - duration
+    paper_weight = fsum(0.5 ** (age_in_bars / 2) for age_in_bars in range(49))
+    trade_weight = 3 * hours * 0.5 ** (age / 2)
+    per_bar = 80 / (0.08 * 100_000 * 1.06) / hours
+    expected = (paper_score * paper_weight + per_bar * trade_weight) / (paper_weight + trade_weight)
+    assert (picked["label"], picked["trade_count"]) == (order["label"], 1)
+    assert picked["score"] == pytest.approx(expected)
+
+
+def test_offline_report_lists_latest_decisions_and_groups_realized_pnl(db, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: pytest.fail("offline report queried MT5"))
+    earlier, latest = NOW.isoformat(), (NOW + HOUR).isoformat()
+    db.executemany("""INSERT INTO fx_learner_decisions
+        (decided_at, instrument, label, score, trade_count, target, action, reason)
+        VALUES (?, ?, ?, 0.001, 0, 1, ?, ?)""", [
+        (earlier, EUR, "old pick", "skip", "obsolete reason"),
+        (earlier, GBP, "strategy B", "open", "no position"),
+        (latest, EUR, "strategy A", "hold", "already long"),
+    ])
+    db.executemany("""INSERT INTO fx_learner_trades
+        (intent_id, instrument, label, side, volume, opened_at, closed_at, net_pnl, net_return)
+        VALUES (?, ?, ?, 'long', 0.1, ?, ?, ?, ?)""", [
+        (1, EUR, "strategy A", earlier, latest, 8, 0.0008),
+        (2, GBP, "strategy B", earlier, latest, -3, -0.0003),
+        (3, GBP, "strategy A", earlier, latest, 5, 0.0005),
+    ])
+    db.commit()
+    assert fx_learner.main(["--db", str(tmp_path / "learner.db"), "--report"]) == 0
+    out = capsys.readouterr().out
+    assert "old pick" not in out and "obsolete reason" not in out
+    assert any(EUR in line and "hold" in line for line in out.splitlines())
+    assert any(GBP in line and "open" in line for line in out.splitlines())
+    assert "Finished trades: 3" in out and "Net P&L: 10.00" in out
+    assert "strategy A: 13.00" in out and "strategy B: -3.00" in out
