@@ -19,7 +19,7 @@ def watch(tmp_path):
     db = sqlite3.connect(db_path)
     db.executescript("""
         CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, predictor TEXT, instrument TEXT,
-            side TEXT, qty REAL, price REAL, fee_cost REAL, executed_at TEXT);
+            side TEXT, qty REAL, price REAL, fee_cost REAL, executed_at TEXT, cash_after REAL);
         CREATE TABLE paper_portfolio_state (predictor TEXT, instrument TEXT, starting_cash REAL,
             position_qty REAL, entry_at TEXT, stop_price REAL, target_price REAL, leverage REAL);
         CREATE TABLE crypto_observations (instrument TEXT, interval TEXT, open_time TEXT,
@@ -39,9 +39,9 @@ def watch(tmp_path):
     db.close()
 
 
-def add_trade(db, trade_id=123, *, price=100, fee=1, qty=1, side="long"):
-    db.execute("INSERT INTO paper_trades VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-               (trade_id, "probe", "BTC-USD", side, qty, price, fee, NOW.isoformat()))
+def add_trade(db, trade_id=123, *, price=100, fee=1, qty=1, side="long", cash_after=900):
+    db.execute("INSERT INTO paper_trades VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               (trade_id, "probe", "BTC-USD", side, qty, price, fee, NOW.isoformat(), cash_after))
     db.commit()
 
 
@@ -64,11 +64,37 @@ def test_clean_trade(watch):
 @pytest.mark.parametrize("changes, expected", [
     ({"price": 105}, "price"),
     ({"fee": 0}, "fee"),
-    ({"qty": 11}, "value"),
+    ({"qty": 11, "cash_after": -100}, "value"),
 ])
 def test_bad_trade_values(watch, changes, expected):
     add_trade(watch[0], **changes)
     assert [expected, 123] in identities(run(watch))
+
+
+def test_grown_book_does_not_alert(watch):
+    add_trade(watch[0], qty=12, cash_after=-25)
+    calls = []
+    assert run(watch, notifier=calls.append)["problems"] == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("side, cash_after", [("long", -560), ("short", 1560)])
+def test_oversized_opening_trade_alerts(watch, side, cash_after):
+    db = watch[0]
+    db.execute("UPDATE paper_portfolio_state SET leverage = 2, position_qty = 0")
+    add_trade(db, side=side, qty=10.6, cash_after=cash_after)
+    calls = []
+    assert identities(run(watch, notifier=calls.append)) == [["value", 123]]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("side", ["long", "flat"])
+def test_missing_stake_only_alerts_for_opening_trade(watch, side):
+    db = watch[0]
+    db.execute("DELETE FROM paper_portfolio_state")
+    add_trade(db, side=side, qty=20)
+    expected = [["value", 123]] if side == "long" else []
+    assert identities(run(watch)) == expected
 
 
 @pytest.mark.parametrize("stop,target", [(101, 110), (None, 110)])
@@ -234,8 +260,10 @@ def test_old_schema_state_file_rebuilds_baseline(tmp_path):
 def test_unreadable_database_still_outputs(tmp_path):
     paths = {"db_path": tmp_path / "missing.db", "state_path": tmp_path / "state.json",
              "log_path": tmp_path / "log.jsonl", "alert_path": tmp_path / "alert.md"}
-    line = trade_watch.run_pass(**paths, now=NOW)
+    calls = []
+    line = trade_watch.run_pass(**paths, now=NOW, notifier=calls.append)
     assert identities(line) == ["db_unreadable"]
+    assert calls == [[line["problems"][0]["message"]]]
     assert len(paths["log_path"].read_text().splitlines()) == 1
     assert json.loads(paths["state_path"].read_text())["last_trade_id"] is None
     db = sqlite3.connect(paths["db_path"])
@@ -256,6 +284,82 @@ def test_unreadable_database_still_outputs(tmp_path):
     recovered = trade_watch.run_pass(**paths, now=NOW + timedelta(minutes=1))
     assert recovered["trades_reviewed"] == [] and recovered["problems"] == []
     assert json.loads(paths["state_path"].read_text())["last_trade_id"] == 12
+
+
+@pytest.fixture
+def lock_without_wait(watch, monkeypatch):
+    connect = sqlite3.connect
+
+    def connect_now(*args, timeout, **kwargs):
+        assert timeout == 30
+        return connect(*args, timeout=0, **kwargs)
+
+    monkeypatch.setattr(trade_watch.sqlite3, "connect", connect_now)
+
+
+def test_single_lock_is_quiet_but_logged(watch, lock_without_wait):
+    watch[0].execute("BEGIN EXCLUSIVE")
+    calls = []
+    line = run(watch, notifier=calls.append)
+    assert identities(line) == ["db_locked"]
+    paths = watch[1]
+    assert json.loads(paths["log_path"].read_text().splitlines()[-1]) == line
+    assert "database is locked" in line["problems"][0]["message"]
+    assert not paths["alert_path"].exists()
+    assert calls == []
+
+
+def test_consecutive_locks_alert_once(watch, lock_without_wait):
+    watch[0].execute("BEGIN EXCLUSIVE")
+    calls = []
+    run(watch, notifier=calls.append)
+    assert calls == []
+    run(watch, NOW + timedelta(minutes=2), notifier=calls.append)
+    assert len(calls) == 1 and "database is locked" in calls[0][0]
+    run(watch, NOW + timedelta(minutes=12), notifier=calls.append)
+    assert len(calls) == 1
+    lines = watch[1]["log_path"].read_text().splitlines()
+    assert [identities(json.loads(line)) for line in lines[1:]] == [["db_locked"]] * 3
+
+
+def test_good_pass_resets_lock_streak_and_reviews_waiting_trade(watch, lock_without_wait):
+    db = watch[0]
+    add_trade(db)
+    db.execute("BEGIN EXCLUSIVE")
+    calls = []
+    assert run(watch, notifier=calls.append)["trades_reviewed"] == []
+    db.rollback()
+    assert run(watch, notifier=calls.append)["trades_reviewed"] == [123]
+    db.execute("BEGIN EXCLUSIVE")
+    assert identities(run(watch, notifier=calls.append)) == ["db_locked"]
+    assert calls == []
+
+
+def test_recovery_drops_throttled_lock_alert(watch, lock_without_wait):
+    db = watch[0]
+    add_trade(db, fee=0)
+    calls = []
+    run(watch, notifier=calls.append)
+    db.execute("BEGIN EXCLUSIVE")
+    run(watch, NOW + timedelta(minutes=2), notifier=calls.append)
+    run(watch, NOW + timedelta(minutes=4), notifier=calls.append)
+    assert calls == [["Trade fee is missing or zero"]]
+    db.rollback()
+    at = NOW + timedelta(minutes=10)
+    fresh_bar(db, at)
+    assert run(watch, at, notifier=calls.append)["problems"] == []
+    assert calls == [["Trade fee is missing or zero"]]
+
+
+def test_state_without_lock_flag_keeps_trade_cursor(watch):
+    db, paths = watch
+    add_trade(db, 123)
+    run(watch)
+    state = json.loads(paths["state_path"].read_text())
+    del state["db_locked"]
+    paths["state_path"].write_text(json.dumps(state))
+    add_trade(db, 124)
+    assert run(watch)["trades_reviewed"] == [124]
 
 
 def test_fixer_rate_limit(watch, monkeypatch):

@@ -31,7 +31,13 @@ def problem(name, row_id=None, message=None):
     return {"identity": identity, "message": message or name}
 
 
-def crashed(check_name, error, trade_id=None):
+def is_db_lock(error):
+    return isinstance(error, sqlite3.OperationalError) and str(error) == "database is locked"
+
+
+def check_failure(check_name, error, trade_id=None):
+    if is_db_lock(error):
+        raise error
     identity = ["check_crashed", check_name]
     if trade_id is not None:
         identity.append(trade_id)
@@ -66,6 +72,8 @@ def check_fee(db, trade):
 
 
 def check_value(db, trade):
+    if trade["side"] == "flat":
+        return None
     state = db.execute(
         "SELECT * FROM paper_portfolio_state WHERE predictor = ? AND instrument = ?",
         (trade["predictor"], trade["instrument"]),
@@ -74,8 +82,10 @@ def check_value(db, trade):
         return problem("value", trade["id"], "Book stake is missing")
     leverage = (state["leverage"] if "leverage" in state.keys() else
                 10 if trade["predictor"] == "probe_x10" else 1)
-    if abs(trade["qty"] * trade["price"]) > state["starting_cash"] * leverage * 1.05:
-        return problem("value", trade["id"], "Traded value exceeds stake times leverage")
+    value = trade["qty"] * trade["price"]
+    equity = trade["cash_after"] + (value if trade["side"] == "long" else -value)
+    if value > equity * leverage * 1.05:
+        return problem("value", trade["id"], "Traded value exceeds entry equity times leverage")
 
 
 def check_bracket(db, trade, notes):
@@ -140,15 +150,15 @@ def review(db, state, now):
                     if result:
                         problems.append(result)
                 except Exception as exc:
-                    problems.append(crashed(name, exc, trade["id"]))
+                    problems.append(check_failure(name, exc, trade["id"]))
             try:
                 result = check_bracket(db, trade, notes)
                 if result:
                     problems.append(result)
             except Exception as exc:
-                problems.append(crashed("bracket", exc, trade["id"]))
+                problems.append(check_failure("bracket", exc, trade["id"]))
     except Exception as exc:
-        problems.append(crashed("trade_scan", exc))
+        problems.append(check_failure("trade_scan", exc))
 
     for name, check in (("btc_bar", lambda: check_btc_bar(db, now)),
                         ("ai_status", lambda: check_ai(db, state["last_ai_id"])),
@@ -158,12 +168,12 @@ def review(db, state, now):
             if result:
                 problems.extend(result if isinstance(result, list) else [result])
         except Exception as exc:
-            problems.append(crashed(name, exc))
+            problems.append(check_failure(name, exc))
     for key, table in (("last_ai_id", "llm_decisions"), ("last_risk_id", "risk_events")):
         try:
             state[key] = latest_id(db, table)
         except Exception as exc:
-            problems.append(crashed(key, exc))
+            problems.append(check_failure(key, exc))
     return reviewed, problems, notes
 
 
@@ -263,8 +273,11 @@ def run_pass(db_path=None, state_path=STATE, log_path=LOG, alert_path=ALERT,
                  "pending_alerts": []}
         needs_baseline = True
     reviewed, problems, notes, notices = [], [], [], []
+    locked = False
+    # Keep all cursors unchanged if a lock interrupts the read.
+    read_state = state.copy()
     try:
-        db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=30)
         db.row_factory = sqlite3.Row
         try:
             db.execute("BEGIN")
@@ -272,27 +285,37 @@ def run_pass(db_path=None, state_path=STATE, log_path=LOG, alert_path=ALERT,
                 for key, table in (("last_trade_id", "paper_trades"),
                                    ("last_ai_id", "llm_decisions"),
                                    ("last_risk_id", "risk_events")):
-                    state[key] = latest_id(db, table)
-            reviewed, problems, notes = review(db, state, now)
+                    read_state[key] = latest_id(db, table)
+            reviewed, problems, notes = review(db, read_state, now)
             if trade_notifier:
                 try:
                     notices = trade_notices(db, reviewed, trade_mode)
                 except Exception as exc:
+                    if is_db_lock(exc):
+                        raise
                     print(f"trade notices failed: {exc}", file=sys.stderr)
         finally:
             db.close()
+        state = read_state
     except Exception as exc:
-        problems.append(problem("db_unreadable", message=f"Database unreadable: {exc}"))
+        locked = is_db_lock(exc)
+        problems.append(problem("db_locked" if locked else "db_unreadable",
+                                message=f"Database unreadable: {exc}"))
         if needs_baseline:
             state["last_trade_id"] = None
             state["last_ai_id"] = None
             state["last_risk_id"] = None
 
+    lock_alert = locked and state.get("db_locked", False)
+    state["db_locked"] = locked
+    alertable = problems if not locked or lock_alert else [
+        item for item in problems if item["identity"] != "db_locked"]
     old = {json.dumps(item, sort_keys=True) for item in state["open_problems"]}
-    new = [item for item in problems if json.dumps(item["identity"], sort_keys=True) not in old]
+    new = [item for item in alertable if json.dumps(item["identity"], sort_keys=True) not in old]
     new_keys = {json.dumps(item["identity"], sort_keys=True) for item in new}
 
-    pending = list(state.get("pending_alerts", []))
+    pending = [item for item in state.get("pending_alerts", [])
+               if lock_alert or item["identity"] != "db_locked"]
     pending_keys = {json.dumps(item["identity"], sort_keys=True) for item in pending}
     for item in new:
         key = json.dumps(item["identity"], sort_keys=True)
@@ -302,7 +325,7 @@ def run_pass(db_path=None, state_path=STATE, log_path=LOG, alert_path=ALERT,
 
     def open_problems(notifier_handled):
         undelivered = new_keys if not (fixer_handled and notifier_handled) else set()
-        return [item["identity"] for item in problems
+        return [item["identity"] for item in alertable
                 if json.dumps(item["identity"], sort_keys=True) not in undelivered]
 
     line = {"at": now.isoformat(), "trades_reviewed": reviewed,
