@@ -1,6 +1,8 @@
 """Pick hourly FX strategies and plan orders for a verified MT5 demo account."""
 
 import argparse
+import json
+import logging
 import re
 import sqlite3
 from collections import Counter, defaultdict
@@ -15,6 +17,7 @@ from statistics import fmean, pstdev
 
 from andy_trader import fx_book, fx_demo_config, fx_gate, fx_orders, fx_sizing, fx_strategies
 from andy_trader import mt5_collector, mt5_demo_sender
+from andy_trader.instruments import get_instrument
 from andy_trader.mt5_demo_sender import _field
 
 
@@ -193,6 +196,40 @@ def _finished_trade(deals, volume, filled_at, offset):
     return opened_at, closed.isoformat(), pnl
 
 
+def _positive_spec_value(raw, field):
+    value = raw.get(field)
+    if not fx_demo_config._is_finite_number(value) or value <= 0:
+        raise _Skip(f"broker spec requires a positive finite {field}")
+    return float(value)
+
+
+def _broker_spec(connection, instrument, config):
+    row = connection.execute("""
+        SELECT spec_json FROM mt5_symbol_specs WHERE venue = ? AND instrument = ?
+        ORDER BY id DESC LIMIT 1
+    """, (config["venue"], instrument)).fetchone()
+    if row is None:
+        raise _Skip(f"missing broker spec for {config['venue']}")
+    try:
+        raw = json.loads(row[0])
+    except json.JSONDecodeError as exc:
+        raise _Skip("invalid JSON in broker spec") from exc
+    if not isinstance(raw, dict):
+        raise _Skip("broker spec must be a JSON object")
+
+    info = get_instrument(instrument)
+    pip_size = info.pip_size if info.pip_size is not None else _positive_spec_value(raw, "point")
+    max_leverage = info.max_leverage if info.max_leverage is not None else config["max_leverage"]
+    return fx_sizing.spec_from_registry(
+        instrument,
+        pip_size=pip_size,
+        contract_size=_positive_spec_value(raw, "trade_contract_size"),
+        lot_step=_positive_spec_value(raw, "volume_step"),
+        min_lot=_positive_spec_value(raw, "volume_min"),
+        max_leverage=float(max_leverage),
+    )
+
+
 def _record_finished(connection, mt5, config, open_tickets, offset):
     pending = connection.execute("""
         SELECT i.id, i.instrument, i.label, i.side, f.volume, f.fill_price, f.filled_at, f.position_ticket
@@ -200,7 +237,7 @@ def _record_finished(connection, mt5, config, open_tickets, offset):
         LEFT JOIN fx_learner_trades t ON t.intent_id = i.id
         WHERE i.source = 'fx_learner' AND i.action = 'open' AND t.intent_id IS NULL
           AND f.position_ticket IS NOT NULL
-    """)
+    """).fetchall()
     for intent_id, instrument, label, side, volume, price, filled_at, ticket in pending:
         if ticket in open_tickets:
             continue
@@ -209,8 +246,13 @@ def _record_finished(connection, mt5, config, open_tickets, offset):
         if result is None:
             continue
         opened_at, closed_at, pnl = result
+        try:
+            spec = _broker_spec(connection, instrument, config)
+        except _Skip as exc:
+            logging.getLogger(__name__).warning("%s intent %s stays pending: %s", instrument, intent_id, exc)
+            continue
         _, b2a = fx_book._conversion_rates(instrument, price, config["account_currency"], config)
-        notional = fx_sizing.notional_account(fx_sizing.spec_from_registry(instrument), volume, b2a)
+        notional = fx_sizing.notional_account(spec, volume, b2a)
         connection.execute("""
             INSERT INTO fx_learner_trades
                 (intent_id, instrument, label, side, volume, opened_at, closed_at, net_pnl, net_return)
@@ -235,14 +277,14 @@ def _demo_snapshot(connection, config, offset):
         mt5.shutdown()
 
 
-def _order_size(instrument, pick, equity, config):
+def _order_size(connection, instrument, pick, equity, config):
     settings = config["learner"]
     stop_distance = pick.daily_move * settings["stop_vol_multiple"]
     stop = pick.close - pick.target * stop_distance
     target = pick.close + pick.target * pick.daily_move * settings["target_vol_multiple"]
     if stop_distance <= 0 or min(stop, target) <= 0:
         raise _Skip("invalid stop or target distance")
-    spec = fx_sizing.spec_from_registry(instrument)
+    spec = _broker_spec(connection, instrument, config)
     q2a, _ = fx_book._conversion_rates(instrument, pick.close, config["account_currency"], config)
     lots = min(fx_sizing.lots_for_risk(spec, equity, settings["risk_fraction"], stop_distance, q2a),
                config["max_lots_per_order"])
@@ -287,7 +329,7 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
     breached = fx_gate.check_exposure(fx_gate.net_currency_exposure(proposed), config["exposure_cap_units"])
     if breached:
         raise _Skip(f"exposure cap exceeded for {', '.join(sorted(breached))}")
-    lots, stop, target = _order_size(instrument, pick, _field(account, "equity"), config)
+    lots, stop, target = _order_size(connection, instrument, pick, _field(account, "equity"), config)
     _intent(connection, config, now, leverage, instrument, pick.label, "open", pick.target, lots, stop, target)
     units[instrument] += pick.target
     return "open", "positive score and no learner position"
@@ -309,6 +351,7 @@ def run_once(connection, config, now, server_utc_offset_hours):
     init_tables(connection)
     fx_orders.init_tables(connection)
     mt5_demo_sender.init_tables(connection)
+    mt5_collector.initialize_spec_table(connection)
     account, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours)
     units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
     picks = {}

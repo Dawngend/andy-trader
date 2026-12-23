@@ -15,6 +15,7 @@ HOUR = timedelta(hours=1)
 OFFSET = 2
 EUR = "EUR-USD"
 GBP = "GBP-USD"
+XAU = "XAU-USD"
 VENUE = "mt5_demo"
 MAGIC = 721
 
@@ -89,12 +90,28 @@ def candle(instrument, at, price, *, interval="1h", spread=1, venue=VENUE, degra
                   price, 100, spread_bps=spread, degraded=degraded)
 
 
-def seed(db, instrument=EUR, *, end=NOW, count=300, slope=0.0002, spread=1):
-    prices = [1 + slope * (i + 0.25 * (i % 2)) for i in range(count)]
+def seed_spec(db, instrument=EUR, *, venue=VENUE, contract_size=100_000.0,
+              lot_step=0.01, min_lot=0.01, point=0.00001, digits=5, now=NOW):
+    mt5_collector.record_spec(db, venue, instrument, {
+        "symbol": instrument.replace("-", ""),
+        "digits": digits,
+        "point": point,
+        "trade_contract_size": contract_size,
+        "volume_step": lot_step,
+        "volume_min": min_lot,
+        "volume_max": 100.0,
+    }, now)
+
+
+def seed(db, instrument=EUR, *, end=NOW, count=300, slope=0.0002, spread=1, base=1.0,
+         daily_close=1.02, with_spec=True):
+    prices = [base + slope * (i + 0.25 * (i % 2)) for i in range(count)]
     bars = [candle(instrument, end - (count - i) * HOUR, price, spread=spread)
             for i, price in enumerate(prices)]
-    bars.append(candle(instrument, end - 2 * timedelta(days=1), 1.02, interval="1d"))
+    bars.append(candle(instrument, end - 2 * timedelta(days=1), daily_close, interval="1d"))
     record_observations(db, bars, observed_at=end.isoformat())
+    if with_spec:
+        seed_spec(db, instrument, now=end)
     return prices
 
 
@@ -117,16 +134,16 @@ def position(intent, *, comment=None, volume=0.08):
                            comment=f"fxi{intent['id']}" if comment is None else comment)
 
 
-def fill(db, intent, volume=0.08, price=1.06):
+def fill(db, intent, volume=0.08, price=1.06, ticket=81):
     db.execute("""INSERT INTO fx_demo_fills
         (intent_id, position_ticket, symbol, side, action, volume, fill_price, retcode, filled_at)
-        VALUES (?, 81, ?, ?, 'open', ?, ?, 10009, ?)""",
-        (intent["id"], intent["instrument"].replace("-", ""), intent["side"], volume, price, NOW.isoformat()))
+        VALUES (?, ?, ?, ?, 'open', ?, ?, 10009, ?)""",
+        (intent["id"], ticket, intent["instrument"].replace("-", ""), intent["side"], volume, price, NOW.isoformat()))
     db.commit()
 
 
-def deal(at, entry, volume, price, *, profit=0, swap=0, commission=0, fee=0):
-    return SimpleNamespace(position_id=81, time=int((at + OFFSET * HOUR).timestamp()),
+def deal(at, entry, volume, price, *, profit=0, swap=0, commission=0, fee=0, ticket=81):
+    return SimpleNamespace(position_id=ticket, time=int((at + OFFSET * HOUR).timestamp()),
                            entry=entry, volume=volume, price=price, profit=profit,
                            swap=swap, commission=commission, fee=fee)
 
@@ -413,3 +430,76 @@ def test_offline_report_lists_latest_decisions_and_groups_realized_pnl(db, tmp_p
     assert any(GBP in line and "open" in line for line in out.splitlines())
     assert "Finished trades: 3" in out and "Net P&L: 10.00" in out
     assert "strategy A: 13.00" in out and "strategy B: -3.00" in out
+
+
+def test_gold_opens_with_broker_spec_and_sizes_by_contract_size(db, config, broker):
+    config["instruments"] = [XAU]
+    config["symbol_map"][XAU] = "XAUUSD"
+    config["quote_to_account_rate"][XAU] = 1
+    config["max_lots_per_order"] = 10
+    broker.account.equity = 10_000
+    prices = seed(db, XAU, base=3000.0, slope=2.0, daily_close=3500.0, with_spec=False)
+    seed_spec(db, XAU, contract_size=50.0, point=0.01, digits=2, now=NOW - HOUR)
+    seed_spec(db, XAU, contract_size=100.0, lot_step=0.01, min_lot=0.01, point=0.01, digits=2, now=NOW)
+
+    run(db, config)
+    assert decision(db, XAU)["action"] == "open"
+    order, = intents(db)
+    assert (order["instrument"], order["side"]) == (XAU, "long")
+    stop_distance = prices[-1] - order["stop_price"]
+    loss_per_lot = stop_distance * 100
+    risk_budget = broker.account.equity * config["learner"]["risk_fraction"]
+    assert order["lots"] >= 0.01
+    assert order["lots"] * loss_per_lot <= risk_budget < (order["lots"] + 0.01) * loss_per_lot
+
+
+@pytest.mark.parametrize("bad_spec", [None, {"symbol": "EURUSD", "point": 0.00001,
+                                             "trade_contract_size": 0, "volume_step": 0.01, "volume_min": 0.01}])
+def test_missing_or_invalid_broker_spec_skips_only_that_instrument(db, config, broker, bad_spec):
+    config["instruments"] = [EUR, GBP]
+    seed(db, EUR, with_spec=False)
+    if bad_spec is not None:
+        mt5_collector.record_spec(db, VENUE, EUR, bad_spec, NOW)
+    seed(db, GBP)
+
+    run(db, config)
+    assert decision(db, EUR)["action"] == "skip"
+    assert "broker spec" in decision(db, EUR)["reason"]
+    assert decision(db, GBP)["action"] == "open"
+    assert [order["instrument"] for order in intents(db)] == [GBP]
+
+
+def test_finished_gold_trade_records_net_return_and_missing_spec_stays_pending(db, config, broker):
+    config["instruments"] = [XAU, EUR]
+    config["symbol_map"][XAU] = "XAUUSD"
+    config["quote_to_account_rate"][XAU] = 1
+    config["max_lots_per_order"] = 10
+    seed(db, XAU, base=3000.0, slope=2.0, daily_close=3500.0, with_spec=False)
+    seed_spec(db, XAU, contract_size=100.0, lot_step=0.01, min_lot=0.01, point=0.01, digits=2)
+    seed(db, EUR)
+
+    run(db, config)
+    by_instrument = {order["instrument"]: order for order in intents(db)}
+    fill(db, by_instrument[XAU], volume=0.05, price=3000.0, ticket=81)
+    fill(db, by_instrument[EUR], volume=0.08, price=1.06, ticket=82)
+    broker.history[81] = (
+        deal(NOW + timedelta(minutes=2), 0, 0.05, 3000.0, ticket=81),
+        deal(NOW + timedelta(minutes=40), 1, 0.05, 3030.0, profit=150.0, commission=-5.0, ticket=81),
+    )
+    broker.history[82] = (
+        deal(NOW + timedelta(minutes=2), 0, 0.08, 1.06, ticket=82),
+        deal(NOW + timedelta(minutes=40), 1, 0.08, 1.07, profit=80.0, ticket=82),
+    )
+
+    db.execute("DELETE FROM mt5_symbol_specs WHERE instrument = ?", (XAU,))
+    db.commit()
+    run(db, config, NOW + HOUR)
+    recorded = {row["instrument"]: row for row in db.execute("SELECT * FROM fx_learner_trades").fetchall()}
+    assert list(recorded) == [EUR]
+
+    seed_spec(db, XAU, contract_size=100.0, lot_step=0.01, min_lot=0.01, point=0.01, digits=2)
+    run(db, config, NOW + 2 * HOUR)
+    recorded = {row["instrument"]: row for row in db.execute("SELECT * FROM fx_learner_trades").fetchall()}
+    assert set(recorded) == {EUR, XAU}
+    assert recorded[XAU]["net_pnl"] == 145.0
+    assert recorded[XAU]["net_return"] == pytest.approx(145.0 / (0.05 * 100.0 * 3000.0))
