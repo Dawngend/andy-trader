@@ -657,7 +657,7 @@ def test_full_loop_fills_learner_open_with_empty_gate(tmp_path, monkeypatch):
             "time": start.timestamp(), "open": opening, "low": opening, "high": price,
             "close": price, "tick_volume": 100, "spread": 1,
         })
-    daily = [{**hourly[-1], "time": OPEN_NOW.replace(hour=0).timestamp()}]
+    daily = [{**hourly[-1], "time": (OPEN_NOW - timedelta(days=1)).replace(hour=0).timestamp()}]
 
     class FillingMT5(FakeMT5):
         def symbol_info_tick(self, symbol):
