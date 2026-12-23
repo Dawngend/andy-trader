@@ -326,6 +326,19 @@ def test_demo_venue_fails_on_today_repo_shape_and_passes_with_fills(db, tmp_path
     report_tight = fx_readiness.evaluate_readiness(db, tight_cfg, NOW, **DEFAULT_THRESHOLDS)
     assert check_by_name(report_tight, "demo_vs_dry_run").passed is False
 
+    # A fourth fill with extreme slippage belongs to the learner. It must
+    # neither meet the four-fill threshold nor change the book's median.
+    learner_id = insert_order_decision(db, "learner|EUR-USD", "would_send", ref_price=1.0)
+    with db:
+        db.execute("UPDATE fx_order_intents SET source = 'fx_learner' WHERE id = ?", (learner_id,))
+        db.execute("INSERT INTO fx_demo_fills (intent_id, fill_price) VALUES (?, 1.1)", (learner_id,))
+    mixed_cfg = make_config(tmp_path, min_demo_fills=4)
+    mixed = fx_readiness.evaluate_readiness(db, mixed_cfg, NOW, **DEFAULT_THRESHOLDS)
+    assert not check_by_name(mixed, "demo_venue").passed
+    mixed_slip = check_by_name(mixed, "demo_vs_dry_run")
+    assert mixed_slip.passed
+    assert "4.00 bps across 3 demo fills" in mixed_slip.evidence
+
 
 def test_kill_drill_real_evaluator_cleanup_isolation_and_age_limit(db, tmp_path, monkeypatch):
     cfg = make_config(tmp_path)

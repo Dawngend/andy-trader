@@ -19,6 +19,7 @@ from andy_trader import (
     fx_book,
     fx_forward,
     fx_gate,
+    fx_learner,
     fx_lifecycle,
     fx_orders,
     fx_volatility,
@@ -31,7 +32,7 @@ from andy_trader.instruments import get_instrument
 from andy_trader.store import connect
 
 
-STEP_ORDER = ("collect", "signals", "volatility", "gate", "book", "intents", "sender")
+STEP_ORDER = ("collect", "signals", "volatility", "gate", "book", "learner", "intents", "sender")
 _SENDER_REQUIRED_STEPS = ("collect", "signals", "gate", "book", "intents")
 _LIFECYCLE_HORIZONS = ("5d", "20d")
 
@@ -70,6 +71,7 @@ def _init_all_tables(connection: sqlite3.Connection) -> None:
     mt5_collector.initialize_spec_table(connection)
     fx_book.init_tables(connection)
     fx_orders.init_tables(connection)
+    fx_learner.init_tables(connection)
     mt5_demo_sender.init_tables(connection)
 
 
@@ -95,6 +97,7 @@ def _is_finite_number(value: object) -> bool:
 def validate_config(config: object) -> None:
     fx_book.validate_config(config, require_gate=True)
     fx_orders.validate_config(config)
+    fx_learner.validate_config(config)
     mt5_demo_sender.validate_config(config)
     assert isinstance(config, Mapping)
 
@@ -300,6 +303,15 @@ def _step_book(context: dict[str, object]) -> str:
     return f"books={len(summaries)} open_positions={positions}"
 
 
+def _step_learner(context: dict[str, object]) -> str:
+    mt5_config = context["mt5_config"]
+    assert isinstance(mt5_config, Mapping)
+    return fx_learner.run_once(
+        context["connection"], context["config"], context["now"],
+        server_utc_offset_hours=mt5_config["server_utc_offset_hours"],
+    )
+
+
 def _step_intents(context: dict[str, object]) -> str:
     connection = context["connection"]
     config = context["config"]
@@ -335,6 +347,7 @@ _DEFAULT_STEPS: dict[str, Callable[[dict[str, object]], object]] = {
     "volatility": _step_volatility,
     "gate": _step_gate,
     "book": _step_book,
+    "learner": _step_learner,
     "intents": _step_intents,
     "sender": _step_sender,
 }

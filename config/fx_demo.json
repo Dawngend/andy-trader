@@ -115,6 +115,15 @@
   "deviation_points": 20,
   "daily_loss_cap": 3000.0,
   "reconcile_after_seconds": 600.0,
+  "learner": {
+    "bars": 1500,
+    "half_life_bars": 240,
+    "trade_weight": 3.0,
+    "risk_fraction": 0.005,
+    "stop_vol_multiple": 2.0,
+    "target_vol_multiple": 4.0,
+    "expiry_seconds": 1800
+  },
   "gate": {
     "round_trip_cost_bps": 2.0,
     "min_effective_days": 100.0,

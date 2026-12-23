@@ -515,7 +515,17 @@ def _check_demo_venue(connection, config: Mapping) -> ReadinessCheck:
             False,
             f"demo_venue={demo_venue.strip()}; missing or invalid min_demo_fills",
         )
-    count = int(connection.execute("SELECT COUNT(*) FROM fx_demo_fills").fetchone()[0])
+    if not _table_exists(connection, "fx_order_intents") or not any(
+        row[1] == "intent_id" for row in connection.execute("PRAGMA table_info(fx_demo_fills)")
+    ):
+        return ReadinessCheck("demo_venue", False, "cannot match demo fills to order intents")
+    count = connection.execute(
+        """
+        SELECT COUNT(*) FROM fx_demo_fills AS f
+        JOIN fx_order_intents AS i ON i.id = f.intent_id
+        WHERE i.source != 'fx_learner'
+        """
+    ).fetchone()[0]
     return ReadinessCheck(
         "demo_venue",
         count >= min_fills,
@@ -558,6 +568,7 @@ def _check_demo_vs_dry_run(connection, config: Mapping) -> ReadinessCheck:
         SELECT f.{price_col}, i.reference_price
         FROM fx_demo_fills AS f
         LEFT JOIN fx_order_intents AS i ON i.id = f.intent_id
+        WHERE i.source IS NOT 'fx_learner'
         """
     ).fetchall()
     if not rows:

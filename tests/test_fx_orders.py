@@ -326,6 +326,28 @@ def test_market_closed_blackout_and_gate_blocks_open_only(db, tmp_path, monkeypa
     assert close_allowed.reasons == ()
 
 
+def test_only_learner_opens_skip_empty_gate_but_remain_subject_to_limits(db, tmp_path):
+    record_close(db, "EUR-USD", 1.10)
+    insert_position(db)
+    cfg = make_config(tmp_path)
+    fx_orders.create_intents(db, BOOK_ID, OPEN_NOW, expiry_seconds=300)
+    [intent] = fetch_intents(db)
+    for source in ("fx_book", "other"):
+        rejected = fx_orders.evaluate_intent(db, dict(intent, source=source), cfg, OPEN_NOW)
+        assert rejected.decision == "rejected"
+        assert any("gate rejected" in reason for reason in rejected.reasons)
+
+    learner = dict(intent, source="fx_learner", book_id="learner", slot="EUR-USD")
+    assert fx_orders.evaluate_intent(db, learner, cfg, OPEN_NOW).decision == "would_send"
+
+    (tmp_path / "kill.switch").touch()
+    capped = dict(cfg, exposure_cap_units=0)
+    rejected = fx_orders.evaluate_intent(db, learner, capped, OPEN_NOW)
+    assert rejected.decision == "rejected"
+    assert any("kill switch" in reason for reason in rejected.reasons)
+    assert any("exposure cap" in reason for reason in rejected.reasons)
+
+
 def test_real_gate_verdict_uses_fx_signals_table(db, tmp_path):
     # Verify default gate_verdict path against real fx_signals rows without monkeypatching.
     record_close(db, "EUR-USD", 1.10)

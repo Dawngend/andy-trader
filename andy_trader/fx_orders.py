@@ -373,7 +373,7 @@ def _check_open_gate_and_exposure(connection, intent: Mapping, config: Mapping,
     gate = config.get("gate")
     if not isinstance(gate, Mapping) or any(key not in gate or gate[key] is None for key in _REQUIRED_GATE_KEYS):
         reasons.append("missing or invalid gate config")
-    else:
+    elif intent.get("source") != "fx_learner":
         verdict = gate_verdict(connection, intent["label"], config)
         if not verdict.eligible:
             detail = ", ".join(getattr(verdict, "reasons", ()))
