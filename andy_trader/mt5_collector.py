@@ -274,16 +274,21 @@ def rates_to_candles(
     offset_hours: float,
     point: float | None,
     calendar_id: str,
+    *,
+    now_utc: datetime,
 ) -> tuple[list[Candle], int]:
-    """Convert MT5 copy_rates_range rows to store Candles and a closed-bar skip count.
+    """Convert finished MT5 bars to Candles and count skips due to market closure.
 
     MT5 historical bar prices are bid-based; ask_close is derived from the bar
     spread in points and ask_open/ask_high/ask_low remain None.
     """
+    latest_start = now_utc - horizon_delta(interval)
     candles: list[Candle] = []
     skipped_closed = 0
     for row in rates:
         bar_start = to_utc(_field(row, "time"), offset_hours)
+        if bar_start > latest_start:
+            continue
         if not _bar_is_open(calendar_id, interval, bar_start, offset_hours):
             skipped_closed += 1
             continue
@@ -375,14 +380,14 @@ def _record_degraded_candle(
 
 
 def year_chunks(start_year: int, end_dt: datetime) -> list[tuple[datetime, datetime]]:
-    """Return naive (start, end) calendar-year chunks from start_year through end_dt."""
-    end_naive = end_dt.replace(tzinfo=None)
-    if start_year > end_naive.year:
-        raise ValueError(f"start_year ({start_year}) must not be after {end_naive.year}")
+    """Return broker wall-time calendar-year chunks tagged UTC for MT5."""
+    end = end_dt.replace(tzinfo=UTC)
+    if start_year > end.year:
+        raise ValueError(f"start_year ({start_year}) must not be after {end.year}")
     chunks: list[tuple[datetime, datetime]] = []
-    for year in range(start_year, end_naive.year + 1):
-        chunk_start = datetime(year, 1, 1)
-        chunk_end = end_naive if year == end_naive.year else datetime(year, 12, 31, 23, 59, 59)
+    for year in range(start_year, end.year + 1):
+        chunk_start = datetime(year, 1, 1, tzinfo=UTC)
+        chunk_end = end if year == end.year else datetime(year, 12, 31, 23, 59, 59, tzinfo=UTC)
         chunks.append((chunk_start, chunk_end))
     return chunks
 
@@ -395,8 +400,8 @@ def collect(
 ) -> list[dict[str, object]]:
     """Collect specs and bid/ask candles for all configured instruments and intervals.
 
-    MT5 copy_rates_range takes naive datetimes in broker server time, so start
-    and end are shifted from UTC by server_utc_offset_hours before stripping tz.
+    MT5 interprets naive datetimes as PC local time. Pass broker server wall
+    time tagged UTC so MT5 encodes those clock values without shifting them.
     """
     now_utc = _as_utc(now)
     venue = str(config["venue"])
@@ -406,7 +411,7 @@ def collect(
     history_days = int(config["history_days"])  # type: ignore[arg-type]
     timeframes = {"1h": mt5.TIMEFRAME_H1, "1d": mt5.TIMEFRAME_D1}
 
-    end = (now_utc + timedelta(hours=offset_hours)).replace(tzinfo=None)
+    end = now_utc + timedelta(hours=offset_hours)
     start = end - timedelta(days=history_days)
 
     summary: list[dict[str, object]] = []
@@ -442,6 +447,7 @@ def collect(
                     offset_hours,
                     point,
                     calendar_id,
+                    now_utc=now_utc,
                 )
                 _, recorded = record_observations(connection, candles, observed_at=now_utc.isoformat())
 
@@ -484,7 +490,7 @@ def backfill(
             )
 
     timeframes = {"1h": mt5.TIMEFRAME_H1, "1d": mt5.TIMEFRAME_D1}
-    end = (now_utc + timedelta(hours=offset_hours)).replace(tzinfo=None)
+    end = now_utc + timedelta(hours=offset_hours)
     chunks = year_chunks(start_year, end)
     year_range = f"{start_year}-{end.year}"
 
@@ -510,7 +516,7 @@ def backfill(
                 rates = mt5.copy_rates_range(symbol, timeframes[interval], chunk_start, chunk_end)
                 if rates is None or len(rates) == 0:
                     if has_data:
-                        chunk_open_utc = (chunk_start - timedelta(hours=offset_hours)).replace(tzinfo=UTC)
+                        chunk_open_utc = chunk_start - timedelta(hours=offset_hours)
                         _record_degraded_candle(
                             connection,
                             mt5,
@@ -533,6 +539,7 @@ def backfill(
                     offset_hours,
                     point,
                     calendar_id,
+                    now_utc=now_utc,
                 )
                 skipped_closed += chunk_skipped
                 if candles:

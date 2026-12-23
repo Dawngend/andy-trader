@@ -312,6 +312,7 @@ def test_read_spec_and_record_spec_history(tmp_path):
 
 def test_rates_to_candles_math_zero_spread_gold_and_row_types():
     RateTuple = namedtuple("RateTuple", ["time", "open", "high", "low", "close", "tick_volume", "spread", "real_volume"])
+    now = datetime(2026, 1, 12, 12, tzinfo=UTC)
     bar_time = server_epoch("2026-01-12T10:00:00+00:00", 2)
     next_time = server_epoch("2026-01-12T11:00:00+00:00", 2)
 
@@ -340,7 +341,7 @@ def test_rates_to_candles_math_zero_spread_gold_and_row_types():
         ),
     ]
     candles, skipped = mt5_collector.rates_to_candles(
-        eur_rows, "EUR-USD", "mt5_demo", "1h", 2, 0.00001, "fx_ny_close"
+        eur_rows, "EUR-USD", "mt5_demo", "1h", 2, 0.00001, "fx_ny_close", now_utc=now
     )
     assert skipped == 0
     assert len(candles) == 2
@@ -367,7 +368,7 @@ def test_rates_to_candles_math_zero_spread_gold_and_row_types():
         RateTuple(bar_time, 2648.0, 2652.0, 2647.5, 2650.0, 910, 25, 0),
     ]
     gold_candles, gold_skipped = mt5_collector.rates_to_candles(
-        gold_rows, "XAU-USD", "mt5_demo", "1h", 2, 0.01, "xau_ny_close"
+        gold_rows, "XAU-USD", "mt5_demo", "1h", 2, 0.01, "xau_ny_close", now_utc=now
     )
     assert gold_skipped == 0
     assert len(gold_candles) == 1
@@ -379,6 +380,8 @@ def test_rates_to_candles_math_zero_spread_gold_and_row_types():
 
 
 def test_closure_handling_for_h1_and_d1():
+    now = datetime(2026, 1, 14, tzinfo=UTC)
+
     def bar(utc_iso: str) -> dict[str, object]:
         return {
             "time": server_epoch(utc_iso, 2),
@@ -399,7 +402,7 @@ def test_closure_handling_for_h1_and_d1():
         bar("2026-01-11T22:00:00+00:00"),  # Sunday open -> keep
     ]
     h1_candles, h1_skipped = mt5_collector.rates_to_candles(
-        h1_rows, "EUR-USD", "mt5_demo", "1h", 2, 0.00001, "fx_ny_close"
+        h1_rows, "EUR-USD", "mt5_demo", "1h", 2, 0.00001, "fx_ny_close", now_utc=now
     )
     assert h1_skipped == 2
     assert [c.open_time for c in h1_candles] == [
@@ -415,7 +418,7 @@ def test_closure_handling_for_h1_and_d1():
         bar("2026-01-12T22:00:00+00:00"),  # Tuesday 00:00 server -> keep
     ]
     d1_candles, d1_skipped = mt5_collector.rates_to_candles(
-        d1_rows, "EUR-USD", "mt5_demo", "1d", 2, 0.00001, "fx_ny_close"
+        d1_rows, "EUR-USD", "mt5_demo", "1d", 2, 0.00001, "fx_ny_close", now_utc=now
     )
     assert d1_skipped == 2
     assert [c.open_time for c in d1_candles] == [
@@ -426,7 +429,7 @@ def test_closure_handling_for_h1_and_d1():
 
     # Saturday D1 bars are skipped regardless of calendar_id.
     sat_candles, sat_skipped = mt5_collector.rates_to_candles(
-        [bar("2026-01-09T22:00:00+00:00")], "BTC-USD", "mt5_demo", "1d", 2, 0.01, "24x7"
+        [bar("2026-01-09T22:00:00+00:00")], "BTC-USD", "mt5_demo", "1d", 2, 0.01, "24x7", now_utc=now
     )
     assert sat_candles == []
     assert sat_skipped == 1
@@ -489,6 +492,7 @@ def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeyp
             bar("2026-01-10T12:00:00+00:00", 1.1005, 10),  # Saturday -> skipped
         ],
         ("EURUSD", FakeMT5.TIMEFRAME_D1): [
+            bar("2026-01-08T22:00:00+00:00", 1.1000, 10),
             bar("2026-01-11T22:00:00+00:00", 1.1010, 12),
         ],
         ("XAUUSD", FakeMT5.TIMEFRAME_H1): [
@@ -496,6 +500,7 @@ def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeyp
             bar("2026-01-12T11:00:00+00:00", 2652.0, 20),
         ],
         ("XAUUSD", FakeMT5.TIMEFRAME_D1): [
+            bar("2026-01-08T22:00:00+00:00", 2650.0, 25),
             bar("2026-01-11T22:00:00+00:00", 2652.0, 20),
             bar("2026-01-10T00:00:00+00:00", 2649.0, 20),  # Saturday -> skipped
         ],
@@ -525,13 +530,12 @@ def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeyp
     assert "mt5_demo XAU-USD 1d: 1 recorded, 1 skipped closed, 0 failed" in out
     assert [name for name, _ in fake.calls].count("account_info") == 1
 
-    # Verify naive server-time datetimes were passed to copy_rates_range
     range_calls = [args for name, args in fake.calls if name == "copy_rates_range"]
     assert len(range_calls) == 4
     for _, _, req_start, req_end in range_calls:
-        assert req_start.tzinfo is None and req_end.tzinfo is None
-        assert req_end == datetime(2026, 1, 12, 14, 0)
-        assert req_start == datetime(2026, 1, 7, 14, 0)
+        assert req_start.tzinfo is UTC and req_end.tzinfo is UTC
+        assert req_end == datetime(2026, 1, 12, 14, 0, tzinfo=UTC)
+        assert req_start == datetime(2026, 1, 7, 14, 0, tzinfo=UTC)
 
     # Rerun adds no duplicate rows or spec rows
     with closing(connect(db_path)) as connection:

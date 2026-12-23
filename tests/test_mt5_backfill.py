@@ -31,7 +31,7 @@ class RangeFakeMT5(FakeMT5):
         self.calls.append(("copy_rates_range", (symbol, timeframe, start, end)))
         if self._rates_exc is not None:
             raise self._rates_exc
-        if start.tzinfo is not None or end.tzinfo is not None:
+        if start.tzinfo is not UTC or end.tzinfo is not UTC:
             self._error = (-2, "Terminal: Invalid params")
             return None
         if start.year != end.year or (end - start) > timedelta(days=366):
@@ -62,15 +62,15 @@ def _bar(utc_iso: str, close: float = 1.10, spread: int = 10, offset_hours: floa
 def test_year_chunks_splits_calendar_years_through_end():
     chunks = mt5_collector.year_chunks(2023, datetime(2026, 3, 10))
     assert chunks == [
-        (datetime(2023, 1, 1, 0, 0), datetime(2023, 12, 31, 23, 59, 59)),
-        (datetime(2024, 1, 1, 0, 0), datetime(2024, 12, 31, 23, 59, 59)),
-        (datetime(2025, 1, 1, 0, 0), datetime(2025, 12, 31, 23, 59, 59)),
-        (datetime(2026, 1, 1, 0, 0), datetime(2026, 3, 10, 0, 0)),
+        (datetime(2023, 1, 1, tzinfo=UTC), datetime(2023, 12, 31, 23, 59, 59, tzinfo=UTC)),
+        (datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 12, 31, 23, 59, 59, tzinfo=UTC)),
+        (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)),
+        (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 3, 10, tzinfo=UTC)),
     ]
-    assert all(start.tzinfo is None and end.tzinfo is None for start, end in chunks)
+    assert all(start.tzinfo is UTC and end.tzinfo is UTC for start, end in chunks)
 
     single = mt5_collector.year_chunks(2026, datetime(2026, 3, 10, 14, 30))
-    assert single == [(datetime(2026, 1, 1, 0, 0), datetime(2026, 3, 10, 14, 30))]
+    assert single == [(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 3, 10, 14, 30, tzinfo=UTC))]
 
     with pytest.raises(ValueError, match="start_year"):
         mt5_collector.year_chunks(2027, datetime(2026, 3, 10))
@@ -119,6 +119,12 @@ def test_backfill_chunks_are_at_most_one_year_and_sleeps_between_requests(tmp_pa
     for _, _, start, end in range_calls:
         assert start.year == end.year
         assert (end - start) <= timedelta(days=366)
+    assert [(start, end) for _, _, start, end in range_calls] == [
+        (datetime(2023, 1, 1, tzinfo=UTC), datetime(2023, 12, 31, 23, 59, 59, tzinfo=UTC)),
+        (datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 12, 31, 23, 59, 59, tzinfo=UTC)),
+        (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)),
+        (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 3, 10, 14, tzinfo=UTC)),
+    ]
 
 
 def test_backfill_skips_pre_history_records_gap_and_is_idempotent(tmp_path):
@@ -251,6 +257,39 @@ def test_backfill_skips_closed_market_bars_like_collect(tmp_path):
         ("1h", "2026-01-09T21:00:00+00:00"),
         ("1h", "2026-01-11T22:00:00+00:00"),
     ]
+
+
+@pytest.mark.parametrize("mode", ["collect", "backfill"])
+@pytest.mark.parametrize(
+    ("interval", "timeframe", "duration"),
+    [
+        ("1h", FakeMT5.TIMEFRAME_H1, timedelta(hours=1)),
+        ("1d", FakeMT5.TIMEFRAME_D1, timedelta(days=1)),
+    ],
+)
+def test_stores_bar_only_after_it_finishes(tmp_path, mode, interval, timeframe, duration):
+    bar_start = datetime(2026, 1, 13, 22, tzinfo=UTC)
+    config = make_config(symbol_map={"EUR-USD": "EURUSD"}, intervals=[interval])
+    fake = FakeMT5(rates={("EURUSD", timeframe): [_bar(bar_start.isoformat())]})
+    if mode == "backfill":
+        run = mt5_collector.backfill
+        options = {"start_year": 2026, "intervals": [interval]}
+    else:
+        run = mt5_collector.collect
+        options = {}
+
+    bar_end = bar_start + duration
+    with closing(connect(tmp_path / "forming.db")) as connection:
+        forming, = run(connection, fake, config, bar_end - timedelta(seconds=1), **options)
+        assert forming["recorded"] == forming["skipped_closed"] == forming["failed"] == 0
+        assert connection.execute("SELECT open_time FROM crypto_observations").fetchall() == []
+
+        finished, = run(connection, fake, config, bar_end, **options)
+        rows = connection.execute("SELECT open_time FROM crypto_observations").fetchall()
+
+    assert finished["recorded"] == 1
+    assert finished["skipped_closed"] == finished["failed"] == 0
+    assert [row["open_time"] for row in rows] == [bar_start.isoformat()]
 
 
 def test_backfill_rejects_unconfigured_intervals(tmp_path):
