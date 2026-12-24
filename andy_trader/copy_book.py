@@ -7,7 +7,7 @@ import statistics
 from typing import Callable
 from urllib.parse import urlencode
 
-from andy_trader import bond_book
+from andy_trader import bond_book, learning_rule
 from andy_trader.bond_book import (
     CLOB_BOOK_URL, CRYPTO_TAKER_FEE_RATE, DATA_ERRORS,
     SLICES, SLICE_HEADER, TIMEOUT_SECONDS, average,
@@ -228,7 +228,8 @@ def copy_wallet_trades(
     clock: Callable[[], datetime] | None = None,
 ) -> None:
     global REQUEST_COUNT
-    pass_timestamp = (now or _utc_now()).timestamp()
+    pass_now = now or _utc_now()
+    pass_timestamp = pass_now.timestamp()
     reader = reader or PublicReader()
     REQUEST_COUNT += 1
     activity = reader.get("v2/activity", user=address, limit=500)
@@ -267,6 +268,7 @@ def copy_wallet_trades(
             new_trades.append((key, row))
     new_trades.sort(key=lambda item: int(item[1]["timestamp"]))
 
+    learning_cut: bool | None = None
     # Copied or skipped trades (including stale ones and paused wallets) are marked seen.
     # A failed order book read is not marked, so it is tried again on the next pass.
     for (tx_hash, token_id), trade in new_trades:
@@ -278,6 +280,12 @@ def copy_wallet_trades(
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
         if wallet_name in PAUSED_WALLETS:
+            mark_seen(connection, wallet_name, tx_hash, token_id)
+            continue
+        if learning_cut is None:
+            learning_cut = learning_rule.is_cut(connection, f"copy:{wallet_name}", pass_now)
+        if learning_cut:
+            record_skip(connection, pass_now, wallet_name, "learning_cut")
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
         if already_copied_token(connection, wallet_name, token_id):
