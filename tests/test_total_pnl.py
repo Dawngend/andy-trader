@@ -282,6 +282,27 @@ def test_report_includes_both_trend_books_with_separate_pnl(tmp_path):
         assert "$1,125.00" in rows[1] and "+$125.00" in rows[1]
 
 
+def test_report_keeps_last_mark_for_paused_probe_book(tmp_path):
+    last_mark = (NOW - timedelta(days=30)).isoformat()
+    with connect(tmp_path / "paused_probe.db") as conn:
+        setup_test_database(conn)
+        conn.execute(
+            "INSERT INTO paper_portfolio_state VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("probe_x10", "BTC-USD", 1000.0, 925.0, 0.0, None, last_mark),
+        )
+        conn.execute(
+            "INSERT INTO paper_equity_curve "
+            "(predictor, instrument, cash, position_qty, mark_price, position_value, equity, recorded_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("probe_x10", "BTC-USD", 925.0, 0.0, 100.0, 0.0, 925.0, last_mark),
+        )
+        groups = collect_all_groups(conn)
+        report = format_report(conn, groups=groups, recorded_at=NOW.isoformat(), current_time=NOW)
+        row = next(line for line in report.splitlines() if line.startswith("| probe_x10 |"))
+        assert f"| $925.00 | -$75.00 |" in row
+        assert last_mark in row
+
+
 def test_account_book_has_own_row_and_leaves_total_unchanged(tmp_path):
     with connect(tmp_path / "acct500.db") as conn:
         setup_test_database(conn)
