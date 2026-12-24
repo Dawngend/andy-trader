@@ -694,9 +694,21 @@ def test_empty_eligible_still_runs_book_and_calls_sender(tmp_path, monkeypatch):
     assert any(action == "blocked" and "no eligible label" in reason for action, reason in book_logs)
 
 
-def test_full_loop_fills_learner_open_with_empty_gate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("skip_first_sender", [False, True])
+def test_full_loop_fills_latest_learner_open_with_empty_gate(tmp_path, monkeypatch, skip_first_sender):
     _, _, db_path, cfg, mt5_cfg = _write_configs_and_db(tmp_path)
     cfg["learner"] = _learner_config()
+    if skip_first_sender:
+        instruments = ["EUR-USD", "GBP-USD", "USD-JPY", "AUD-USD", "USD-CAD", "USD-CHF", "NZD-USD", "XAU-USD"]
+        cfg.update(
+            instruments=instruments,
+            symbol_map={pair: pair.replace("-", "") for pair in instruments},
+            quote_to_account_rate=dict.fromkeys(instruments, 1.0),
+            assumed_half_spread_bps=dict.fromkeys(instruments, 1.0),
+            swap_bps_per_day={pair: {"long": 0.0, "short": 0.0} for pair in instruments},
+            exposure_cap_units=10.0,
+        )
+        mt5_cfg["symbol_map"] = cfg["symbol_map"]
     mt5_cfg["history_days"] = 20
     monkeypatch.setenv("FX_PRICE_VENUE", cfg["venue"])
 
@@ -713,6 +725,17 @@ def test_full_loop_fills_learner_open_with_empty_gate(tmp_path, monkeypatch):
     daily = [{**hourly[-1], "time": (OPEN_NOW - timedelta(days=1)).replace(hour=0).timestamp()}]
 
     class FillingMT5(FakeMT5):
+        reverse_nzd = False
+
+        def copy_rates_range(self, symbol, timeframe, start, end):
+            if self.reverse_nzd and symbol == "NZDUSD" and timeframe == self.TIMEFRAME_H1:
+                return [
+                    {**bar, "open": 3 - bar["open"], "close": 3 - bar["close"],
+                     "high": 3 - bar["low"], "low": 3 - bar["high"]}
+                    for bar in hourly
+                ]
+            return super().copy_rates_range(symbol, timeframe, start, end)
+
         def symbol_info_tick(self, symbol):
             return SimpleNamespace(bid=price, ask=price + 0.00001)
 
@@ -730,15 +753,35 @@ def test_full_loop_fills_learner_open_with_empty_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
     with closing(connect(db_path)) as conn:
         fx_loop._init_all_tables(conn)
-        results = fx_loop.run_loop(conn, cfg, mt5_cfg, OPEN_NOW)
+        now = OPEN_NOW
+        if skip_first_sender:
+            results = fx_loop.run_loop(
+                conn, cfg, mt5_cfg, now,
+                steps={"signals": lambda ctx: (False, "price request failed")},
+            )
+            assert results[-1].detail == "skipped: signals"
+            assert fake.order_send_calls == 0
+            approved = conn.execute("""
+                SELECT i.instrument, i.side FROM fx_order_intents i
+                JOIN fx_order_decisions d ON d.intent_id = i.id
+                WHERE i.source = 'fx_learner' AND d.decision = 'would_send'
+            """).fetchall()
+            assert sorted(map(tuple, approved)) == sorted((pair, "long") for pair in instruments)
+            fake.reverse_nzd = True
+            now += timedelta(minutes=1)
+        results = fx_loop.run_loop(conn, cfg, mt5_cfg, now)
         assert all(r.ok for r in results), results
         assert next(r.detail for r in results if r.step == "gate").startswith("eligible=0/")
         fills = conn.execute(
-            """SELECT i.source, i.book_id, f.action, f.side, f.symbol
+            """SELECT i.source, i.book_id, f.action, f.side, f.symbol, i.created_at
                FROM fx_demo_fills f JOIN fx_order_intents i ON i.id = f.intent_id"""
         ).fetchall()
-    assert [tuple(row) for row in fills] == [("fx_learner", "learner", "open", "long", "EURUSD")]
-    assert fake.order_send_calls == 1
+    assert sorted(map(tuple, fills)) == sorted(
+        ("fx_learner", "learner", "open",
+         "short" if pair == "NZD-USD" else "long", symbol, now.isoformat())
+        for pair, symbol in cfg["symbol_map"].items()
+    )
+    assert fake.order_send_calls == len(cfg["instruments"])
 
 
 def test_fx_loop_source_never_touches_broker_order_or_position_apis():
