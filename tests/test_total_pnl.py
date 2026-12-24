@@ -3,9 +3,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import pytest
 
+from andy_trader import acct500_copy
 from andy_trader.store import connect
 from andy_trader.total_pnl import (
-    REPORT_BUDGET,
     GroupResult,
     _table_exists,
     collect_all_groups,
@@ -223,7 +223,8 @@ def test_group_sums_and_total_row(tmp_path):
     # Verify copy_book: settled pnl = -5.0, open_cost = 0.0
     cb = by_name["copy_book"]
     assert cb.starting_cash is None
-    assert cb.value is None
+    assert cb.value == 0.0
+    assert cb.note == "settled -$5.00, open $0.00 at best bid"
     assert cb.pnl == -5.0
     assert cb.open_cost == 0.0
     assert cb.settled_count == 1
@@ -333,26 +334,22 @@ def test_account_book_has_own_row_and_leaves_total_unchanged(tmp_path):
         assert names.index("trend40") < names.index("acct500")
 
 
-def test_percent_return_uses_only_groups_with_starting_cash(tmp_path):
+def test_percent_return_covers_the_same_books_as_the_total_pnl(tmp_path):
     db_path = tmp_path / "test_ret_pct.db"
     with connect(db_path) as conn:
         setup_test_database(conn)
         groups = collect_all_groups(conn)
 
-    # Covered groups: probe (pnl 100, start 2000), trend40 (pnl -50, start 500), complete_set (pnl 10, start 200)
-    # Sum of pnl for covered groups = 100 - 50 + 10 = 60.0
-    # Total starting cash = 2000 + 500 + 200 = 2700.0
-    # Expected return = (60.0 / 2700.0) * 100 = 2.2222...%
+    # TOTAL P&L covers every counted book: 100 - 50 + 10 + 15 - 5 + 0 = 70.0
+    # Base: starting cash 2000 + 500 + 200 = 2700.0, no open copy positions
+    # Expected return = (70.0 / 2700.0) * 100 = 2.5926...%
     ret_pct = compute_return_pct(groups)
-    assert ret_pct == pytest.approx(60.0 / 2700.0 * 100)
+    assert ret_pct == pytest.approx(70.0 / 2700.0 * 100)
 
     total = next(g for g in groups if g.name == "TOTAL")
-    assert "+2.22%" in total.note
-    assert "probe" in total.note
-    assert "trend40" in total.note
-    assert "complete_set" in total.note
-    # Polymarket books should not be listed as covered by starting cash
-    assert "bond_book" not in total.note
+    assert "+2.59% on base $2,700.00" in total.note
+    for name in ("probe", "trend40", "complete_set", "bond_book", "price_target_book", "copy_book"):
+        assert name in total.note
 
 
 def test_three_hour_change_from_two_stored_snapshots(tmp_path):
@@ -618,10 +615,6 @@ def test_runner_main_writes_report_and_prints(tmp_path, capsys):
     assert "TOTAL" in content
 
 
-def test_report_budget_constant():
-    assert REPORT_BUDGET == 10000.0
-
-
 def test_zero_point_baseline_lifecycle(tmp_path):
     db_path = tmp_path / "baseline_test.db"
     out_file = tmp_path / "research" / "total_pnl.md"
@@ -634,7 +627,7 @@ def test_zero_point_baseline_lifecycle(tmp_path):
 
     content1 = out_file.read_text(encoding="utf-8")
     assert "### Since the zero point" in content1
-    assert "Budget: $10,000.00" in content1
+    assert "Base: $2,700.00" in content1
     assert "+$0.00" in content1
     assert "+0.00%" in content1
     assert "This is a reporting number only and does not limit what the books trade." in content1
@@ -651,7 +644,7 @@ def test_zero_point_baseline_lifecycle(tmp_path):
         baseline2 = get_baseline(conn)
         assert baseline2 == baseline1
 
-    # 3. Later run with a changed TOTAL shows the difference and the right percent of 10,000
+    # 3. Later run with a changed TOTAL shows the difference and the right percent of the base
     with connect(db_path) as conn:
         # Increase equity for trend40 BTC-USD by 50 (from 450 to 500, so trend40 pnl becomes 0, total pnl becomes 120.0)
         conn.execute(
@@ -671,9 +664,9 @@ def test_zero_point_baseline_lifecycle(tmp_path):
 
     content2 = out_file.read_text(encoding="utf-8")
     # Total P&L is now 120.0. Difference from baseline (70.0) is +$50.00.
-    # 50.0 / 10,000.0 = 0.50%
+    # 50.0 / 2,700.0 = 1.85%
     assert "+$50.00" in content2
-    assert "+0.50%" in content2
+    assert "+1.85%" in content2
     assert baseline1[0] in content2
 
     # 4. --reset-baseline replaces the baseline with current TOTAL P&L and time
@@ -722,3 +715,114 @@ def test_zero_point_no_data_shows_not_available_and_stores_nothing(tmp_path, mon
         report = format_report(conn, groups=[], recorded_at="2026-10-29T00:00:00")
         assert "### Since the zero point\n\nnot available" in report
         assert get_baseline(conn) is None
+
+
+def add_open_copy_position(conn, token, fill_price, shares, fee):
+    conn.execute(
+        "INSERT INTO copy_book_positions VALUES "
+        "('w1', '0x1', ?, ?, 'c1', 'T', 'Yes', ?, 100, ?, ?, ?, ?, 2.0, NULL, NULL, NULL)",
+        (token, token, fill_price, fill_price, fee, shares, NOW.isoformat()),
+    )
+
+
+def books_with_bids(bids):
+    return lambda token_ids: [
+        {"asset_id": token, "bids": [{"price": str(bids[token]), "size": "10"}], "asks": []}
+        for token in token_ids
+        if token in bids
+    ]
+
+
+def test_open_copy_loss_lowers_the_total(tmp_path):
+    with connect(tmp_path / "open_loss.db") as conn:
+        setup_test_database(conn)
+        add_open_copy_position(conn, "open1", 0.5, 200, 0.0)  # cost 100
+        groups = collect_all_groups(conn, books_with_bids({"open1": 0.45}))  # worth 90 at best bid
+
+    by_name = {g.name: g for g in groups}
+    copy = by_name["copy_book"]
+    assert copy.open_cost == 100.0
+    assert copy.value == pytest.approx(90.0)
+    assert copy.pnl == pytest.approx(-15.0)
+    assert copy.note == "settled -$5.00, open -$10.00 at best bid"
+    # 70.0 with the open position at cost, minus the 10.0 open loss
+    assert by_name["TOTAL"].pnl == pytest.approx(60.0)
+
+
+def test_unreadable_price_keeps_last_known_bid_and_is_counted(tmp_path):
+    with connect(tmp_path / "unreadable.db") as conn:
+        setup_test_database(conn)
+        add_open_copy_position(conn, "seen", 0.5, 200, 0.0)  # cost 100, bid 0.45 read once
+        add_open_copy_position(conn, "never", 0.5, 100, 1.0)  # cost 51, never priced
+        collect_all_groups(conn, books_with_bids({"seen": 0.45}))
+        read_at = conn.execute("SELECT read_at FROM copy_book_last_bids WHERE token_id = 'seen'").fetchone()[0]
+
+        def broken(token_ids):
+            raise OSError("timed out")
+
+        copy = next(g for g in collect_all_groups(conn, broken) if g.name == "copy_book")
+
+    assert copy.value == pytest.approx(90.0 + 51.0)
+    assert copy.pnl == pytest.approx(-5.0 - 10.0)
+    assert f"2 of 2 open not priced now: 1 at last known bid (oldest {read_at}), 1 at cost" in copy.note
+    assert "book read failed: OSError" in copy.note
+
+
+def test_copy_account_has_own_row_outside_the_total(tmp_path):
+    with connect(tmp_path / "copy_account.db") as conn:
+        setup_test_database(conn)
+        old_total = next(g for g in collect_all_groups(conn) if g.name == "TOTAL")
+        acct500_copy.record_snapshot(conn, acct500_copy.Account(cash=20.0, open_value=240.0), now=NOW)
+        groups = collect_all_groups(conn)
+        report = format_report(conn, groups=groups, recorded_at=NOW.isoformat(), current_time=NOW)
+
+    by_name = {g.name: g for g in groups}
+    account = by_name["acct500_copy_v2"]
+    assert account.starting_cash == 500.0
+    assert account.value == 260.0
+    assert account.pnl == -240.0
+    assert account.newest_time == NOW.isoformat()
+    assert by_name["TOTAL"] == old_total
+    assert any(line.startswith("| acct500_copy_v2 | $500.00 | $260.00 | -$240.00 |") for line in report.splitlines())
+
+
+def test_total_and_zero_point_percentages_share_one_base(tmp_path):
+    with connect(tmp_path / "base.db") as conn:
+        setup_test_database(conn)
+        add_open_copy_position(conn, "open1", 0.5, 200, 0.0)
+        create_snapshot_table(conn)
+        set_baseline(conn, 4.0, "2026-10-28T00:00:00+00:00")
+        groups = collect_all_groups(conn, books_with_bids({"open1": 0.45}))
+        report = format_report(conn, groups=groups, recorded_at=NOW.isoformat(), current_time=NOW)
+
+    # Counted P&L: probe +100, trend40 -50, complete_set +10, bond_book +15,
+    # copy_book -5 settled and -10 open (cost 100, worth 90) = +60.
+    # Base: starting cash 2000 + 500 + 200 = 2700, plus open copy cost 100 = 2800.
+    # TOTAL: 60 / 2800 = 2.14%. Zero point: (60 - 4) / 2800 = 56 / 2800 = 2.00%.
+    total = next(g for g in groups if g.name == "TOTAL")
+    assert "Return: +2.14% on base $2,800.00" in total.note
+    assert (
+        "Base: $2,800.00 (starting cash of the counted books $2,700.00 + cost of open copy positions $100.00)"
+        in report
+    )
+    assert "Result since zero point: +$56.00 (+2.00%)" in report
+    assert "counted open copy positions at cost" not in report
+
+
+def test_zero_point_without_open_copy_value_says_so_once(tmp_path):
+    zero_point = "2026-10-28T00:00:00+00:00"
+    with connect(tmp_path / "old_zero_point.db") as conn:
+        setup_test_database(conn)
+        add_open_copy_position(conn, "open1", 0.5, 200, 0.0)
+        create_snapshot_table(conn)
+        # Written before open copy positions were valued: no value, open positions at cost.
+        conn.execute(
+            "INSERT INTO total_pnl_snapshots VALUES (?, 'copy_book', NULL, NULL, -5.0, 100.0)",
+            (zero_point,),
+        )
+        set_baseline(conn, 4.0, zero_point)
+        groups = collect_all_groups(conn, books_with_bids({"open1": 0.45}))
+        report = format_report(conn, groups=groups, recorded_at=NOW.isoformat(), current_time=NOW)
+
+    assert report.count("counted open copy positions at cost") == 1
+    assert "Result since zero point: +$56.00 (+2.00%)" in report
