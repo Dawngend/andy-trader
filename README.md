@@ -19,8 +19,8 @@ Six strategies. ~2,800 settled out-of-sample predictions across eight instrument
 | `baseline:random` | -0.416 | as designed |
 
 A separate walk-forward backtest reached the same conclusion independently: across 120
-out-of-sample windows nothing beat the base rate, everything that traded lost roughly a
-quarter of its capital to round-trip costs, and `coin_flip` "won" by never trading at all.
+out-of-sample windows nothing beat the base rate, everything that traded lost between 28.5%
+and 35.6% of its capital after round-trip costs, and `coin_flip` "won" by never trading at all.
 
 That is a negative result, and this repository exists to record one rather than to tune
 until the number looks good. The harness now **refuses to trade**: a skill gate blocks any
@@ -891,9 +891,10 @@ which is the point of building the measurement before the model.
 
 ## Scope
 
-This project reads public market data and scores forecasts. It does not connect to an account, hold
-credentials, or place orders, and no code path exists that could. Every venue is a keyless public
-endpoint. The paper portfolio is arithmetic over a SQLite table.
+By default this project reads public market data, scores forecasts and trades on paper, which is
+arithmetic over a SQLite table. Real orders are off: the live senders in the repository do nothing
+until they are switched on by hand with their own credentials and flags. A separate forex loop sends
+orders to a MetaTrader 5 demo account only, and stops if the account is not a demo.
 
 Position sizes are held at a stake the author would genuinely risk rather than a large round number,
 because scale-invariant percentage returns hide a real constraint: live venues enforce a minimum
