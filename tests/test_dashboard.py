@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 import json
 from http.server import ThreadingHTTPServer
 import sqlite3
-from threading import Thread
+from threading import Thread, Timer
 from urllib.request import urlopen
 
 import pytest
@@ -420,6 +420,10 @@ def _seed_fx(connection, now):
         VALUES (?, ?, ?, ?, '', ?)
     """, [("prior", stamp, "collect", 0, stamp)] +
          [("latest", stamp, step, 1, stamp) for step in fx_loop.STEP_ORDER])
+    connection.execute("""
+        UPDATE fx_loop_runs SET started_at = ?
+        WHERE run_id = 'latest' AND step = ?
+    """, ((now - timedelta(minutes=11)).isoformat(), fx_loop.STEP_ORDER[0]))
     for ident, pair, side, label, volume, entry, stop, target in (
         (1, "EUR-USD", "long", "trend_ma(fast=5, slow=20)", 0.10, 1.1, 1.09, 1.14),
         (2, "GBP-USD", "short", "breakout(window=55)", 0.05, 1.3, 1.33, 1.25),
@@ -444,7 +448,8 @@ def _seed_fx(connection, now):
         VALUES (?, ?, ?, ?, 0)
     """, [(stamp, "EUR-USD", "skip", "below minimum lot"),
           (stamp, "EUR-USD", "hold", "real position matches target"),
-          (stamp, "GBP-USD", "flat", "nonpositive best score")])
+          (stamp, "GBP-USD", "flat", "nonpositive best score"),
+          (stamp, "USD-JPY", "unexpected_action", "")])
     older = (now - timedelta(hours=2)).isoformat()
     newest = (now - timedelta(hours=1)).isoformat()
     record_observations(connection, [
@@ -488,6 +493,8 @@ def test_forex_overview_shows_open_finished_and_latest_decisions(tmp_path, monke
          "reason": "The demo trade already matches the strategy."},
         {"pair": "GBP/USD", "time": "25 Dec 2026, 01:00", "action": "Stay out",
          "reason": "No strategy had a positive score."},
+        {"pair": "USD/JPY", "time": "25 Dec 2026, 01:00", "action": "Unknown decision",
+         "reason": "No reason was recorded."},
     ]
 
 
@@ -565,6 +572,20 @@ def test_forex_unavailable_does_not_break_the_dashboard(tmp_path, condition) -> 
     assert state["latest_prices"] == []
 
 
+def test_forex_waits_for_a_brief_write_lock(tmp_path) -> None:
+    path = tmp_path / "fx_demo.db"
+    with closing(sqlite3.connect(path, check_same_thread=False)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        release = Timer(0.05, writer.rollback)
+        release.start()
+        try:
+            forex = _forex_overview(path, datetime.now(UTC))
+        finally:
+            release.join()
+
+    assert forex["message"] == "No forex demo trades have been recorded yet."
+
+
 def test_dashboard_never_opens_a_database_for_writing(tmp_path, monkeypatch) -> None:
     crypto_path = tmp_path / "crypto_observations.db"
     forex_path = tmp_path / "fx_demo.db"
@@ -592,9 +613,18 @@ def test_dashboard_prices_seek_past_old_bars() -> None:
         record_observations(connection, (
             _candle(venue="binance", open_time=(now - timedelta(hours=i)).isoformat(), close=100.0)
             for i in range(4_000)
-        ))
+        ), observed_at=(now - timedelta(minutes=5)).isoformat())
+        record_observations(connection, [
+            _candle(venue="binance", open_time=(now - timedelta(hours=1)).isoformat(), close=100.0),
+            _candle(venue="bybit", open_time=(now + timedelta(seconds=1)).isoformat(),
+                    close=None, degraded=True),
+        ], observed_at=now.isoformat())
         # Abort if SQLite walks the entire series instead of stopping at the newest bars.
         connection.set_progress_handler(lambda: 1, 25_000)
+        health = _collector_health(connection, now, expected_series=(("BTC-USD", "1h"),))
+        assert health["healthy"]
+        assert health["series"][0]["latest_bar_at"] == now.isoformat()
+        assert health["series"][0]["last_seen_at"] == now.isoformat()
         assert _latest_prices(connection)[0]["open_time"] == now.isoformat()
         prices = _chart_prices(connection, "BTC-USD")
         assert len(prices) == 200

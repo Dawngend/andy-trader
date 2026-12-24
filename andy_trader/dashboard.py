@@ -96,10 +96,16 @@ def _collector_health(
     series = []
     most_recent = None
     for instrument, interval in selected:
+        # Bound the lookup even if the latest collection attempts all failed.
         row = connection.execute("""
             SELECT MAX(last_seen_at) AS last_seen_at, MAX(open_time) AS latest_bar_at
-            FROM crypto_observations INDEXED BY crypto_observations_lookup
-            WHERE instrument = ? AND interval = ? AND degraded = 0 AND close IS NOT NULL
+            FROM (
+                SELECT last_seen_at, open_time, degraded, close
+                FROM crypto_observations INDEXED BY crypto_observations_lookup
+                WHERE instrument = ? AND interval = ?
+                ORDER BY open_time DESC LIMIT 128
+            )
+            WHERE degraded = 0 AND close IS NOT NULL
         """, (instrument, interval)).fetchone()
         if row["latest_bar_at"] is None:
             if expected_series is None:
@@ -572,7 +578,7 @@ def _fx_loop_status(connection: sqlite3.Connection, now: datetime) -> str:
 
     if _table_exists(connection, "fx_loop_runs"):
         last = connection.execute("""
-            SELECT started_at, SUM(ok) AS passed FROM fx_loop_runs
+            SELECT MIN(started_at) AS started_at, SUM(ok) AS passed FROM fx_loop_runs
             WHERE run_id = (SELECT run_id FROM fx_loop_runs ORDER BY id DESC LIMIT 1)
         """).fetchone()
         if last["started_at"] is not None:
@@ -661,8 +667,13 @@ def _fx_decisions(connection: sqlite3.Connection) -> list[dict[str, str]]:
     }
     return [
         {"pair": pair.replace("-", "/"), "time": _manila(stamp),
-         "action": ("Plan to buy" if target == 1 else "Plan to sell") if action == "open" else actions[action],
-         "reason": reasons.get(reason) or reason.replace("mt5_demo", "the demo broker").replace("JSON", "stored data")}
+         "action": ("Plan to buy" if target == 1 else "Plan to sell") if action == "open"
+         else actions.get(action, "Unknown decision"),
+         "reason": reasons.get(reason) or (
+             (reason or "No reason was recorded.")
+             .replace("mt5_demo", "the demo broker")
+             .replace("JSON", "stored data")
+         )}
         for stamp, pair, action, target, reason in connection.execute("""
             SELECT decided_at, instrument, action, target, reason FROM (
                 SELECT decided_at, instrument, action, target, reason,
@@ -677,7 +688,7 @@ def _forex_overview(path: Path, now: datetime) -> dict[str, object]:
     if not path.is_file():
         return {"message": "The forex demo database is missing."}
     try:
-        with closing(_read_only(path, timeout=0)) as connection:
+        with closing(_read_only(path, timeout=0.5)) as connection:
             opened = []
             finished = []
             if _table_exists(connection, "fx_learner_trades"):
