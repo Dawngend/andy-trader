@@ -108,7 +108,7 @@
   "kill_switch_path": "D:/Andy Trader/FX_KILL_SWITCH",
   "max_lots_per_order": 1.0,
   "max_leverage": 100.0,
-  "max_orders_per_hour": 6,
+  "max_orders_per_hour": 12,
   "max_price_drift_bps": 100.0,
   "expiry_seconds": 3600.0,
   "magic": 20261220,

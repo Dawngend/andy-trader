@@ -338,34 +338,50 @@ def _check_size_and_leverage(intent: Mapping, config: Mapping, reasons: list[str
         reasons.append(f"leverage {float(leverage):g} exceeds max_leverage {float(max_leverage):g}")
 
 
-def _recent_would_send_count(connection, instrument: str, now_dt: datetime) -> int:
+def _order_statuses(connection) -> dict[int, str]:
+    if not _table_exists(connection, "fx_demo_orders"):
+        return {}
+    return dict(connection.execute("SELECT intent_id, status FROM fx_demo_orders").fetchall())
+
+
+def _recent_new_trade_count(connection, now_dt: datetime) -> int:
+    """Count opens approved in the last hour, over all pairs, that were sent or can still be sent."""
     if not _table_exists(connection, "fx_order_decisions") or not _table_exists(connection, "fx_order_intents"):
         return 0
     cutoff = now_dt - timedelta(seconds=3600)
     rows = connection.execute(
         """
-        SELECT d.checked_at
+        SELECT i.id, d.checked_at, i.expires_at
         FROM fx_order_decisions AS d
         JOIN fx_order_intents AS i ON i.id = d.intent_id
-        WHERE i.instrument = ? AND d.decision = 'would_send'
-        """,
-        (instrument,),
+        WHERE i.action = 'open' AND d.decision = 'would_send'
+        """
     ).fetchall()
-    return sum(1 for (checked_at,) in rows if cutoff < _as_utc(checked_at) <= now_dt)
+    statuses = _order_statuses(connection)
+    count = 0
+    for intent_id, checked_at, expires_at in rows:
+        if not cutoff < _as_utc(checked_at) <= now_dt:
+            continue
+        status = statuses.get(intent_id)
+        # An approval that expired unsent or was refused at send never became a trade.
+        if status in ("sending", "filled") or (status is None and now_dt <= _as_utc(expires_at)):
+            count += 1
+    return count
 
 
-def _check_rate_limit(connection, instrument: str, config: Mapping,
-                      now_dt: datetime, reasons: list[str]) -> None:
+def _check_rate_limit(connection, config: Mapping, now_dt: datetime, reasons: list[str]) -> None:
     max_per_hour = config.get("max_orders_per_hour")
     if not _is_number(max_per_hour) or max_per_hour < 0:
         reasons.append("missing or invalid max_orders_per_hour")
         return
-    recent = _recent_would_send_count(connection, instrument, now_dt)
+    recent = _recent_new_trade_count(connection, now_dt)
     if recent >= max_per_hour:
-        reasons.append(
-            f"{recent} would_send orders for {instrument} in the last hour "
-            f">= max_orders_per_hour {float(max_per_hour):g}"
-        )
+        reasons.append(f"{recent} new trades in the last hour >= max_orders_per_hour {float(max_per_hour):g}")
+
+
+def _check_failed_download(instrument: str, failed_pairs, reasons: list[str]) -> None:
+    if instrument in failed_pairs:
+        reasons.append(f"price download failed for {instrument}")
 
 
 def _check_open_gate_and_exposure(connection, intent: Mapping, config: Mapping,
@@ -441,7 +457,7 @@ def _check_price_drift(connection, intent: Mapping, config: Mapping, reasons: li
     return price
 
 
-def evaluate_intent(connection, intent: Mapping, config: Mapping, now) -> Decision:
+def evaluate_intent(connection, intent: Mapping, config: Mapping, now, failed_pairs=()) -> Decision:
     now_dt = _as_utc(now)
     reasons: list[str] = []
     action = intent["action"]
@@ -449,11 +465,13 @@ def evaluate_intent(connection, intent: Mapping, config: Mapping, now) -> Decisi
         reasons.append(f"invalid action: {action!r}")
 
     _check_expiry(intent, now_dt, reasons)
-    _check_kill_switch(config, reasons)
     known = _check_market_and_blackout(connection, intent["instrument"], config, now_dt, reasons)
     _check_size_and_leverage(intent, config, reasons)
-    _check_rate_limit(connection, intent["instrument"], config, now_dt, reasons)
+    # The kill switch, the hourly limit and a failed download stop new trades only, never a close.
     if action == "open":
+        _check_kill_switch(config, reasons)
+        _check_rate_limit(connection, config, now_dt, reasons)
+        _check_failed_download(intent["instrument"], failed_pairs, reasons)
         _check_open_gate_and_exposure(connection, intent, config, known, reasons)
     price_checked = _check_price_drift(connection, intent, config, reasons)
 
@@ -475,7 +493,7 @@ def _undecided_intents(connection) -> list[dict]:
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
-def run_dry_run(connection, config: Mapping, now) -> dict[str, int]:
+def run_dry_run(connection, config: Mapping, now, failed_pairs=()) -> dict[str, int]:
     validate_config(config)
     now_dt = _as_utc(now)
     checked_at = now_dt.isoformat()
@@ -483,7 +501,7 @@ def run_dry_run(connection, config: Mapping, now) -> dict[str, int]:
     with connection:
         init_tables(connection)
         for intent in _undecided_intents(connection):
-            decision = evaluate_intent(connection, intent, config, now_dt)
+            decision = evaluate_intent(connection, intent, config, now_dt, failed_pairs)
             connection.execute(
                 """
                 INSERT INTO fx_order_decisions (intent_id, checked_at, decision, reasons, price_checked)

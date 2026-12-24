@@ -197,7 +197,7 @@ def run_kill_drill(connection, config: Mapping, now) -> dict:
         "source": "kill_drill",
         "book_id": "kill_drill",
         "slot": "kill_drill|EUR-USD",
-        "action": "close",
+        "action": "open",
         "instrument": "EUR-USD",
         "label": "kill_drill",
         "side": "long",
