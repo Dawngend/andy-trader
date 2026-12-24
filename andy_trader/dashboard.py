@@ -722,6 +722,7 @@ def _book_name(name: str) -> str:
         "complete_set": "Matching bets", "bond_book": "High-probability bets",
         "price_target_book": "Price-target bets", "copy_book": "Copied bets",
         "acct500": "Separate $500 test book", "trend40": "40-day trend",
+        "acct500_copy_v2": "Separate $500 copied-bets book",
         "trend_vote": "Trend vote", "probe": "Prediction test (1×)",
         "probe_x10": "Prediction test (10×)", "llm:agent": "AI predictions",
         "model:promoted": "Selected prediction model", "fast:continuation": "Fast price momentum",
@@ -754,7 +755,7 @@ def _betting_decisions(connection: sqlite3.Connection) -> list[dict[str, str]]:
 
 
 def _crypto_overview(connection: sqlite3.Connection) -> dict[str, object]:
-    *groups, total = collect_all_groups(connection)
+    *groups, total = collect_all_groups(connection, read_books=None)  # read only: no requests, no saving
     baseline = get_baseline(connection)
     positions = {}
     if _table_exists(connection, "paper_portfolio_state"):

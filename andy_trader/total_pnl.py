@@ -1,24 +1,33 @@
 """Total Paper P&L Report Across All Books, including trend40 and trend_vote.
 
-The acct500 book is a separate 500 dollar test account: it gets its own row
-but is left out of the TOTAL row so the existing totals do not change.
+The acct500 and acct500_copy_v2 books are separate 500 dollar test accounts:
+each gets its own row but is left out of the TOTAL row.
+
+Open copy book positions are valued at the current best bid, so the copy
+book's P&L is its settled P&L plus the open P&L at the bid.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import sqlite3
+from typing import Callable
 
+from andy_trader import acct500_copy
+from andy_trader.acct500_copy import best_bid
+from andy_trader.bond_book import DATA_ERRORS
+from andy_trader.complete_set import CLOB_BOOKS_URL, _http_json_post
 from andy_trader.trend_book import ACCOUNT_BOOK
 
+COPY_BOOK = "copy_book"
 POLYMARKET_BOOKS = [
     ("bond_book", "bond_book_positions"),
     ("price_target_book", "price_target_book_positions"),
-    ("copy_book", "copy_book_positions"),
+    (COPY_BOOK, "copy_book_positions"),
 ]
-
-# Dawn chose 10,000 dollars as reference budget on 2026-10-29.
-REPORT_BUDGET = 10000.0
+SEPARATE_ACCOUNTS = (ACCOUNT_BOOK, acct500_copy.ACCOUNT_NAME)
+# The report runs every 30 minutes: all open copy books are read in one request that gives up quickly.
+BOOK_TIMEOUT_SECONDS = 5
 
 
 @dataclass
@@ -27,7 +36,7 @@ class GroupResult:
     starting_cash: float | None
     value: float | None
     pnl: float
-    open_cost: float
+    open_cost: float | None
     settled_count: int | None = None
     open_count: int | None = None
     newest_time: str | None = None
@@ -43,7 +52,7 @@ def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
 
 
 def _counts_toward_total(group: GroupResult) -> bool:
-    return group.name not in ("TOTAL", ACCOUNT_BOOK)
+    return group.name != "TOTAL" and group.name not in SEPARATE_ACCOUNTS
 
 
 def create_snapshot_table(connection: sqlite3.Connection) -> None:
@@ -288,7 +297,103 @@ def collect_complete_set(connection: sqlite3.Connection) -> GroupResult:
     )
 
 
-def collect_polymarket_books(connection: sqlite3.Connection) -> list[GroupResult]:
+def fetch_books(token_ids: list[str]) -> list[dict]:
+    """Read every order book in one request. Tokens without a book are left out of the answer."""
+    return _http_json_post(
+        CLOB_BOOKS_URL, [{"token_id": token_id} for token_id in token_ids], BOOK_TIMEOUT_SECONDS
+    )
+
+
+def read_best_bids(
+    token_ids: list[str],
+    read_books: Callable[[list[str]], list[dict]],
+) -> tuple[dict[str, float], str]:
+    """Return the best bid of each token that has one, and a note when the read failed."""
+    try:
+        bids = {str(book["asset_id"]): best_bid(book) for book in read_books(token_ids)}
+    except DATA_ERRORS as exc:
+        return {}, f"book read failed: {type(exc).__name__}"
+    return {token_id: bid for token_id, bid in bids.items() if bid is not None}, ""
+
+
+def save_last_bids(connection: sqlite3.Connection, bids: dict[str, float], read_at: str) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS copy_book_last_bids (
+            token_id TEXT PRIMARY KEY,
+            bid REAL NOT NULL,
+            read_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.executemany(
+        "INSERT OR REPLACE INTO copy_book_last_bids VALUES (?, ?, ?)",
+        [(token_id, bid, read_at) for token_id, bid in bids.items()],
+    )
+    connection.commit()
+
+
+def load_last_bids(connection: sqlite3.Connection) -> dict[str, tuple[float, str]]:
+    if not _table_exists(connection, "copy_book_last_bids"):
+        return {}
+    rows = connection.execute("SELECT token_id, bid, read_at FROM copy_book_last_bids").fetchall()
+    return {row[0]: (float(row[1]), row[2]) for row in rows}
+
+
+def unpriced_note(open_count: int, last_known_times: list[str], at_cost: int) -> str:
+    parts = []
+    if last_known_times:
+        parts.append(f"{len(last_known_times)} at last known bid (oldest {min(last_known_times)})")
+    if at_cost:
+        parts.append(f"{at_cost} at cost")
+    return f"{len(last_known_times) + at_cost} of {open_count} open not priced now: " + ", ".join(parts)
+
+
+def value_open_copy_positions(
+    connection: sqlite3.Connection,
+    read_books: Callable[[list[str]], list[dict]] | None,
+) -> tuple[float, str]:
+    """Value open copy positions at the best bid.
+
+    A position without a bid now keeps its last known bid, or its cost when it never had one:
+    a missing price is never counted as zero or as profit.
+    """
+    rows = connection.execute(
+        "SELECT token_id, shares, fill_price * shares + fee FROM copy_book_positions WHERE settled_at IS NULL"
+    ).fetchall()
+    bids, read_note = {}, ""
+    if rows and read_books:
+        bids, read_note = read_best_bids(sorted({row[0] for row in rows}), read_books)
+    if bids:
+        save_last_bids(connection, bids, datetime.now(UTC).isoformat())
+    last_bids = load_last_bids(connection)
+
+    open_value = 0.0
+    last_known_times: list[str] = []
+    at_cost = 0
+    for token_id, shares, cost in rows:
+        if token_id in bids:
+            open_value += bids[token_id] * shares
+        elif token_id in last_bids:
+            bid, read_at = last_bids[token_id]
+            open_value += bid * shares
+            last_known_times.append(read_at)
+        else:
+            open_value += cost
+            at_cost += 1
+
+    notes = []
+    if last_known_times or at_cost:
+        notes.append(unpriced_note(len(rows), last_known_times, at_cost))
+    if read_note:
+        notes.append(read_note)
+    return open_value, "; ".join(notes)
+
+
+def collect_polymarket_books(
+    connection: sqlite3.Connection,
+    read_books: Callable[[list[str]], list[dict]] | None = fetch_books,
+) -> list[GroupResult]:
     results: list[GroupResult] = []
     for book_name, table_name in POLYMARKET_BOOKS:
         if not _table_exists(connection, table_name):
@@ -325,37 +430,103 @@ def collect_polymarket_books(connection: sqlite3.Connection) -> list[GroupResult
         if max_opened_at and (newest_time is None or max_opened_at > newest_time):
             newest_time = max_opened_at
 
+        value = None
+        note = ""
+        if book_name == COPY_BOOK:
+            value, price_note = value_open_copy_positions(connection, read_books)
+            open_pnl = value - open_cost
+            note = (
+                f"settled {format_money(pnl, show_sign=True)}, "
+                f"open {format_money(open_pnl, show_sign=True)} at best bid"
+            )
+            if price_note:
+                note += f"; {price_note}"
+            pnl += open_pnl
+
         results.append(
             GroupResult(
                 name=book_name,
                 starting_cash=None,
-                value=None,
+                value=value,
                 pnl=pnl,
                 open_cost=open_cost,
                 settled_count=settled_count,
                 open_count=open_count,
                 newest_time=newest_time,
-                note="",
+                note=note,
             )
         )
     return results
 
 
+def collect_copy_account(connection: sqlite3.Connection) -> GroupResult:
+    """The 500 dollar copy account from its latest snapshot, which run_copy_book.py writes."""
+    note = "separate 500 dollar copy test account"
+    row = None
+    if _table_exists(connection, acct500_copy.EQUITY_TABLE):
+        row = connection.execute(
+            "SELECT recorded_at, open_value, equity, open_positions, settled_positions, note "
+            f"FROM {acct500_copy.EQUITY_TABLE} ORDER BY recorded_at DESC LIMIT 1"
+        ).fetchone()
+    if row is None:
+        return GroupResult(
+            name=acct500_copy.ACCOUNT_NAME,
+            starting_cash=acct500_copy.STARTING_CASH,
+            value=None,
+            pnl=0.0,
+            open_cost=None,
+            note=f"{note}; no snapshot yet",
+        )
+
+    recorded_at, open_value, equity, open_count, settled_count, snapshot_note = row
+    note += f"; open value {format_money(open_value)}"
+    if snapshot_note:
+        note += f"; {snapshot_note}"
+    return GroupResult(
+        name=acct500_copy.ACCOUNT_NAME,
+        starting_cash=acct500_copy.STARTING_CASH,
+        value=equity,
+        pnl=equity - acct500_copy.STARTING_CASH,
+        open_cost=None,
+        settled_count=settled_count,
+        open_count=open_count,
+        newest_time=recorded_at,
+        note=note,
+    )
+
+
+def counted_groups(groups: list[GroupResult]) -> list[GroupResult]:
+    return [g for g in groups if _counts_toward_total(g)]
+
+
+def return_base(groups: list[GroupResult]) -> tuple[float, float]:
+    """Starting cash of the counted books and cost of the open copy positions.
+
+    Their sum is the base of every percentage, and it covers the same books as the TOTAL P&L.
+    """
+    counted = counted_groups(groups)
+    starting_cash = sum(g.starting_cash or 0.0 for g in counted)
+    open_copy_cost = sum(g.open_cost or 0.0 for g in counted if g.name == COPY_BOOK)
+    return starting_cash, open_copy_cost
+
+
+def describe_base(groups: list[GroupResult]) -> str:
+    starting_cash, open_copy_cost = return_base(groups)
+    return (
+        f"{format_money(starting_cash + open_copy_cost)} (starting cash of the counted books "
+        f"{format_money(starting_cash)} + cost of open copy positions {format_money(open_copy_cost)})"
+    )
+
+
 def compute_return_pct(groups: list[GroupResult]) -> float | None:
-    covered = [
-        g
-        for g in groups
-        if _counts_toward_total(g) and g.starting_cash is not None and g.starting_cash > 0
-    ]
-    total_start = sum(g.starting_cash for g in covered)
-    if not total_start:
+    base = sum(return_base(groups))
+    if not base:
         return None
-    pnl_sum = sum(g.pnl for g in covered)
-    return (pnl_sum / total_start) * 100.0
+    return sum(g.pnl for g in counted_groups(groups)) / base * 100.0
 
 
 def collect_total(groups: list[GroupResult]) -> GroupResult:
-    individual_groups = [g for g in groups if _counts_toward_total(g)]
+    individual_groups = counted_groups(groups)
     covered = [
         g
         for g in individual_groups
@@ -379,12 +550,15 @@ def collect_total(groups: list[GroupResult]) -> GroupResult:
     ]
     total_open = sum(open_counts) if open_counts else None
 
-    if covered and total_start:
-        covered_names = ", ".join(g.name for g in covered)
-        ret_pct = compute_return_pct(individual_groups)
-        note = f"Return: {ret_pct:+.2f}% on starting cash (covers {covered_names})"
+    ret_pct = compute_return_pct(individual_groups)
+    if ret_pct is None:
+        note = "No base for a return yet"
     else:
-        note = "No groups with starting cash"
+        counted_names = ", ".join(g.name for g in individual_groups)
+        note = (
+            f"Return: {ret_pct:+.2f}% on base {describe_base(individual_groups)}; "
+            f"counted books: {counted_names}"
+        )
 
     return GroupResult(
         name="TOTAL",
@@ -399,11 +573,15 @@ def collect_total(groups: list[GroupResult]) -> GroupResult:
     )
 
 
-def collect_all_groups(connection: sqlite3.Connection) -> list[GroupResult]:
+def collect_all_groups(
+    connection: sqlite3.Connection,
+    read_books: Callable[[list[str]], list[dict]] | None = fetch_books,
+) -> list[GroupResult]:
     groups: list[GroupResult] = []
     groups.extend(collect_crypto_portfolios(connection))
     groups.append(collect_complete_set(connection))
-    groups.extend(collect_polymarket_books(connection))
+    groups.extend(collect_polymarket_books(connection, read_books))
+    groups.append(collect_copy_account(connection))
     groups.append(collect_total(groups))
     return groups
 
@@ -526,24 +704,43 @@ def fetch_recent_totals(
     return [(r[0], float(r[1])) for r in rows]
 
 
+def snapshot_holds_copy_at_cost(connection: sqlite3.Connection, recorded_at: str) -> bool:
+    """True when that snapshot counted open copy positions at cost: it stored no open value for them."""
+    row = connection.execute(
+        "SELECT value, open_cost FROM total_pnl_snapshots WHERE recorded_at = ? AND group_name = ?",
+        (recorded_at, COPY_BOOK),
+    ).fetchone()
+    return row is not None and row[0] is None and (row[1] or 0.0) > 0
+
+
 def format_zero_point_section(
     baseline_time: str | None,
     total_pnl: float | None,
     baseline_pnl: float | None,
+    groups: list[GroupResult],
+    baseline_at_cost: bool,
 ) -> str:
     if baseline_time is None or total_pnl is None or baseline_pnl is None:
         return "### Since the zero point\n\nnot available"
     diff = total_pnl - baseline_pnl
-    pct = (diff / REPORT_BUDGET) * 100.0
+    base = sum(return_base(groups))
+    pct = f" ({diff / base * 100.0:+.2f}%)" if base else ""
     diff_sign = "+" if diff >= 0 else "-"
     diff_str = f"{diff_sign}${abs(diff):,.2f}"
-    return (
-        "### Since the zero point\n\n"
-        f"Zero point: {baseline_time}\n"
-        f"Budget: {format_money(REPORT_BUDGET)}\n"
-        f"Result since zero point: {diff_str} ({pct:+.2f}%)\n\n"
-        "This is a reporting number only and does not limit what the books trade."
-    )
+    lines = [
+        "### Since the zero point",
+        "",
+        f"Zero point: {baseline_time}",
+        f"Base: {describe_base(groups)}",
+        f"Result since zero point: {diff_str}{pct}",
+    ]
+    if baseline_at_cost:
+        lines.append(
+            "Note: the zero point snapshot counted open copy positions at cost, not at best bid, "
+            "so this result also includes the switch between the two methods."
+        )
+    lines += ["", "This is a reporting number only and does not limit what the books trade."]
+    return "\n".join(lines)
 
 
 def format_table(groups: list[GroupResult]) -> str:
@@ -577,11 +774,15 @@ def format_report(
 
     baseline = get_baseline(connection) if total_pnl is not None else None
     if baseline is None or total_pnl is None:
-        zero_point_section = format_zero_point_section(None, None, None)
+        zero_point_section = format_zero_point_section(None, None, None, groups, False)
     else:
         baseline_time, baseline_pnl = baseline
         zero_point_section = format_zero_point_section(
-            baseline_time, total_pnl, baseline_pnl
+            baseline_time,
+            total_pnl,
+            baseline_pnl,
+            groups,
+            snapshot_holds_copy_at_cost(connection, baseline_time),
         )
 
     if total_pnl is None:
