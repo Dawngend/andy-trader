@@ -16,6 +16,7 @@ from andy_trader.bond_book import (
     report_row, settle_positions as bond_settle_positions,
     settled_winner, walk_ask_book, worst_loss,
 )
+from andy_trader.loss_rules import load_rules
 
 # Reference bond_book._http_json directly so mocking bond_book._http_json works
 def _http_json(url: str, timeout: int):
@@ -141,6 +142,7 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
     errors = []
     settle_positions(connection, now, errors)
     if PAUSED:
+        load_rules()
         return errors
     try:
         for event in active_events(now, errors, min_days=MIN_DAYS, max_days=MAX_DAYS):

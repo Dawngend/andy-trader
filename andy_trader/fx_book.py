@@ -677,7 +677,7 @@ def _run_exits(connection, book_id: str, as_of: str, account: MarginAccount, met
 def _process_slot(connection, book: Mapping, account: MarginAccount, meta: dict, config: Mapping,
                   now: datetime, as_of: str, slot: str, label: str, instrument: str,
                   quotes: Mapping, mark_quotes: Mapping, market: Mapping, skipped: Mapping,
-                  calendar_check, counts: Counter) -> None:
+                  calendar_check, counts: Counter, allow_opens: bool) -> None:
     book_id = book["id"]
     if instrument in skipped:
         _log(connection, book_id, as_of, slot, "refused", skipped[instrument], counts)
@@ -701,6 +701,10 @@ def _process_slot(connection, book: Mapping, account: MarginAccount, meta: dict,
             return
     elif desired == "flat":
         _log(connection, book_id, as_of, slot, "hold", "signal flat", counts)
+        return
+
+    if not allow_opens:
+        _log(connection, book_id, as_of, slot, "blocked", "broker clock mismatch", counts)
         return
 
     try:
@@ -750,7 +754,7 @@ def _record_equity(connection, book_id: str, as_of: str, account: MarginAccount,
 
 def _run_book_cycle(connection, book: Mapping, config: Mapping, now: datetime, eligible,
                     instruments, quotes: Mapping, market: Mapping, skipped: Mapping,
-                    last_quotes: Mapping, calendar_check):
+                    last_quotes: Mapping, calendar_check, allow_opens: bool):
     book_id = book["id"]
     as_of = now.isoformat()
     counts: Counter = Counter()
@@ -776,7 +780,7 @@ def _run_book_cycle(connection, book: Mapping, config: Mapping, now: datetime, e
                 handled_slots.add(slot)
                 _process_slot(
                     connection, book, account, meta, config, now, as_of, slot, label,
-                    instrument, quotes, mark_quotes, market, skipped, calendar_check, counts,
+                    instrument, quotes, mark_quotes, market, skipped, calendar_check, counts, allow_opens,
                 )
 
     _log_unmanaged_holds(connection, book_id, as_of, account, meta, eligible, handled_slots, counts)
@@ -785,7 +789,7 @@ def _run_book_cycle(connection, book: Mapping, config: Mapping, now: datetime, e
 
 
 def run_cycle(connection, config: Mapping, now: datetime, eligible, *,
-              instruments, calendar_check=default_calendar_check) -> dict[str, dict]:
+              instruments, calendar_check=default_calendar_check, allow_opens: bool = True) -> dict[str, dict]:
     validate_config(config)
     now = _utc(now)
     eligible_labels = list(eligible)
@@ -803,7 +807,7 @@ def run_cycle(connection, config: Mapping, now: datetime, eligible, *,
         for book in config["books"]:
             summaries[book["id"]] = _run_book_cycle(
                 connection, book, config, now, eligible_labels, requested,
-                quotes, market, skipped, last_quotes, calendar_check,
+                quotes, market, skipped, last_quotes, calendar_check, allow_opens,
             )
     return summaries
 

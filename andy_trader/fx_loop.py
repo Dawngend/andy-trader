@@ -29,10 +29,12 @@ from andy_trader import (
     mt5_demo_sender,
     registry,
 )
+from andy_trader.env import REPO_ROOT
 from andy_trader.instruments import get_instrument
 from andy_trader.store import connect
 
 
+ERROR_LOG = REPO_ROOT / ".fx-loop-errors.jsonl"
 STEP_ORDER = ("collect", "signals", "volatility", "gate", "book", "learner", "intents", "sender")
 _SENDER_REQUIRED_STEPS = ("collect", "signals", "gate", "book", "intents")
 _COLLECT_DEPENDENT_STEPS = ("book", "learner", "intents", "sender")
@@ -192,7 +194,7 @@ def release_lock(path: Path | str) -> None:
     Path(path).unlink(missing_ok=True)
 
 
-def _step_collect(context: dict[str, object]) -> str:
+def _step_collect(context: dict[str, object]) -> str | tuple[bool, str]:
     connection = context["connection"]
     config = context["config"]
     mt5_config = context["mt5_config"]
@@ -210,6 +212,22 @@ def _step_collect(context: dict[str, object]) -> str:
             raise
         except RuntimeError as exc:
             raise mt5_demo_sender.DemoAccountError(str(exc)) from exc
+        symbols = mt5_config["symbol_map"]
+        assert isinstance(symbols, Mapping)
+        instrument = next(
+            (name for name in symbols if market_calendar.is_open(get_instrument(name).calendar_id, now)),
+            next(iter(symbols)),
+        )
+        symbol = symbols[instrument]
+        mt5.symbol_select(symbol, True)
+        try:
+            mt5_collector.check_server_offset(
+                mt5, symbol, mt5_config["server_utc_offset_hours"], now,
+                get_instrument(instrument).calendar_id,
+            )
+        except mt5_collector.ServerOffsetMismatch as exc:
+            context["clock_mismatch"] = True
+            return False, f"{exc}; bar writes and new trades paused"
         summary = mt5_collector.collect(connection, mt5, mt5_config, now)
 
     recorded = sum(int(row["recorded"]) for row in summary)
@@ -302,6 +320,7 @@ def _step_book(context: dict[str, object]) -> str:
     assert isinstance(now, datetime)
     summaries = fx_book.run_cycle(
         connection, config, now, eligible, instruments=config["instruments"],
+        allow_opens=not context["clock_mismatch"],
     )
     positions = sum(int(summary["open_positions"]) for summary in summaries.values())
     return f"books={len(summaries)} open_positions={positions}"
@@ -312,7 +331,7 @@ def _step_learner(context: dict[str, object]) -> str:
     assert isinstance(mt5_config, Mapping)
     return fx_learner.run_once(
         context["connection"], context["config"], context["now"],
-        server_utc_offset_hours=mt5_config["server_utc_offset_hours"],
+        server_utc_offset_hours=None if context["clock_mismatch"] else mt5_config["server_utc_offset_hours"],
     )
 
 
@@ -344,7 +363,8 @@ def _step_sender(context: dict[str, object]) -> str:
     assert isinstance(now, datetime)
     mt5_config = context["mt5_config"]
     assert isinstance(mt5_config, Mapping)
-    counts = mt5_demo_sender.run_once(connection, config, now, mt5_config["server_utc_offset_hours"])
+    offset = None if context["clock_mismatch"] else mt5_config["server_utc_offset_hours"]
+    counts = mt5_demo_sender.run_once(connection, config, now, offset)
     return (
         f"filled={counts['filled']} failed={counts['failed']} "
         f"rejected_at_send={counts['rejected_at_send']} blocked={counts['blocked']}"
@@ -422,6 +442,7 @@ def run_loop(
         "now": now_dt,
         "eligible": [],
         "failed_pairs": [],
+        "clock_mismatch": False,
     }
 
     results: list[StepResult] = []
@@ -434,7 +455,10 @@ def run_loop(
             continue
 
         if name == "sender":
-            failed_prereqs = [req for req in _SENDER_REQUIRED_STEPS if not step_ok.get(req, False)]
+            failed_prereqs = [
+                req for req in _SENDER_REQUIRED_STEPS if not step_ok.get(req, False)
+                and not (req == "collect" and context["clock_mismatch"])
+            ]
             if failed_prereqs:
                 detail = f"skipped: {', '.join(failed_prereqs)}"
                 results.append(_record_step(connection, run_id, name, False, detail, now_iso, now_iso))
@@ -472,6 +496,16 @@ def run_loop(
     return results
 
 
+def _journal_error(message: str) -> None:
+    try:
+        with ERROR_LOG.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "at": datetime.now(UTC).isoformat(), "event": "error", "error": message,
+            }) + "\n")
+    except OSError as exc:
+        print(f"Could not write forex loop error log: {exc}", file=sys.stderr)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
@@ -493,10 +527,12 @@ def main(
         now = _as_utc(args.now) if args.now is not None else datetime.now(UTC)
     except ValueError as exc:
         print(f"Invalid --now: {exc}", file=sys.stderr)
+        _journal_error(f"Invalid --now: {exc}")
         return 1
 
     if not _is_finite_number(args.lock_stale_seconds) or float(args.lock_stale_seconds) <= 0:
         print("Invalid --lock-stale-seconds: must be a positive finite number", file=sys.stderr)
+        _journal_error("Invalid --lock-stale-seconds: must be a positive finite number")
         return 1
 
     try:
@@ -505,6 +541,7 @@ def main(
         mt5_config = mt5_collector.load_config(args.mt5_config)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"Invalid config: {exc}", file=sys.stderr)
+        _journal_error(f"Invalid config: {exc}")
         return 1
 
     os.environ["FX_PRICE_VENUE"] = str(config["venue"])
@@ -512,10 +549,16 @@ def main(
     db_path = Path(args.db)
     if not db_path.is_file():
         print(f"Database does not exist: {db_path}", file=sys.stderr)
+        _journal_error(f"Database does not exist: {db_path}")
         return 1
 
     lock_path = Path(f"{db_path}.lock")
-    if not acquire_lock(lock_path, now, stale_after_seconds=args.lock_stale_seconds):
+    try:
+        acquired = acquire_lock(lock_path, now, stale_after_seconds=args.lock_stale_seconds)
+    except OSError as exc:
+        _journal_error(str(exc))
+        raise
+    if not acquired:
         print(f"fx_loop: skipped (lock active: {lock_path})")
         return 0
 
@@ -524,6 +567,9 @@ def main(
             with connection:
                 _init_all_tables(connection)
             results = run_loop(connection, config, mt5_config, now, steps=steps)
+    except Exception as exc:
+        _journal_error(str(exc))
+        raise
     finally:
         release_lock(lock_path)
 
@@ -533,6 +579,8 @@ def main(
         else:
             status = "ok" if result.ok else "FAILED"
             print(f"{result.step}: {status} ({result.detail})")
+            if not result.ok:
+                _journal_error(f"{result.step}: {result.detail}")
     ok_count = sum(result.ok for result in results)
     print(f"fx_loop summary: {ok_count}/{len(results)} steps ok")
 

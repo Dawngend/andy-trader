@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,11 @@ import trade_watch
 
 
 NOW = datetime(2026, 10, 19, 12, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def ample_disk_space(monkeypatch):
+    monkeypatch.setattr(trade_watch, "disk_usage", lambda _: SimpleNamespace(free=10_000_000_000))
 
 
 @pytest.fixture
@@ -423,6 +429,78 @@ def fresh_bar(db, at):
     db.execute("INSERT INTO crypto_observations VALUES (?, ?, ?, ?, ?, ?)",
                ("BTC-USD", "1m", (at - timedelta(seconds=30)).isoformat(), 100, 0, at.isoformat()))
     db.commit()
+
+
+def test_watch_alerts_on_logged_failures_not_missed_passes(watch, tmp_path, monkeypatch):
+    import run_copy_book
+    import run_total_pnl
+    import run_trend_book
+
+    def locked(_):
+        raise sqlite3.OperationalError("database is locked")
+
+    for runner in (run_copy_book, run_trend_book):
+        monkeypatch.setattr(runner, "LOCK_PATH", tmp_path / runner.LOCK_PATH.name)
+        monkeypatch.setattr(runner, "JOURNAL_PATH", tmp_path / runner.JOURNAL_PATH.name)
+        monkeypatch.setattr(runner, "connect", locked)
+        assert runner.main(["--database", str(watch[1]["db_path"])]) == 1
+    monkeypatch.setattr(run_total_pnl, "ERROR_LOG", tmp_path / run_total_pnl.ERROR_LOG.name)
+    monkeypatch.setattr(run_total_pnl, "connect", locked)
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        run_total_pnl.main(["--database", str(watch[1]["db_path"])])
+
+    def log(filename, event, at):
+        with (tmp_path / filename).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "at": at.isoformat(), "event": event, "error": "database is locked",
+            }) + "\n")
+
+    at = datetime.now(UTC)
+    log(".fx-loop-errors.jsonl", "error", at + timedelta(seconds=1))
+    calls = []
+    fresh_bar(watch[0], at)
+    run(watch, at, notifier=calls.append)
+    assert len(calls) == 1
+    assert [message.split(":")[0] for message in calls[0]] == [
+        "Copy book", "Trend book", "Profit report", "Forex loop",
+    ]
+    assert all("database is locked" in message for message in calls[0])
+
+    later = at + timedelta(hours=1)
+    log(".copy-book.jsonl", "error", later)
+    fresh_bar(watch[0], later)
+    assert run(watch, later, notifier=calls.append)["problems"] == []
+
+    later = at + timedelta(hours=6)
+    log(".copy-book.jsonl", "error", later)
+    log(".trend-book.jsonl", "pass", later)
+    fresh_bar(watch[0], later)
+    run(watch, later, notifier=calls.append)
+    assert calls[1:] == [["Copy book: database is locked"]]
+
+
+def test_watch_low_disk_space_checks_both_drives_with_one_cooldown(watch, tmp_path, monkeypatch):
+    system = tmp_path / "system-drive"
+    folder = watch[1]["db_path"].resolve().parent
+    database = type(folder)(folder.anchor) if folder.drive else folder
+    free = {system: 5_000_000_000, database: 5_000_000_000}
+    monkeypatch.setattr(trade_watch, "SYSTEM_DRIVE", system)
+    monkeypatch.setattr(trade_watch, "disk_usage", lambda path: SimpleNamespace(free=free[path]))
+    calls = []
+    assert run(watch, notifier=calls.append)["problems"] == []
+    free[system] = 0
+    free[database] -= 1
+    run(watch, notifier=calls.append)
+    assert len(calls) == 1 and len(calls[0]) == 1
+    assert str(system) in calls[0][0] and str(database) in calls[0][0]
+
+    early = NOW + timedelta(hours=6, seconds=-1)
+    fresh_bar(watch[0], early)
+    assert run(watch, early, notifier=calls.append)["problems"] == []
+    free[system] = 5_000_000_000
+    run(watch, NOW + timedelta(hours=6), notifier=calls.append)
+    assert len(calls) == 2
+    assert str(database) in calls[1][0] and str(system) not in calls[1][0]
 
 
 def test_notifier_rate_limited_ten_minutes(watch):

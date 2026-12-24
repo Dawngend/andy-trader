@@ -319,6 +319,7 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
     errors = []
     settle_positions(connection, now, errors)
     if PAUSED:
+        load_rules()
         return errors
     try:
         for event in active_events(now, errors):

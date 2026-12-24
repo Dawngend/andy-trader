@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+from andy_trader import bond_book, loss_rules, price_target_book
 from andy_trader.bond_book import (
     ENTRY_BANDS, initialize_bond_book, open_position as bond_open_position,
 )
@@ -169,6 +170,21 @@ def test_load_rules_missing_bad_and_old_files(tmp_path):
         {"tag": "asset", "value": "BTC"},
         {"tag": "same_end_count", "value": "3 or more"},
     ]
+
+
+def test_paused_books_warn_once_per_pass_for_expired_rules(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "rules.json"
+    path.write_text(json.dumps({
+        "generated_at": (datetime.now(UTC) - timedelta(days=15)).isoformat(),
+        "rules": [{"tag": "asset", "value": "BTC"}],
+    }), encoding="utf-8")
+    monkeypatch.setattr(loss_rules, "DEFAULT_RULES_PATH", path)
+    with sqlite3.connect(":memory:") as db:
+        for book in (bond_book, price_target_book):
+            caplog.clear()
+            assert book.run_once(db, now=NOW) == []
+            assert caplog.messages == ["loss rules are out of date"]
+    assert bond_book.PAUSED and price_target_book.PAUSED
 
 
 def test_open_position_blocks_and_records_skip(tmp_path):

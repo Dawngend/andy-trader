@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+from shutil import disk_usage
 import sqlite3
 import subprocess
 import sys
@@ -24,6 +25,15 @@ ROOT = Path(__file__).resolve().parent
 STATE = ROOT / ".trade-watch-state.json"
 LOG = ROOT / ".trade-watch.jsonl"
 ALERT = ROOT / "research" / "watch_alert.md"
+SYSTEM_DRIVE = Path("C:/") if sys.platform == "win32" else None
+HEALTH_INTERVAL = timedelta(hours=6)
+MIN_FREE_BYTES = 5_000_000_000
+ERROR_LOGS = {
+    "Copy book": ".copy-book.jsonl",
+    "Trend book": ".trend-book.jsonl",
+    "Profit report": ".total-pnl-errors.jsonl",
+    "Forex loop": ".fx-loop-errors.jsonl",
+}
 
 
 def problem(name, row_id=None, message=None):
@@ -253,6 +263,71 @@ def trade_notices(db, trade_ids, mode):
     return [notice for notice in notices if mode != "closes" or not notice[1]]
 
 
+def latest_logged_error(path, positions, now):
+    error = None
+    try:
+        with path.open("rb") as handle:
+            end = handle.seek(0, os.SEEK_END)
+            start = positions.get(path.name, 0)
+            if start > end:
+                start = positions[path.name] = 0
+            handle.seek(start)
+            while raw := handle.readline():
+                if not raw.endswith(b"\n"):
+                    break
+                positions[path.name] = handle.tell()
+                try:
+                    entry = json.loads(raw)
+                    if isinstance(entry, dict) and entry.get("event") == "error":
+                        age = now - datetime.fromisoformat(entry["at"])
+                        if age < HEALTH_INTERVAL:
+                            error = entry["error"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+    except OSError:
+        pass
+    return error
+
+
+def check_disk_space(db_path):
+    folder = db_path.resolve().parent
+    while not folder.exists() and folder != folder.parent:
+        folder = folder.parent
+    db_drive = Path(folder.anchor) if folder.drive else folder
+    low = []
+    for drive in dict.fromkeys((SYSTEM_DRIVE, db_drive)):
+        if drive is None:
+            continue
+        try:
+            free = disk_usage(drive).free
+        except OSError:
+            continue
+        if free < MIN_FREE_BYTES:
+            low.append(f"{drive!s} ({free / 1e9:.2f} GB free)")
+    if low:
+        return problem("low_disk_space", message=f"Less than 5 GB free: {', '.join(low)}")
+
+
+def health_alerts(state, folder, db_path, now):
+    positions = state.setdefault("error_log_positions", {})
+    alerted = state.setdefault("health_alerted_at", {})
+    disk = check_disk_space(db_path)
+    candidates = [disk] if disk else []
+    for name, filename in ERROR_LOGS.items():
+        error = latest_logged_error(folder / filename, positions, now)
+        if error:
+            candidates.append(problem(filename, message=f"{name}: {error}"))
+
+    new = []
+    for item in candidates:
+        key = item["identity"]
+        last = alerted.get(key)
+        if last is None or now - datetime.fromisoformat(last) >= HEALTH_INTERVAL:
+            new.append(item)
+            alerted[key] = now.isoformat()
+    return new
+
+
 def run_pass(db_path=None, state_path=STATE, log_path=LOG, alert_path=ALERT,
              fixer=None, notifier=None, now=None, trade_notifier=None, trade_mode="all"):
     now = now or datetime.now(UTC)
@@ -313,6 +388,8 @@ def run_pass(db_path=None, state_path=STATE, log_path=LOG, alert_path=ALERT,
     old = {json.dumps(item, sort_keys=True) for item in state["open_problems"]}
     new = [item for item in alertable if json.dumps(item["identity"], sort_keys=True) not in old]
     new_keys = {json.dumps(item["identity"], sort_keys=True) for item in new}
+    health = health_alerts(state, log_path.parent, db_path, now)
+    new.extend(health)
 
     pending = [item for item in state.get("pending_alerts", [])
                if lock_alert or item["identity"] != "db_locked"]
@@ -329,10 +406,10 @@ def run_pass(db_path=None, state_path=STATE, log_path=LOG, alert_path=ALERT,
                 if json.dumps(item["identity"], sort_keys=True) not in undelivered]
 
     line = {"at": now.isoformat(), "trades_reviewed": reviewed,
-            "problems": problems, "notes": notes}
+            "problems": problems + health if health else problems, "notes": notes}
     try:
         previous = last_line_time(log_path)
-        if reviewed or problems or previous is None or (now - previous).total_seconds() >= 600:
+        if reviewed or line["problems"] or previous is None or (now - previous).total_seconds() >= 600:
             with log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(line) + "\n")
     except Exception as exc:
@@ -376,6 +453,10 @@ def run_pass(db_path=None, state_path=STATE, log_path=LOG, alert_path=ALERT,
                     state["last_notified"] = now.isoformat()
                     state["open_problems"] = open_problems(notifier_handled=True)
                     state["pending_alerts"] = []
+                    for item in pending:
+                        key = item["identity"]
+                        if isinstance(key, str) and key in state["health_alerted_at"]:
+                            state["health_alerted_at"][key] = now.isoformat()
                     try:
                         save_state(state_path, state)
                     except Exception as exc:

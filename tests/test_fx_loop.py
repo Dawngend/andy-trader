@@ -39,6 +39,11 @@ def _isolate_price_venue():
             os.environ["FX_PRICE_VENUE"] = previous
 
 
+@pytest.fixture(autouse=True)
+def _isolate_error_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(fx_loop, "ERROR_LOG", tmp_path / fx_loop.ERROR_LOG.name)
+
+
 class FakeMT5:
     ACCOUNT_TRADE_MODE_DEMO = 0
     ACCOUNT_TRADE_MODE_REAL = 2
@@ -92,6 +97,9 @@ class FakeMT5:
 
     def symbol_select(self, symbol: str, enable: bool = True) -> bool:
         return True
+
+    def symbol_info_tick(self, symbol: str):
+        return None
 
     def symbol_info(self, symbol: str):
         return SimpleNamespace(
@@ -477,6 +485,77 @@ def test_failed_download_blocks_only_new_trades_on_that_traded_pair(tmp_path, mo
         "close|GBP-USD": ("would_send", ""),
         "open|EUR-USD": ("would_send", ""),
     }
+
+
+def test_clock_mismatch_blocks_bars_and_opens_but_allows_closes(tmp_path, monkeypatch, capsys):
+    now = datetime(2027, 3, 14, 22, tzinfo=UTC)
+    cfg = _sample_config(tmp_path)
+    cfg["books"] = cfg["books"][:1]
+    cfg["learner"] = _learner_config()
+    cfg_path, mt5_path, db_path, _, mt5_cfg = _write_configs_and_db(tmp_path, cfg)
+    mt5_cfg["server_utc_offset_hours"] = 2
+    mt5_path.write_text(json.dumps(mt5_cfg), encoding="utf-8")
+    monkeypatch.setenv("FX_PRICE_VENUE", cfg["venue"])
+
+    ticks = []
+    fake = FakeMT5()
+
+    def tick(symbol):
+        ticks.append(symbol)
+        return SimpleNamespace(time=(now + timedelta(hours=3, seconds=-5)).timestamp())
+
+    monkeypatch.setattr(fake, "symbol_info_tick", tick)
+    monkeypatch.setattr(fake, "copy_rates_range", lambda *_: pytest.fail("requested bars with a wrong clock"))
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    sent = []
+    monkeypatch.setattr(mt5_demo_sender, "send_one",
+                        lambda conn, mt5, intent, config, now: sent.append(intent["action"]))
+    label = "momentum(lookback=20)"
+    pick = SimpleNamespace(label=label, score=1.0, trade_count=30, target=1, close=1.1, daily_move=0.01)
+    monkeypatch.setattr(fx_loop.fx_learner, "_pick", lambda *_: pick)
+
+    with closing(connect(db_path)) as conn:
+        fx_loop._init_all_tables(conn)
+        fx_loop.fx_forward.settle_signals(conn, now)
+        prior_close = "2027-03-12T00:00:00+00:00"
+        record_observations(conn, [
+            Candle("EUR-USD", "mt5_demo", "1d", prior_close, 1.1, 1.1, 1.1, 1.1, 1.0),
+        ], observed_at=now.isoformat())
+        conn.execute("""
+            INSERT INTO fx_signals (instrument, label, close_date, position, reference_close, created_at)
+            VALUES ('EUR-USD', ?, '2027-03-12', 1, 1.1, ?)
+        """, (label, now.isoformat()))
+        before = now - timedelta(minutes=1)
+        fx_loop.fx_book.run_cycle(conn, cfg, before, [label], instruments=cfg["instruments"],
+                                  calendar_check=lambda *_: True)
+        assert fx_loop.fx_orders.create_intents(conn, "flat_x10", before, expiry_seconds=300) == 1
+        with conn:
+            conn.execute("""
+                INSERT INTO fx_order_decisions (intent_id, checked_at, decision, reasons)
+                SELECT id, created_at, 'would_send', '' FROM fx_order_intents
+            """)
+            conn.execute("UPDATE fx_signals SET position = -1")
+
+    assert fx_loop.main([
+        "--config", str(cfg_path), "--mt5-config", str(mt5_path), "--db", str(db_path),
+        "--now", now.isoformat(), "--lock-stale-seconds", "3600",
+    ], steps={
+        "signals": lambda ctx: None,
+        "volatility": lambda ctx: None,
+        "gate": lambda ctx: ctx.update(eligible=[label]),
+    }) == 0
+    assert ticks == ["EURUSD"]
+    assert sent == ["close"]
+    assert capsys.readouterr().out.count("Change server_utc_offset_hours") == 1
+    error_line, = fx_loop.ERROR_LOG.read_text(encoding="utf-8").splitlines()
+    assert "observed 3h" in json.loads(error_line)["error"]
+    assert json.loads(mt5_path.read_text(encoding="utf-8"))["server_utc_offset_hours"] == 2
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM crypto_observations").fetchone() == (1,)
+        assert conn.execute("SELECT side, closed FROM fx_book_positions").fetchall() == [("long", 1)]
+        assert conn.execute("SELECT action, reason FROM fx_learner_decisions").fetchall() == [
+            ("skip", "broker clock mismatch"),
+        ]
 
 
 def test_non_demo_account_at_collect_stops_run_and_exits_nonzero(tmp_path, monkeypatch):

@@ -895,6 +895,9 @@ By default this project reads public market data, scores forecasts and trades on
 arithmetic over a SQLite table. Real orders are off: the live senders in the repository do nothing
 until they are switched on by hand with their own credentials and flags. A separate forex loop sends
 orders to a MetaTrader 5 demo account only, and stops if the account is not a demo.
+If the broker clock differs from the MT5 config, the loop stops collecting bars and opening
+positions but still allows exits. Update `server_utc_offset_hours` in the MT5 config named by
+`--mt5-config` before resuming; the loop never changes it.
 
 Position sizes are held at a stake the author would genuinely risk rather than a large round number,
 because scale-invariant percentage returns hide a real constraint: live venues enforce a minimum
@@ -917,6 +920,10 @@ Hourly trade-limit `throttled` risk events are recorded once per book and instru
 ## Paper Trade Watch
 
 Run `python trade_watch.py` every two minutes. It reads the database without changing it and never places trades. It checks new paper trades for price, fee, size, and open-position brackets, then checks the latest 1m BTC bar, new AI decision statuses, and new risk events. Results go to `.trade-watch.jsonl`; new problems also appear in `research/watch_alert.md`. To launch a repair command for new problems, use `python trade_watch.py --fixer "your command"`. The command is limited to one launch per ten minutes.
+
+The watch also alerts on logged failures from the copy book, trend book, profit report, and
+forex loop (at most once per source per six hours). A missed pass is not a failure.
+Free space below 5 GB on `C:` or the database drive triggers one alert per six hours.
 
 To get a phone notification for new problems, talk to [@BotFather](https://t.me/BotFather) on Telegram and run `/newbot`, then copy the token it gives you. Send your new bot any message so it can find your chat. Then run `python telegram_setup.py` and follow the prompts; it will ask you to confirm it found the right chat before saving anything. Nothing is sent unless both `ANDY_TELEGRAM_TOKEN` and `ANDY_TELEGRAM_CHAT_ID` are set.
 

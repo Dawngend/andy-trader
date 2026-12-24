@@ -307,8 +307,9 @@ def _demo_snapshot(connection, config, offset):
         if positions is None:
             raise RuntimeError("MT5 positions_get() returned None")
         held, blocked = _inventory(connection, positions, config)
-        with connection:
-            _record_finished(connection, mt5, config, {_field(p, "ticket") for p in positions}, offset)
+        if offset is not None:
+            with connection:
+                _record_finished(connection, mt5, config, {_field(p, "ticket") for p in positions}, offset)
         return account, held, blocked
 
 
@@ -348,7 +349,7 @@ def _has_sending_open(connection, instrument):
     """, (instrument,)).fetchone() is not None
 
 
-def _plan(connection, config, now, account, instrument, pick, positions, blocked, units):
+def _plan(connection, config, now, account, instrument, pick, positions, blocked, units, allow_opens):
     leverage = min(_field(account, "leverage"), config["max_leverage"])
     if len(positions) > 1:
         raise _Skip("multiple learner positions on symbol; close is ambiguous")
@@ -363,6 +364,8 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
         raise _Skip("unmapped position with demo magic on symbol")
     if not pick.target:
         return "flat", "nonpositive best score" if pick.score <= 0 else "strategy target is flat"
+    if not allow_opens:
+        raise _Skip("broker clock mismatch")
     if _has_sending_open(connection, instrument):
         raise _Skip("previous open order is awaiting confirmation")
 
@@ -425,7 +428,8 @@ def run_once(connection, config, now, server_utc_offset_hours):
         for name, pick in sorted(picks.items(), key=lambda item: (-item[1].score, item[0])):
             try:
                 action, reason = _plan(connection, config, now, account, name, pick, held[name],
-                                       config["symbol_map"][name] in blocked, units)
+                                       config["symbol_map"][name] in blocked, units,
+                                       allow_opens=server_utc_offset_hours is not None)
             except _Skip as exc:
                 action, reason = "skip", str(exc)
             _log(connection, now, name, pick, action, reason)

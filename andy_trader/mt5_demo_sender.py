@@ -852,7 +852,7 @@ def _qualifying_intents(connection: sqlite3.Connection, now_dt: datetime) -> lis
 
 
 def _run_once_validated(
-    connection: sqlite3.Connection, config: Mapping, now: datetime | str, server_utc_offset_hours: float,
+    connection: sqlite3.Connection, config: Mapping, now: datetime | str, server_utc_offset_hours: float | None,
 ) -> dict[str, int]:
     now_dt = _as_utc(now)
     now_iso = now_dt.isoformat()
@@ -869,14 +869,17 @@ def _run_once_validated(
                 _insert_order_row(connection, int(pending["id"]), "blocked", now_iso, note=str(exc))
             raise
 
-        reconciled = reconcile(connection, mt5, config, now_dt, server_utc_offset_hours)
-        counts["filled"] += reconciled["filled"]
-        counts["failed"] += reconciled["failed"]
+        if server_utc_offset_hours is not None:
+            reconciled = reconcile(connection, mt5, config, now_dt, server_utc_offset_hours)
+            counts["filled"] += reconciled["filled"]
+            counts["failed"] += reconciled["failed"]
 
         # Checked every run, so the cap trips even when there is nothing to send.
         _check_kill_switch_and_loss_cap(connection, account, config, now_dt)
 
         for intent in _qualifying_intents(connection, now_dt):
+            if server_utc_offset_hours is None and intent["action"] == "open":
+                continue
             status = send_one(connection, mt5, intent, config, now_dt)
             if status in counts:
                 counts[status] += 1
@@ -885,8 +888,9 @@ def _run_once_validated(
 
 
 def run_once(
-    connection: sqlite3.Connection, config: Mapping, now: datetime | str, server_utc_offset_hours: float,
+    connection: sqlite3.Connection, config: Mapping, now: datetime | str, server_utc_offset_hours: float | None,
 ) -> dict[str, int]:
+    """Send approved demo intents; a mismatched clock (None) allows only closes."""
     validate_config(config)
     return _run_once_validated(connection, config, now, server_utc_offset_hours)
 

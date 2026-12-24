@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 import json
+import logging
 from pathlib import Path
 
 from andy_trader.env import REPO_ROOT
@@ -83,6 +84,7 @@ def load_rules(path: Path | str | None = None) -> list[dict]:
         now = datetime.now(UTC)
         mtime = datetime.fromtimestamp(rules_path.stat().st_mtime, tz=UTC)
         if now - mtime > timedelta(days=14):
+            logging.getLogger(__name__).warning("loss rules are out of date")
             return []
 
         content = rules_path.read_text(encoding="utf-8")
@@ -97,6 +99,7 @@ def load_rules(path: Path | str | None = None) -> list[dict]:
                 if gen_time.tzinfo is None:
                     gen_time = gen_time.replace(tzinfo=UTC)
                 if now - gen_time.astimezone(UTC) > timedelta(days=14):
+                    logging.getLogger(__name__).warning("loss rules are out of date")
                     return []
             except Exception:
                 pass

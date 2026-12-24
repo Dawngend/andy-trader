@@ -68,6 +68,8 @@ desktop.ini
 # Per-book run logs and regenerated reports. They change every run, so left
 # untracked they made `andy run` stop for Dawn instead of auto merging.
 .*-book.jsonl
+.total-pnl-errors.jsonl
+.fx-loop-errors.jsonl
 .tmp_pytest*/
 research/loss_review.md
 research/pm_ai_gate.md

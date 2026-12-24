@@ -64,6 +64,10 @@ class TerminalUnavailable(RuntimeError):
     """MT5 is closed or not connected."""
 
 
+class ServerOffsetMismatch(ValueError):
+    """The latest tick disagrees with the configured broker clock."""
+
+
 def _mt5():
     """Import MetaTrader5 lazily so tests and non-Windows machines do not require it."""
     import MetaTrader5
@@ -219,15 +223,14 @@ def check_server_offset(
     tick_time = None if tick is None else _field(tick, "time")
     if tick_time is None or float(tick_time) <= 0:
         return None
-    tick_utc = to_utc(tick_time, offset_hours)
     observed_hours = (
         datetime.fromtimestamp(float(tick_time), UTC) - now_utc
     ).total_seconds() / 3600
     observed_offset = round(observed_hours * 2) / 2
-    if abs((tick_utc - now_utc).total_seconds()) > 3600:
-        raise ValueError(
-            f"Configured server_utc_offset_hours ({offset_hours:g}) looks wrong; "
-            f"observed offset is {observed_offset:g} hours"
+    if abs(observed_hours - offset_hours) >= 0.5:
+        raise ServerOffsetMismatch(
+            f"Change server_utc_offset_hours in the MT5 config: configured {offset_hours:g}h, "
+            f"observed {observed_offset:g}h"
         )
     return observed_offset
 
