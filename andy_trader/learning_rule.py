@@ -62,8 +62,12 @@ def _positions(connection: sqlite3.Connection,
             FROM copy_book_positions WHERE wallet_name = ?
         """, (name,)):
             if _judged(opened_at):
-                bid, _ = last_bids.get(token_id, (None, None))
-                open_value = None if bid is None else shares * (bid - fill_price) - fee
+                bid, read_at = last_bids.get(token_id, (None, None))
+                # A bid read before the copy opened says nothing about the copy.
+                if bid is None or _utc(datetime.fromisoformat(read_at)) < _utc(datetime.fromisoformat(opened_at)):
+                    open_value = None
+                else:
+                    open_value = shares * (bid - fill_price) - fee
                 yield slug or condition_id, settled_at, pnl, open_value
     elif book == "bond":
         from andy_trader.bond_book import strategy_slice
@@ -115,7 +119,7 @@ def _decision(results: list[float]) -> tuple[str, int, float | None, float | Non
     return decision, events, average, upper90
 
 
-def _applied(key: str, decision: str) -> bool:
+def _applied(key: str, decision: str | None) -> bool:
     return APPLY and key not in NEVER_CUT and decision == "cut"
 
 
@@ -221,6 +225,11 @@ def _evaluate(connection: sqlite3.Connection, key: str, now: datetime, *,
 def is_cut(connection: sqlite3.Connection, key: str, now: datetime | None = None) -> bool:
     """Evaluate the rule even when applying cuts is disabled."""
     return _applied(key, evaluate(connection, key, now))
+
+
+def stored_cut(connection: sqlite3.Connection, key: str) -> bool:
+    """Whether the last journaled decision is a cut that applies. Reads only."""
+    return _applied(key, _last_journaled(connection, key)[0])
 
 
 def _strategy_keys(connection: sqlite3.Connection) -> list[str]:

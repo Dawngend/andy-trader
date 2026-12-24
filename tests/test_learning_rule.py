@@ -60,7 +60,7 @@ def add_copies(db, rows):
             VALUES (?, 'alice', ?, ?, ?, ?)
         """, (event, opened_at, settled_at, pnl, str(token)))
         if bid is not None:
-            save_last_bids(db, {str(token): bid}, BEFORE)
+            save_last_bids(db, {str(token): (bid, BEFORE)})
     db.commit()
 
 
@@ -385,6 +385,16 @@ def test_copy_without_a_bid_does_not_remove_its_event(copy_book):
     assert rule.evaluate(copy_book, "copy:alice", NOW) == "would_halve"
     assert last_reason(copy_book, "copy:alice") == (
         "would_halve: 1 events, mean -40.00, 1 open positions without a stored bid left out"
+    )
+
+
+def test_bid_read_before_the_copy_opened_is_ignored(copy_book):
+    after_bid = (NOW - timedelta(hours=23)).isoformat()  # add_copies stores its bids one day before NOW
+    add_copies(copy_book, [("won", JUDGED, BEFORE, 2.0, None), ("open", after_bid, None, None, 0.20)])
+
+    assert rule.evaluate(copy_book, "copy:alice", NOW) == "normal"
+    assert last_reason(copy_book, "copy:alice") == (
+        "normal: 1 events, mean 2.00, 1 open positions without a stored bid left out"
     )
 
 

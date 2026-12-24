@@ -316,7 +316,7 @@ def read_best_bids(
 ) -> tuple[dict[str, float], str]:
     """Return the best bid of each token that has one, and a note when the read failed."""
     try:
-        bids = {str(book["asset_id"]): best_bid(book) for book in read_books(token_ids)}
+        bids = {book["asset_id"]: best_bid(book) for book in read_books(token_ids) if book["asset_id"] in token_ids}
     except DATA_ERRORS as exc:
         return {}, f"book read failed: {type(exc).__name__}"
     return {token_id: bid for token_id, bid in bids.items() if bid is not None}, ""
@@ -333,21 +333,21 @@ def unpriced_note(open_count: int, last_known_times: list[str], at_cost: int) ->
 
 def value_open_copy_positions(
     connection: sqlite3.Connection,
+    rows: list[tuple[str, float, float]],
     read_books: Callable[[list[str]], list[dict]] | None,
 ) -> tuple[float, str]:
-    """Value open copy positions at the best bid.
+    """Value open copy positions, given as (token, shares, cost), at the best bid.
 
     A position without a bid now keeps its last known bid, or its cost when it never had one:
     a missing price is never counted as zero or as profit.
     """
-    rows = connection.execute(
-        "SELECT token_id, shares, fill_price * shares + fee FROM copy_book_positions WHERE settled_at IS NULL"
-    ).fetchall()
     bids, read_note = {}, ""
     if rows and read_books:
         bids, read_note = read_best_bids(sorted({row[0] for row in rows}), read_books)
     if bids:
-        save_last_bids(connection, bids, datetime.now(UTC).isoformat())
+        read_at = datetime.now(UTC).isoformat()
+        with connection:
+            save_last_bids(connection, {token_id: (bid, read_at) for token_id, bid in bids.items()})
     last_bids = load_last_bids(connection)
 
     open_value = 0.0
@@ -394,16 +394,25 @@ def collect_polymarket_books(
             )
             continue
 
-        settled_res = connection.execute(
-            f"SELECT COUNT(*), SUM(pnl), MAX(settled_at) FROM {table_name} WHERE settled_at IS NOT NULL"
-        ).fetchone()
+        open_copies = []
+        # One snapshot, so a copy closing meanwhile is counted once. Prices are fetched after it.
+        with connection:
+            connection.execute("BEGIN")
+            settled_res = connection.execute(
+                f"SELECT COUNT(*), SUM(pnl), MAX(settled_at) FROM {table_name} WHERE settled_at IS NOT NULL"
+            ).fetchone()
+            open_res = connection.execute(
+                f"SELECT COUNT(*), SUM(fill_price * shares + fee), MAX(opened_at) FROM {table_name} WHERE settled_at IS NULL"
+            ).fetchone()
+            if book_name == COPY_BOOK:
+                open_copies = connection.execute(
+                    f"SELECT token_id, shares, fill_price * shares + fee FROM {table_name} WHERE settled_at IS NULL"
+                ).fetchall()
+
         settled_count = int(settled_res[0]) if settled_res else 0
         pnl = float(settled_res[1] or 0.0) if settled_res else 0.0
         max_settled_at = settled_res[2] if settled_res else None
 
-        open_res = connection.execute(
-            f"SELECT COUNT(*), SUM(fill_price * shares + fee), MAX(opened_at) FROM {table_name} WHERE settled_at IS NULL"
-        ).fetchone()
         open_count = int(open_res[0]) if open_res else 0
         open_cost = float(open_res[1] or 0.0) if open_res else 0.0
         max_opened_at = open_res[2] if open_res else None
@@ -415,7 +424,7 @@ def collect_polymarket_books(
         value = None
         note = ""
         if book_name == COPY_BOOK:
-            value, price_note = value_open_copy_positions(connection, read_books)
+            value, price_note = value_open_copy_positions(connection, open_copies, read_books)
             open_pnl = value - open_cost
             note = (
                 f"settled {format_money(pnl, show_sign=True)}, "

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from math import inf
 import sqlite3
 import statistics
 from typing import Callable
@@ -15,7 +16,7 @@ from andy_trader.bond_book import (
     strategy_slice, walk_ask_book, worst_loss,
 )
 from andy_trader.complete_set import taker_fee
-from andy_trader.copy_bids import best_bid, save_last_bids, valid_price
+from andy_trader.copy_bids import best_bid, read_price, save_last_bids
 from andy_trader.wallet_scout import API, PublicReader
 
 # PublicReader raises RuntimeError when a request fails after its retries;
@@ -157,7 +158,11 @@ def fetch_book(token_id: str) -> dict:
     global BOOK_READS, REQUEST_COUNT
     BOOK_READS += 1
     REQUEST_COUNT += 1
-    return _http_json(f"{CLOB_BOOK_URL}?{urlencode({'token_id': token_id})}", TIMEOUT_SECONDS)
+    book = _http_json(f"{CLOB_BOOK_URL}?{urlencode({'token_id': token_id})}", TIMEOUT_SECONDS)
+    # A token without a book is answered with empty lists and no asset_id.
+    if not isinstance(book, dict) or book.get("asset_id", token_id) != token_id:
+        raise ValueError("Expected the order book of the requested token")
+    return book
 
 
 def fetch_markets(condition_id: str) -> list[dict]:
@@ -227,17 +232,8 @@ def already_copied_event(connection: sqlite3.Connection, wallet_name: str, event
     return copies >= MAX_COPIES_PER_EVENT
 
 
-def wallet_price(trade: dict) -> float | None:
-    """The price the wallet paid, or None when it is missing, not a number or outside 0 to 1."""
-    try:
-        price = float(trade["price"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    return price if valid_price(price) else None
-
-
 def read_holdings(address: str) -> dict[str, float]:
-    """Shares the wallet holds now in each token. Raises ValueError unless every page was read.
+    """Shares the wallet holds now in each token. Raises ValueError unless every page and row is valid.
 
     PublicReader does not say whether it reached the last page, so the pages are read here.
     Oldest trade first, because the default order (current value) moves holdings between pages.
@@ -253,10 +249,14 @@ def read_holdings(address: str) -> dict[str, float]:
         if answer["pagination"]["has_more"] != (cursor is not None) or cursor in cursors:
             raise ValueError("Holdings pages are incomplete")
         for row in answer["data"]:
-            token_id = str(row["token_id"])
+            token_id, size = row["token_id"], row["current_size"]
+            if not isinstance(token_id, str) or not token_id:
+                raise ValueError("Holding without a token id")
+            if isinstance(size, bool) or not 0 <= size < inf:
+                raise ValueError("Holding with an invalid size")
             if token_id in holdings:
                 raise ValueError("Holdings pages overlap")
-            holdings[token_id] = float(row["current_size"])
+            holdings[token_id] = size
         if cursor is None:
             return holdings
         cursors.add(cursor)
@@ -264,16 +264,15 @@ def read_holdings(address: str) -> dict[str, float]:
 
 
 def close_copy(connection: sqlite3.Connection, rowid: int, bid: float, now: datetime, reason: str) -> None:
-    """Sell an open copy at the best bid, paying the taker fee on the sale."""
+    """Sell an open copy at the best bid, paying the taker fee on the sale. The caller commits."""
     shares, fill_price, fee = connection.execute(
         "SELECT shares, fill_price, fee FROM copy_book_positions WHERE rowid = ?", (rowid,),
     ).fetchone()
     pnl = shares * (bid - fill_price) - fee - float(taker_fee(shares, bid, CRYPTO_TAKER_FEE_RATE))
-    with connection:
-        connection.execute("""
-            UPDATE copy_book_positions SET settled_at = ?, win = ?, pnl = ?, close_reason = ?
-            WHERE rowid = ? AND settled_at IS NULL
-        """, (now.isoformat(), int(pnl > 0), pnl, reason, rowid))
+    connection.execute("""
+        UPDATE copy_book_positions SET settled_at = ?, win = ?, pnl = ?, close_reason = ?
+        WHERE rowid = ? AND settled_at IS NULL
+    """, (now.isoformat(), int(pnl > 0), pnl, reason, rowid))
 
 
 def review_open_copies(
@@ -295,19 +294,23 @@ def review_open_copies(
     except DATA_ERRORS as exc:
         errors.append({"wallet_name": wallet_name, "error": str(exc)})
         holdings = {}
-    for rowid, token_id in open_copies:
+    bids: dict[str, tuple[float, datetime]] = {}
+    for token_id in dict.fromkeys(token_id for _, token_id in open_copies):
         try:
             bid = best_bid(fetch_book(token_id))
         except DATA_ERRORS as exc:
             errors.append({"wallet_name": wallet_name, "token_id": token_id, "error": str(exc)})
             continue
-        if bid is None:
-            continue
-        read_at = now or _utc_now()
-        save_last_bids(connection, {token_id: bid}, read_at.isoformat())
-        # An empty or failed holdings read is not proof the wallet sold, so it closes nothing.
-        if holdings and not holdings.get(token_id):
-            close_copy(connection, rowid, bid, read_at, "wallet_left")
+        if bid is not None:
+            bids[token_id] = bid, now or _utc_now()
+    # Saved together, so the learning rule never decides on half of a wallet's new bids.
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        save_last_bids(connection, {token_id: (bid, read_at.isoformat()) for token_id, (bid, read_at) in bids.items()})
+        for rowid, token_id in open_copies:
+            # An empty or failed holdings read is not proof the wallet sold, so it closes nothing.
+            if token_id in bids and holdings and not holdings.get(token_id):
+                close_copy(connection, rowid, *bids[token_id], "wallet_left")
 
 
 def copy_wallet_trades(
@@ -399,7 +402,7 @@ def copy_wallet_trades(
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
 
-        their_price = wallet_price(trade)
+        their_price = read_price(trade.get("price"))
         if their_price is None:
             record_skip(connection, now or _utc_now(), wallet_name, "bad_price")
             mark_seen(connection, wallet_name, tx_hash, token_id)
@@ -436,19 +439,25 @@ def copy_wallet_trades(
 
         their_timestamp = int(trade["timestamp"])
         with connection:
-            connection.execute("""
-                INSERT OR IGNORE INTO copy_book_positions (
-                    wallet_name, wallet, tx_hash, token_id, condition_id, title, outcome,
-                    their_price, their_timestamp, fill_price, fee, shares, opened_at, delay_seconds,
-                    event_slug
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                wallet_name, address, tx_hash, token_id, str(trade.get("condition_id", "")),
-                str(trade.get("title", "")), str(trade.get("outcome", "")),
-                their_price, their_timestamp, fill_price, fill.fee_cost, SHARES,
-                fill_time.isoformat(), float(fill_time.timestamp() - their_timestamp),
-                event_slug,
-            ))
+            connection.execute("BEGIN IMMEDIATE")
+            # The hourly rule can cut the wallet while the order book is being read.
+            learning_cut = learning_rule.stored_cut(connection, f"copy:{wallet_name}")
+            if not learning_cut:
+                connection.execute("""
+                    INSERT OR IGNORE INTO copy_book_positions (
+                        wallet_name, wallet, tx_hash, token_id, condition_id, title, outcome,
+                        their_price, their_timestamp, fill_price, fee, shares, opened_at, delay_seconds,
+                        event_slug
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    wallet_name, address, tx_hash, token_id, str(trade.get("condition_id", "")),
+                    str(trade.get("title", "")), str(trade.get("outcome", "")),
+                    their_price, their_timestamp, fill_price, fill.fee_cost, SHARES,
+                    fill_time.isoformat(), float(fill_time.timestamp() - their_timestamp),
+                    event_slug,
+                ))
+        if learning_cut:
+            record_skip(connection, fill_time, wallet_name, "learning_cut")
         mark_seen(connection, wallet_name, tx_hash, token_id)
 
 

@@ -267,6 +267,7 @@ def test_report_includes_both_trend_books_with_separate_pnl(tmp_path):
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             ("trend_vote", "BTC-USD", 1125.0, 0.0, 100.0, 0.0, 1125.0, NOW.isoformat()),
         )
+        conn.commit()
         groups = collect_all_groups(conn)
         by_name = {group.name: group for group in groups}
         assert by_name["trend40"].pnl == -50.0
@@ -297,6 +298,7 @@ def test_report_keeps_last_mark_for_paused_probe_book(tmp_path):
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             ("probe_x10", "BTC-USD", 925.0, 0.0, 100.0, 0.0, 925.0, last_mark),
         )
+        conn.commit()
         groups = collect_all_groups(conn)
         report = format_report(conn, groups=groups, recorded_at=NOW.isoformat(), current_time=NOW)
         row = next(line for line in report.splitlines() if line.startswith("| probe_x10 |"))
@@ -319,6 +321,7 @@ def test_account_book_has_own_row_and_leaves_total_unchanged(tmp_path):
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 ("acct500", f"{coin}-USD", 65.0, 0.0, 100.0, 0.0, 65.0, NOW.isoformat()),
             )
+        conn.commit()
         groups = collect_all_groups(conn)
         account = next(g for g in groups if g.name == "acct500")
         assert account.starting_cash == 500.0
@@ -723,6 +726,7 @@ def add_open_copy_position(conn, token, fill_price, shares, fee):
         "('w1', '0x1', ?, ?, 'c1', 'T', 'Yes', ?, 100, ?, ?, ?, ?, 2.0, NULL, NULL, NULL)",
         (token, token, fill_price, fill_price, fee, shares, NOW.isoformat()),
     )
+    conn.commit()
 
 
 def books_with_bids(bids):
@@ -793,6 +797,43 @@ def test_read_only_page_uses_the_stored_bids(tmp_path):
 
     assert copy.value == pytest.approx(90.0)
 
+
+def test_book_of_another_token_is_ignored(tmp_path):
+    with connect(tmp_path / "other_token.db") as conn:
+        setup_test_database(conn)
+        add_open_copy_position(conn, "open1", 0.5, 200, 0.0)
+        both_books = books_with_bids({"open1": 0.45, "other": 0.9})
+        groups = collect_all_groups(conn, lambda token_ids: both_books([*token_ids, "other"]))
+        stored = [row[0] for row in conn.execute("SELECT token_id FROM copy_book_last_bids")]
+
+    assert next(g for g in groups if g.name == "copy_book").value == pytest.approx(90.0)
+    assert stored == ["open1"]
+
+
+def test_copy_closed_while_the_totals_are_read_is_counted_once(tmp_path):
+    path = tmp_path / "closing.db"
+    with connect(path) as conn:
+        setup_test_database(conn)
+        conn.execute("PRAGMA journal_mode = WAL")  # lets the copy book write while the report reads
+        add_open_copy_position(conn, "closing", 0.5, 200, 0.0)  # cost 100
+        copy_book = connect(path)
+
+        def close_after_settled_totals(statement):
+            if "MAX(opened_at)" in statement and "copy_book_positions" in statement:
+                with copy_book:
+                    copy_book.execute("UPDATE copy_book_positions SET settled_at = ?, pnl = -10 "
+                                      "WHERE token_id = 'closing'", (NOW.isoformat(),))
+
+        conn.set_trace_callback(close_after_settled_totals)
+        copy = next(g for g in collect_all_groups(conn, books_with_bids({"closing": 0.45}))
+                    if g.name == "copy_book")
+        conn.set_trace_callback(None)
+        closed = copy_book.execute("SELECT COUNT(*) FROM copy_book_positions WHERE pnl = -10").fetchone()[0]
+        copy_book.close()
+
+    assert closed == 1
+    assert (copy.settled_count, copy.open_count) == (1, 1)
+    assert copy.pnl == pytest.approx(-5.0 - 10.0)
 
 
 def test_copy_account_has_own_row_outside_the_total(tmp_path):

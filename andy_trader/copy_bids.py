@@ -5,9 +5,15 @@ from math import inf
 import sqlite3
 
 
-def valid_price(price: float) -> bool:
-    """True for a price between 0 and 1. NaN and infinity fail the comparison."""
-    return 0 < price <= 1
+def read_price(value: object) -> float | None:
+    """The price as a number, or None when it is not a number above 0 and at most 1."""
+    if isinstance(value, bool):  # float(True) is 1.0, which looks like a real price.
+        return None
+    try:
+        price = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return price if 0 < price <= 1 else None
 
 
 def best_bid(book: dict) -> float | None:
@@ -16,16 +22,16 @@ def best_bid(book: dict) -> float | None:
     One damaged level rejects the whole book, because the levels left could be far below the real bid.
     """
     try:
-        levels = [(float(level["price"]), float(level["size"])) for level in book.get("bids") or []]
-    except (AttributeError, KeyError, TypeError, ValueError):
+        levels = [(read_price(level["price"]), float(level["size"])) for level in book.get("bids") or []]
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         return None
-    if not all(valid_price(price) and 0 < size < inf for price, size in levels):
+    if any(price is None or not 0 < size < inf for price, size in levels):
         return None
     return max((price for price, _ in levels), default=None)
 
 
-def save_last_bids(connection: sqlite3.Connection, bids: dict[str, float], read_at: str) -> None:
-    """Store each token's bid unless a newer one is already stored."""
+def save_last_bids(connection: sqlite3.Connection, bids: dict[str, tuple[float, str]]) -> None:
+    """Store each token's (bid, read time) unless a newer one is already stored. The caller commits."""
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS copy_book_last_bids (
@@ -41,9 +47,8 @@ def save_last_bids(connection: sqlite3.Connection, bids: dict[str, float], read_
         ON CONFLICT(token_id) DO UPDATE SET bid = excluded.bid, read_at = excluded.read_at
         WHERE excluded.read_at >= copy_book_last_bids.read_at
         """,
-        [(token_id, bid, read_at) for token_id, bid in bids.items()],
+        [(token_id, bid, read_at) for token_id, (bid, read_at) in bids.items()],
     )
-    connection.commit()
 
 
 def load_last_bids(connection: sqlite3.Connection) -> dict[str, tuple[float, str]]:
@@ -53,4 +58,4 @@ def load_last_bids(connection: sqlite3.Connection) -> dict[str, tuple[float, str
     ).fetchone() is None:
         return {}
     rows = connection.execute("SELECT token_id, bid, read_at FROM copy_book_last_bids").fetchall()
-    return {row[0]: (float(row[1]), row[2]) for row in rows if valid_price(row[1])}
+    return {row[0]: (float(row[1]), row[2]) for row in rows if read_price(row[1]) is not None}

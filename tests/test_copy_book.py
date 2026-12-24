@@ -1066,7 +1066,9 @@ def test_fill_more_than_five_cents_above_wallet_price_is_skipped(db, network, pr
     }
 
 
-@pytest.mark.parametrize("price", ["missing", None, 0, "abc", float("nan"), 1.5])
+@pytest.mark.parametrize("price", [
+    "missing", None, 0, "abc", float("nan"), 1.5, True, pytest.param(10**400, id="too_large"),
+])
 def test_trade_with_a_bad_wallet_price_does_not_stop_the_others(db, network, price):
     address = copy.WALLETS["dromedaryy"]
     network["activity"][address] = [make_trade(tx="tx_start", ts=1000)]
@@ -1158,6 +1160,83 @@ def test_incomplete_holdings_pages_close_nothing(db, network, pages):
     assert [error["wallet_name"] for error in errors] == ["dromedaryy"]
 
 
+@pytest.mark.parametrize("damaged", [
+    holding(None, 10.0), holding("", 10.0), holding(7, 10.0),
+    holding("tok_b", None), holding("tok_b", float("nan")), holding("tok_b", -1.0), holding("tok_b", True),
+])
+def test_one_damaged_holding_closes_nothing(db, network, damaged):
+    insert_open(db, "dromedaryy", "tok_held")
+    network["books"]["tok_held"] = bid_book(0.40)
+    network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_other", 10.0), damaged]
+
+    errors = copy.run_once(db, now=NOW)
+
+    row, = positions(db)
+    assert row["settled_at"] is None
+    assert [error["wallet_name"] for error in errors] == ["dromedaryy"]
+
+
+def test_bids_and_closes_of_a_wallet_are_saved_together(db, network, monkeypatch):
+    for token in ("tok_1", "tok_2"):
+        insert_open(db, "dromedaryy", token)
+        network["books"][token] = bid_book(0.40)
+    network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_other", 10.0)]
+    original_http = copy._http_json
+
+    def http_outside_transaction(url, timeout):
+        assert not db.in_transaction
+        assert load_last_bids(db) == {}
+        return original_http(url, timeout)
+
+    def failing_close(*args):
+        raise RuntimeError("stopped halfway")
+
+    monkeypatch.setattr(copy, "_http_json", http_outside_transaction)
+    with monkeypatch.context() as broken:
+        broken.setattr(copy, "close_copy", failing_close)
+        with pytest.raises(RuntimeError):
+            copy.run_once(db, now=NOW)
+    assert load_last_bids(db) == {}
+
+    assert copy.run_once(db, now=NOW) == []
+    assert set(load_last_bids(db)) == {"tok_1", "tok_2"}
+    assert all(row["settled_at"] for row in positions(db))
+
+
+def test_cut_saved_during_the_book_read_stops_the_copy(db, network, monkeypatch):
+    address = copy.WALLETS["dromedaryy"]
+    network["activity"][address] = [make_trade(tx="tx_start", ts=1000)]
+    copy.run_once(db, now=NOW)
+    network["activity"][address] = [make_trade(tx="tx_new", asset="tok_new", ts=1200)]
+    original_http = copy._http_json
+
+    def cut_during_book_read(url, timeout):
+        if url.startswith(copy.CLOB_BOOK_URL):
+            with db:
+                learning_rule._journal(db, "copy:dromedaryy", NOW, "cut", 30, -4.0, -4.0)
+        return original_http(url, timeout)
+
+    monkeypatch.setattr(copy, "_http_json", cut_during_book_read)
+    assert copy.run_once(db, now=NOW) == []
+
+    assert positions(db) == []
+    assert dict(db.execute("SELECT reason, count FROM copy_book_skips")) == {"learning_cut": 1}
+    assert [row["tx_hash"] for row in db.execute("SELECT tx_hash FROM copy_book_seen")] == ["tx_new"]
+
+
+def test_order_book_of_another_token_is_not_used(db, network):
+    insert_open(db, "dromedaryy", "tok_left")
+    network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_other", 10.0)]
+    network["books"]["tok_left"] = {"asset_id": "tok_other", **bid_book(0.40)}
+
+    errors = copy.run_once(db, now=NOW)
+
+    row, = positions(db)
+    assert row["settled_at"] is None
+    assert load_last_bids(db) == {}
+    assert [error["token_id"] for error in errors] == ["tok_left"]
+
+
 def test_every_holdings_page_is_read_before_closing(db, network):
     for token in ("tok_first", "tok_last", "tok_left"):
         insert_open(db, "dromedaryy", token)
@@ -1176,6 +1255,7 @@ def test_every_holdings_page_is_read_before_closing(db, network):
     {"price": "NaN", "size": "100"},
     {"price": "Infinity", "size": "100"},
     {"price": None, "size": "100"},
+    {"price": True, "size": "100"},
     {"price": "0.40"},
     "not a level",
 ])
@@ -1197,12 +1277,12 @@ def test_damaged_bids_are_not_stored_and_close_nothing(db, network, level):
 
 
 def test_newest_bid_read_wins(db):
-    save_last_bids(db, {"tok": 0.60}, NOW.isoformat())
-    save_last_bids(db, {"tok": 0.40}, (NOW - timedelta(seconds=1)).isoformat())
+    save_last_bids(db, {"tok": (0.60, NOW.isoformat())})
+    save_last_bids(db, {"tok": (0.40, (NOW - timedelta(seconds=1)).isoformat())})
     assert load_last_bids(db) == {"tok": (0.60, NOW.isoformat())}
 
     later = (NOW + timedelta(microseconds=1)).isoformat()
-    save_last_bids(db, {"tok": 0.50}, later)
+    save_last_bids(db, {"tok": (0.50, later)})
     assert load_last_bids(db) == {"tok": (0.50, later)}
 
 
@@ -1219,7 +1299,8 @@ def test_copy_without_a_readable_bid_is_closed_on_a_later_pass(db, network, monk
     insert_open(db, "dromedaryy", "tok_left")
     # An older stored bid must not be used to close.
     earlier = (NOW - timedelta(minutes=30)).isoformat()
-    save_last_bids(db, {"tok_left": 0.90}, earlier)
+    save_last_bids(db, {"tok_left": (0.90, earlier)})
+    db.commit()
     network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_other", 10.0)]
     network["books"]["tok_left"] = {"bids": [], "asks": []}
     original_http = copy._http_json
