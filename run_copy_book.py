@@ -25,7 +25,7 @@ def journal(event: str, **details: object) -> None:
 def acquire_lock() -> str | None:
     token = uuid.uuid4().hex
     try:
-        if time.time() - LOCK_PATH.stat().st_mtime < 180:
+        if time.time() - LOCK_PATH.stat().st_mtime < 600:  # the task itself is stopped after 10 minutes
             return None
         LOCK_PATH.unlink()
     except FileNotFoundError:
