@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from andy_trader import fx_orders, mt5_collector, mt5_demo_sender
-from andy_trader.store import connect
+from andy_trader.store import Candle, connect, record_observations
 
 
 pytestmark = pytest.mark.usefixtures("mt5_processes")
@@ -59,6 +59,18 @@ def make_spec(symbol: str = "EURUSD", **overrides) -> SimpleNamespace:
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+def write_mt5_config(tmp_path: Path) -> Path:
+    path = tmp_path / "mt5.json"
+    path.write_text(json.dumps({
+        "venue": "mt5_demo",
+        "server_utc_offset_hours": 2,
+        "symbol_map": {"EUR-USD": "EURUSD"},
+        "intervals": ["1h"],
+        "history_days": 5,
+    }), encoding="utf-8")
+    return path
 
 
 class FakeMT5:
@@ -262,6 +274,33 @@ def add_intent(
     return dict(zip(cols, row.fetchone()))
 
 
+def add_held_position(connection, fake, cfg, slot: str, ticket: int = 7001) -> dict:
+    """Record a filled open with a live broker position and return a close intent for it."""
+    opened = add_intent(connection, slot=slot, created_at=NOW - timedelta(hours=1))
+    filled_at = (NOW - timedelta(hours=1)).isoformat()
+    with connection:
+        connection.execute(
+            """
+            INSERT INTO fx_demo_orders (intent_id, status, created_at, updated_at, symbol, volume)
+            VALUES (?, 'filled', ?, ?, 'EURUSD', 0.1)
+            """,
+            (opened["id"], filled_at, filled_at),
+        )
+        connection.execute(
+            """
+            INSERT INTO fx_demo_fills (
+                intent_id, order_ticket, deal_ticket, position_ticket, symbol, side, action,
+                volume, requested_price, fill_price, slippage_bps, retcode, comment, filled_at
+            ) VALUES (?, ?, ?, ?, 'EURUSD', 'long', 'open', 0.1, 1.1, 1.1, 0.0, 10009, ?, ?)
+            """,
+            (opened["id"], ticket, ticket + 1, ticket, f"fxi{opened['id']}", filled_at),
+        )
+    fake._positions.append(SimpleNamespace(
+        ticket=ticket, symbol="EURUSD", magic=cfg["magic"], comment=f"fxi{opened['id']}", volume=0.10,
+    ))
+    return add_intent(connection, slot=slot, action="close", stop_price=None, target_price=None)
+
+
 def test_closed_terminal_leaves_approved_intent_unsent(db, tmp_path, monkeypatch, mt5_processes):
     cfg = make_config(tmp_path)
     add_intent(db)
@@ -270,7 +309,7 @@ def test_closed_terminal_leaves_approved_intent_unsent(db, tmp_path, monkeypatch
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
     with pytest.raises(RuntimeError, match="MT5 is closed"):
-        mt5_demo_sender.run_once(db, cfg, NOW)
+        mt5_demo_sender.run_once(db, cfg, NOW, 0)
 
     assert not any(name == "initialize" for name, _ in fake.calls)
     assert fake.sent_requests == []
@@ -301,7 +340,10 @@ def test_rule1_non_demo_or_missing_account_at_startup_blocks_and_exits_nonzero(
     fake = FakeMT5(account=account)
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
-    code = mt5_demo_sender.main(["--config", str(cfg_path), "--db", str(db_path), "--now", NOW.isoformat()])
+    code = mt5_demo_sender.main([
+        "--config", str(cfg_path), "--mt5-config", str(write_mt5_config(tmp_path)),
+        "--db", str(db_path), "--now", NOW.isoformat(),
+    ])
     assert code != 0
     assert "demo" in capsys.readouterr().err.lower()
     assert fake.sent_requests == []
@@ -332,7 +374,7 @@ def test_rule1_account_flips_to_real_between_two_intents(db, tmp_path, monkeypat
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
     with pytest.raises(mt5_demo_sender.DemoAccountError):
-        mt5_demo_sender.run_once(db, cfg, NOW)
+        mt5_demo_sender.run_once(db, cfg, NOW, 0)
 
     assert len(fake.sent_requests) == 1
     assert fake.sent_requests[0]["comment"] == f"fxi{first['id']}"
@@ -351,7 +393,7 @@ def test_rule2_kill_switch_blocks_and_is_never_deleted(db, tmp_path, monkeypatch
     fake = FakeMT5()
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
-    counts = mt5_demo_sender.run_once(db, cfg, NOW)
+    counts = mt5_demo_sender.run_once(db, cfg, NOW, 0)
     assert counts == {"filled": 0, "failed": 0, "rejected_at_send": 0, "blocked": 1}
     assert fake.sent_requests == []
     assert kill_path.exists()
@@ -379,7 +421,7 @@ def test_rule3_equity_start_ny_rollover_and_exact_daily_loss_cap(db, tmp_path, m
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
     # First run on 2026-02-10 records equity_start = 10000.0.
-    mt5_demo_sender.run_once(db, cfg, before_rollover - timedelta(hours=1))
+    mt5_demo_sender.run_once(db, cfg, before_rollover - timedelta(hours=1), 0)
     assert [tuple(r) for r in db.execute("SELECT day, equity FROM fx_demo_equity_start").fetchall()] == [
         ("2026-02-10", 10_000.0)
     ]
@@ -387,7 +429,7 @@ def test_rule3_equity_start_ny_rollover_and_exact_daily_loss_cap(db, tmp_path, m
     # One unit under cap: loss = 10000 - 9751 = 249 < 250 -> order IS sent, equity_start unchanged.
     fake._account.equity = 9_751.0
     under = add_intent(db, slot="s1|EUR-USD", created_at=before_rollover)
-    counts_under = mt5_demo_sender.run_once(db, cfg, before_rollover)
+    counts_under = mt5_demo_sender.run_once(db, cfg, before_rollover, 0)
     assert counts_under["filled"] == 1
     assert len(fake.sent_requests) == 1
     assert not kill_path.exists()
@@ -396,7 +438,7 @@ def test_rule3_equity_start_ny_rollover_and_exact_daily_loss_cap(db, tmp_path, m
     # Exactly at cap: loss = 10000 - 9750 = 250 >= 250 -> trips, creates kill switch, sends nothing.
     fake._account.equity = 9_750.0
     at_cap = add_intent(db, slot="s2|EUR-USD", created_at=before_rollover)
-    counts_cap = mt5_demo_sender.run_once(db, cfg, before_rollover)
+    counts_cap = mt5_demo_sender.run_once(db, cfg, before_rollover, 0)
     assert counts_cap["blocked"] == 1
     assert len(fake.sent_requests) == 1
     assert kill_path.exists()
@@ -406,7 +448,7 @@ def test_rule3_equity_start_ny_rollover_and_exact_daily_loss_cap(db, tmp_path, m
 
     # A subsequent run never deletes the kill switch even after NY rollover.
     after_intent = add_intent(db, slot="s3|EUR-USD", created_at=after_rollover)
-    counts_still_killed = mt5_demo_sender.run_once(db, cfg, after_rollover)
+    counts_still_killed = mt5_demo_sender.run_once(db, cfg, after_rollover, 0)
     assert counts_still_killed["blocked"] == 1
     assert kill_path.exists()
 
@@ -482,7 +524,7 @@ def test_rule4_authorization_expiry_ordering_and_source_grep(db, tmp_path, monke
     )
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
-    counts = mt5_demo_sender.run_once(db, cfg, NOW)
+    counts = mt5_demo_sender.run_once(db, cfg, NOW, 0)
     assert counts == {"filled": 3, "failed": 0, "rejected_at_send": 0, "blocked": 0}
     # Close goes first, then opens oldest-first.
     assert [req["comment"] for req in fake.sent_requests] == [
@@ -522,7 +564,7 @@ def test_rule6_volume_rounding_caps_and_unmapped_symbol(db, tmp_path, monkeypatc
     over_sym_max = add_intent(db, slot="s6|EUR-USD", lots=0.45)
 
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
-    counts = mt5_demo_sender.run_once(db, cfg, NOW)
+    counts = mt5_demo_sender.run_once(db, cfg, NOW, 0)
     assert counts == {"filled": 2, "failed": 0, "rejected_at_send": 4, "blocked": 0}
     assert [(req["comment"], req["volume"]) for req in fake.sent_requests] == [
         (f"fxi{rounded['id']}", 0.03),
@@ -689,14 +731,14 @@ def test_send_one_fill_slippage_non_done_exception_and_order_check_failure(db, t
     assert "rejected by broker" in rej_row[2]
     assert db.execute("SELECT 1 FROM fx_demo_fills WHERE intent_id = ?", (reject_intent["id"],)).fetchone() is None
 
-    # 4. Exception from order_send records failed (never leaves sending behind).
+    # 4. Exception from order_send: the order may have filled, so it stays sending for reconcile.
     exc_intent = add_intent(db, slot="exc|EUR-USD")
     fake_exc = FakeMT5(send_exc=RuntimeError("ipc disconnect"))
-    assert mt5_demo_sender.send_one(db, fake_exc, exc_intent, cfg, NOW) == "failed"
+    assert mt5_demo_sender.send_one(db, fake_exc, exc_intent, cfg, NOW) == "sending"
     exc_row = db.execute(
         "SELECT status, note FROM fx_demo_orders WHERE intent_id = ?", (exc_intent["id"],)
     ).fetchone()
-    assert exc_row[0] == "failed"
+    assert exc_row[0] == "sending"
     assert "ipc disconnect" in exc_row[1]
 
     # 5. order_check failure records rejected_at_send and never calls order_send.
@@ -720,8 +762,8 @@ def test_idempotence_and_crash_reconciliation(db, tmp_path, monkeypatch):
     fake = FakeMT5()
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
-    first = mt5_demo_sender.run_once(db, cfg, NOW)
-    second = mt5_demo_sender.run_once(db, cfg, NOW + timedelta(seconds=5))
+    first = mt5_demo_sender.run_once(db, cfg, NOW, 0)
+    second = mt5_demo_sender.run_once(db, cfg, NOW + timedelta(seconds=5), 0)
     assert first == {"filled": 1, "failed": 0, "rejected_at_send": 0, "blocked": 0}
     assert second == {"filled": 0, "failed": 0, "rejected_at_send": 0, "blocked": 0}
     assert len(fake.sent_requests) == 1
@@ -772,7 +814,7 @@ def test_idempotence_and_crash_reconciliation(db, tmp_path, monkeypatch):
     )
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_rec)
 
-    rec_counts = mt5_demo_sender.run_once(db, cfg, NOW)
+    rec_counts = mt5_demo_sender.run_once(db, cfg, NOW, 0)
     assert rec_counts == {"filled": 2, "failed": 1, "rejected_at_send": 0, "blocked": 0}
     assert fake_rec.sent_requests == []
 
@@ -799,7 +841,7 @@ def test_shutdown_always_called_including_on_exception_and_init_failure(db, tmp_
     fake_init_fail = FakeMT5(init_ok=False)
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_init_fail)
     with pytest.raises(RuntimeError, match="initialize failed"):
-        mt5_demo_sender.run_once(db, cfg, NOW)
+        mt5_demo_sender.run_once(db, cfg, NOW, 0)
     assert fake_init_fail.shutdown_called == 1
 
     # Create an old sending row so reconcile triggers positions_get -> raises.
@@ -818,7 +860,7 @@ def test_shutdown_always_called_including_on_exception_and_init_failure(db, tmp_
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
     with pytest.raises(RuntimeError, match="terminal crashed"):
-        mt5_demo_sender.run_once(db, cfg, NOW)
+        mt5_demo_sender.run_once(db, cfg, NOW, 0)
     assert fake.shutdown_called == 1
 
 
@@ -873,7 +915,7 @@ def test_never_invents_fill_price_or_volume_in_send_or_reconcile(db, tmp_path):
             )
         ],
     )
-    rec_counts = mt5_demo_sender.reconcile(db, fake_bad_rec, cfg, NOW)
+    rec_counts = mt5_demo_sender.reconcile(db, fake_bad_rec, cfg, NOW, 0)
     assert rec_counts == {"filled": 0, "failed": 2}
     for intent_item in (bad_deal, bad_pos):
         status = db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (intent_item["id"],)).fetchone()[0]
@@ -962,7 +1004,7 @@ def test_cli_exits_nonzero_on_bad_config_and_prints_counts_and_fills_on_success(
     bad_cfg = tmp_path / "bad.json"
     bad_cfg.write_text(json.dumps({"venue": "mt5_demo"}), encoding="utf-8")
     proc = subprocess.run(
-        [sys.executable, "-m", "andy_trader.mt5_demo_sender", "--config", str(bad_cfg)],
+        [sys.executable, "-m", "andy_trader.mt5_demo_sender", "--config", str(bad_cfg), "--mt5-config", "missing.json"],
         capture_output=True,
         text=True,
         check=False,
@@ -992,7 +1034,10 @@ def test_cli_exits_nonzero_on_bad_config_and_prints_counts_and_fills_on_success(
     )
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
 
-    code = mt5_demo_sender.main(["--config", str(cfg_path), "--db", str(db_path), "--now", NOW.isoformat()])
+    code = mt5_demo_sender.main([
+        "--config", str(cfg_path), "--mt5-config", str(write_mt5_config(tmp_path)),
+        "--db", str(db_path), "--now", NOW.isoformat(),
+    ])
     assert code == 0
     out = capsys.readouterr().out.strip().splitlines()
     assert out[:4] == ["filled: 1", "failed: 0", "rejected_at_send: 0", "blocked: 0"]
@@ -1002,3 +1047,127 @@ def test_cli_exits_nonzero_on_bad_config_and_prints_counts_and_fills_on_success(
     assert "0.03" in out[4]
     assert "1.10011" in out[4]
     assert "1.00 bps" in out[4]
+
+
+def test_kill_switch_and_loss_cap_block_new_trades_but_never_a_close(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, daily_loss_cap=250.0)
+    fake = FakeMT5()
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    mt5_demo_sender.run_once(db, cfg, NOW - timedelta(hours=1), 0)
+
+    close = add_held_position(db, fake, cfg, "held|EUR-USD")
+    new_open = add_intent(db, slot="new|EUR-USD")
+    fake._account.equity = 9_700.0
+    counts = mt5_demo_sender.run_once(db, cfg, NOW, 0)
+
+    assert counts == {"filled": 1, "failed": 0, "rejected_at_send": 0, "blocked": 1}
+    assert [(req["comment"], req["position"]) for req in fake.sent_requests] == [(f"fxi{close['id']}", 7001)]
+    assert Path(cfg["kill_switch_path"]).exists()
+    statuses = dict(db.execute("SELECT intent_id, status FROM fx_demo_orders").fetchall())
+    assert statuses[close["id"]] == "filled"
+    assert statuses[new_open["id"]] == "blocked"
+
+
+def test_loss_cap_is_checked_on_a_run_with_nothing_to_send(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, daily_loss_cap=250.0)
+    fake = FakeMT5()
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    mt5_demo_sender.run_once(db, cfg, NOW - timedelta(hours=1), 0)
+
+    fake._account.equity = 9_700.0
+    mt5_demo_sender.run_once(db, cfg, NOW, 0)
+
+    text = Path(cfg["kill_switch_path"]).read_text(encoding="utf-8")
+    assert text.startswith(f"{NOW.isoformat()} daily loss cap tripped")
+    assert fake.sent_requests == []
+
+
+def test_weekend_gap_loss_counts_against_the_new_day(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, daily_loss_cap=250.0)
+    fake = FakeMT5()
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    friday = datetime(2026, 2, 13, 21, 0, tzinfo=UTC)  # 16:00 New York, last run before the close
+    reopen = datetime(2026, 2, 15, 22, 10, tzinfo=UTC)  # 17:10 New York, trading day 2026-02-16
+    mt5_demo_sender.run_once(db, cfg, friday, 0)
+
+    fake._account.equity = 9_700.0  # gapped down over the weekend
+    new_open = add_intent(db, created_at=reopen)
+    counts = mt5_demo_sender.run_once(db, cfg, reopen, 0)
+
+    start = db.execute("SELECT equity FROM fx_demo_equity_start WHERE day = '2026-02-16'").fetchone()[0]
+    assert start == 10_000.0
+    assert counts["blocked"] == 1 and fake.sent_requests == []
+    assert Path(cfg["kill_switch_path"]).exists()
+    assert db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (new_open["id"],)).fetchone()[0] == "blocked"
+
+
+def test_lost_broker_reply_stays_sending_and_is_reconciled_without_resend(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, reconcile_after_seconds=600)
+    fake = FakeMT5(send_result=None)
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    intent = add_intent(db)
+
+    counts = mt5_demo_sender.run_once(db, cfg, NOW, 2)
+    assert counts == {"filled": 0, "failed": 0, "rejected_at_send": 0, "blocked": 0}
+    assert db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (intent["id"],)).fetchone()[0] == "sending"
+
+    # The order did fill at the broker; its deal carries the order comment.
+    fake._deals = [SimpleNamespace(
+        ticket=8101, order=7101, position_id=7101, symbol="EURUSD", volume=0.10, price=1.10011,
+        comment=f"fxi{intent['id']}",
+    )]
+    later = NOW + timedelta(hours=1)
+    counts = mt5_demo_sender.run_once(db, cfg, later, 2)
+
+    assert counts["filled"] == 1
+    assert len(fake.sent_requests) == 1
+    windows = [args[0] for name, args in fake.calls if name == "history_deals_get" and args[0]]
+    server_now = later + timedelta(hours=2)
+    assert windows == [(server_now - timedelta(days=1), server_now)]
+    fill = db.execute("SELECT position_ticket, fill_price FROM fx_demo_fills WHERE intent_id = ?", (intent["id"],)).fetchone()
+    assert tuple(fill) == (7101, 1.10011)
+
+
+def test_wide_spread_refuses_a_new_trade_but_not_a_close(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    usual = [
+        Candle("EUR-USD", "mt5_demo", "1h", f"2026-02-09T{hour:02d}:00:00+00:00",
+               1.1, 1.1, 1.1, 1.1, 1.0, spread_bps=1.0)
+        for hour in range(10)
+    ]
+    record_observations(db, usual, observed_at=NOW.isoformat())
+    # Live spread 1.10020 - 1.09980 is about 3.6 bps, more than 3 x the usual 1 bps.
+    fake = FakeMT5(ticks={"EURUSD": SimpleNamespace(bid=1.09980, ask=1.10020)})
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    close = add_held_position(db, fake, cfg, "held|EUR-USD")
+    new_open = add_intent(db, slot="new|EUR-USD")
+
+    counts = mt5_demo_sender.run_once(db, cfg, NOW, 0)
+
+    assert counts == {"filled": 1, "failed": 0, "rejected_at_send": 1, "blocked": 0}
+    assert [req["comment"] for req in fake.sent_requests] == [f"fxi{close['id']}"]
+    status, note = db.execute("SELECT status, note FROM fx_demo_orders WHERE intent_id = ?", (new_open["id"],)).fetchone()
+    assert status == "rejected_at_send"
+    assert "spread too wide" in note
+
+
+def test_non_demo_account_refuses_both_opens_and_closes(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    fake = FakeMT5(account=SimpleNamespace(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_REAL, equity=10_000.0))
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    close = add_held_position(db, fake, cfg, "held|EUR-USD")
+    new_open = add_intent(db, slot="new|EUR-USD")
+
+    with pytest.raises(mt5_demo_sender.DemoAccountError):
+        mt5_demo_sender.run_once(db, cfg, NOW, 0)
+    # A close handed straight to send_one is refused too.
+    later = NOW + timedelta(seconds=1)
+    late_close = add_intent(
+        db, slot="held|EUR-USD", action="close", stop_price=None, target_price=None, created_at=later,
+    )
+    with pytest.raises(mt5_demo_sender.DemoAccountError):
+        mt5_demo_sender.send_one(db, fake, late_close, cfg, later)
+
+    assert fake.sent_requests == []
+    statuses = dict(db.execute("SELECT intent_id, status FROM fx_demo_orders").fetchall())
+    assert [statuses[i["id"]] for i in (close, new_open, late_close)] == ["blocked"] * 3

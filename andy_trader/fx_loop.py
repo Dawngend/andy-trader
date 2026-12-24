@@ -191,11 +191,13 @@ def release_lock(path: Path | str) -> None:
     Path(path).unlink(missing_ok=True)
 
 
-def _step_collect(context: dict[str, object]) -> tuple[bool, str]:
+def _step_collect(context: dict[str, object]) -> str:
     connection = context["connection"]
+    config = context["config"]
     mt5_config = context["mt5_config"]
     now = context["now"]
     assert isinstance(connection, sqlite3.Connection)
+    assert isinstance(config, Mapping)
     assert isinstance(mt5_config, Mapping)
     assert isinstance(now, datetime)
 
@@ -212,15 +214,19 @@ def _step_collect(context: dict[str, object]) -> tuple[bool, str]:
     recorded = sum(int(row["recorded"]) for row in summary)
     skipped_closed = sum(int(row["skipped_closed"]) for row in summary)
     failed = sum(int(row["failed"]) for row in summary)
-    open_failures = [
-        f"{row['instrument']} {row['interval']}"
+    # Only traded pairs count. A failed pair later blocks its own new trades, never the whole run.
+    failed_pairs = sorted({
+        str(row["instrument"])
         for row in summary
         if int(row["failed"]) > 0
+        and row["instrument"] in config["instruments"]
         and market_calendar.is_open(get_instrument(str(row["instrument"])).calendar_id, now)
-    ]
-    if open_failures:
-        return False, f"recorded={recorded} failed={failed} open_failures={', '.join(open_failures)}"
-    return True, f"recorded={recorded} skipped_closed={skipped_closed} failed={failed}"
+    })
+    context["failed_pairs"] = failed_pairs
+    detail = f"recorded={recorded} skipped_closed={skipped_closed} failed={failed}"
+    if failed_pairs:
+        detail += f" new_trades_blocked={', '.join(failed_pairs)}"
+    return detail
 
 
 def _step_signals(context: dict[str, object]) -> str:
@@ -320,7 +326,7 @@ def _step_intents(context: dict[str, object]) -> str:
         )
         for book in config["books"]  # type: ignore[union-attr]
     )
-    counts = fx_orders.run_dry_run(connection, config, now)
+    counts = fx_orders.run_dry_run(connection, config, now, context["failed_pairs"])
     return f"created={created} would_send={counts['would_send']} rejected={counts['rejected']}"
 
 
@@ -331,7 +337,9 @@ def _step_sender(context: dict[str, object]) -> str:
     assert isinstance(connection, sqlite3.Connection)
     assert isinstance(config, Mapping)
     assert isinstance(now, datetime)
-    counts = mt5_demo_sender.run_once(connection, config, now)
+    mt5_config = context["mt5_config"]
+    assert isinstance(mt5_config, Mapping)
+    counts = mt5_demo_sender.run_once(connection, config, now, mt5_config["server_utc_offset_hours"])
     return (
         f"filled={counts['filled']} failed={counts['failed']} "
         f"rejected_at_send={counts['rejected_at_send']} blocked={counts['blocked']}"
@@ -408,6 +416,7 @@ def run_loop(
         "mt5_config": mt5_config,
         "now": now_dt,
         "eligible": [],
+        "failed_pairs": [],
     }
 
     results: list[StepResult] = []

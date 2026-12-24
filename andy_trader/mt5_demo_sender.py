@@ -11,6 +11,7 @@ import json
 from math import isfinite
 from pathlib import Path
 import sqlite3
+from statistics import median
 import sys
 from zoneinfo import ZoneInfo
 
@@ -33,11 +34,19 @@ _FORBIDDEN_CONFIG_KEYS = ("login", "password", "server")
 _SYMBOL_FILLING_FOK = 1
 _SYMBOL_FILLING_IOC = 2
 _FINAL_STATUSES = ("filled", "failed", "rejected_at_send", "blocked")
+_MAX_SPREAD_MULTIPLE = 3.0
 
 _TABLES = (
     """
     CREATE TABLE IF NOT EXISTS fx_demo_equity_start (
         day TEXT PRIMARY KEY,
+        equity REAL NOT NULL,
+        recorded_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS fx_demo_equity_last (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
         equity REAL NOT NULL,
         recorded_at TEXT NOT NULL
     )
@@ -191,14 +200,26 @@ def _require_demo_account(mt5):
 
 
 def _ensure_equity_start(connection: sqlite3.Connection, account, now_dt: datetime) -> float:
+    """Return the day's starting equity and save the current equity for the next run.
+
+    A new day starts from the equity saved by the previous run, so a weekend or
+    overnight gap loss counts against the new day's cap.
+    """
     equity = _field(account, "equity")
     if not _is_number(equity):
         raise DemoAccountError(f"MT5 account_info() has missing or invalid equity: {equity!r}")
     day = trading_day(now_dt)
+    now_iso = now_dt.isoformat()
     with connection:
+        last = connection.execute("SELECT equity FROM fx_demo_equity_last WHERE id = 1").fetchone()
+        start = float(last[0]) if last is not None else float(equity)
         connection.execute(
             "INSERT OR IGNORE INTO fx_demo_equity_start (day, equity, recorded_at) VALUES (?, ?, ?)",
-            (day, float(equity), now_dt.isoformat()),
+            (day, start, now_iso),
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO fx_demo_equity_last (id, equity, recorded_at) VALUES (1, ?, ?)",
+            (float(equity), now_iso),
         )
     row = connection.execute(
         "SELECT equity FROM fx_demo_equity_start WHERE day = ?", (day,)
@@ -365,6 +386,35 @@ def _tick_price(mt5, symbol: str, order_type: int) -> float:
     return float(price)
 
 
+def _usual_spread_bps(connection: sqlite3.Connection, instrument: str, venue: str) -> float | None:
+    """Median spread of the pair's stored hourly bars, or None when nothing is stored."""
+    if not _table_exists(connection, "crypto_observations"):
+        return None
+    rows = connection.execute(
+        """
+        SELECT spread_bps FROM crypto_observations
+        WHERE instrument = ? AND venue = ? AND interval = '1h' AND degraded = 0 AND spread_bps > 0
+        """,
+        (instrument, venue),
+    ).fetchall()
+    return median([row[0] for row in rows]) if rows else None
+
+
+def _check_spread(mt5, connection: sqlite3.Connection, instrument: str, symbol: str, venue: str) -> None:
+    usual = _usual_spread_bps(connection, instrument, venue)
+    if usual is None:
+        return
+    tick = mt5.symbol_info_tick(symbol)
+    bid, ask = _field(tick, "bid"), _field(tick, "ask")
+    if not (_is_positive(bid) and _is_positive(ask)):
+        raise RejectAtSendError(f"missing tick for {symbol}")
+    live = (float(ask) - float(bid)) / ((float(ask) + float(bid)) / 2) * 10_000
+    if live > _MAX_SPREAD_MULTIPLE * usual:
+        raise RejectAtSendError(
+            f"spread too wide: live {live:.2f} bps > {_MAX_SPREAD_MULTIPLE:g} x usual {usual:.2f} bps"
+        )
+
+
 def build_request(
     mt5,
     intent: Mapping,
@@ -393,6 +443,7 @@ def build_request(
     }
 
     if action == "open":
+        _check_spread(mt5, connection, intent["instrument"], symbol, str(config["venue"]))
         order_type = mt5.ORDER_TYPE_BUY if side == "long" else mt5.ORDER_TYPE_SELL
         request = {
             **base,
@@ -446,11 +497,12 @@ def _intent_is_authorized(connection: sqlite3.Connection, intent: Mapping, now_d
 def _check_kill_switch_and_loss_cap(
     connection: sqlite3.Connection, account, config: Mapping, now_dt: datetime,
 ) -> str | None:
+    """Return why new trades are blocked, tripping the kill switch when the daily loss cap is hit."""
+    equity_start = _ensure_equity_start(connection, account, now_dt)
     kill_path = Path(config["kill_switch_path"])
     if kill_path.exists():
         return f"kill switch active: {kill_path}"
 
-    equity_start = _ensure_equity_start(connection, account, now_dt)
     current_equity = float(_field(account, "equity"))
     loss = Decimal(str(equity_start)) - Decimal(str(current_equity))
     cap = Decimal(str(float(config["daily_loss_cap"])))
@@ -536,6 +588,16 @@ def _resolve_fill_details(
     return fill_price, volume, (order_id, deal_id, pos_id)
 
 
+def _keep_sending(connection: sqlite3.Connection, intent_id: int, now_iso: str, note: str) -> str:
+    # The order may have filled even though no reply came back. Reconcile matches it later; never resend.
+    with connection:
+        connection.execute(
+            "UPDATE fx_demo_orders SET updated_at = ?, note = ? WHERE intent_id = ? AND status = 'sending'",
+            (now_iso, note, intent_id),
+        )
+    return "sending"
+
+
 def _execute_order_send(
     connection: sqlite3.Connection, mt5, intent: Mapping, request: Mapping, symbol: str, now_iso: str,
 ) -> str:
@@ -543,14 +605,10 @@ def _execute_order_send(
     try:
         result = mt5.order_send(request)
     except Exception as exc:
-        with connection:
-            return _finalize_sending_row(connection, intent_id, "failed", now_iso, note=f"order_send exception: {exc}")
+        return _keep_sending(connection, intent_id, now_iso, f"order_send exception, reply lost: {exc}")
 
     if result is None:
-        with connection:
-            return _finalize_sending_row(
-                connection, intent_id, "failed", now_iso, note=f"order_send returned None: {mt5.last_error()}",
-            )
+        return _keep_sending(connection, intent_id, now_iso, f"order_send returned None: {mt5.last_error()}")
 
     retcode, comment = _field(result, "retcode"), _field(result, "comment")
     if retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_DONE_PARTIAL):
@@ -606,10 +664,13 @@ def send_one(
         _insert_order_row(connection, intent_id, "blocked", now_iso, note=str(exc))
         raise
 
-    block_reason = _check_kill_switch_and_loss_cap(connection, account, config, now_dt)
-    if block_reason is not None:
-        _insert_order_row(connection, intent_id, "blocked", now_iso, note=block_reason)
-        return "blocked"
+    is_open = intent["action"] == "open"
+    # Closes always go through: the kill switch and the loss cap only stop new trades.
+    if is_open:
+        block_reason = _check_kill_switch_and_loss_cap(connection, account, config, now_dt)
+        if block_reason is not None:
+            _insert_order_row(connection, intent_id, "blocked", now_iso, note=block_reason)
+            return "blocked"
 
     symbol, request, prep_status, prep_note = _prepare_request(connection, mt5, intent, config)
     if request is None:
@@ -630,7 +691,7 @@ def send_one(
         raise
 
     kill_path = Path(config["kill_switch_path"])
-    if kill_path.exists():
+    if is_open and kill_path.exists():
         with connection:
             return _finalize_sending_row(
                 connection, intent_id, "blocked", now_iso, note=f"kill switch active: {kill_path}",
@@ -679,6 +740,7 @@ def reconcile(
     mt5,
     config: Mapping,
     now: datetime | str,
+    server_utc_offset_hours: float,
 ) -> dict[str, int]:
     now_dt = _as_utc(now)
     now_iso = now_dt.isoformat()
@@ -698,7 +760,9 @@ def reconcile(
     if not stale:
         return counts
 
-    deals = mt5.history_deals_get(now_dt - timedelta(days=1), now_dt) or ()
+    # Deal times are broker server time, so the search window is shifted by the server offset.
+    server_now = now_dt + timedelta(hours=float(server_utc_offset_hours))
+    deals = mt5.history_deals_get(server_now - timedelta(days=1), server_now) or ()
     positions = mt5.positions_get() or ()
 
     for intent_id, row_symbol in stale:
@@ -771,7 +835,9 @@ def _qualifying_intents(connection: sqlite3.Connection, now_dt: datetime) -> lis
     return intents
 
 
-def _run_once_validated(connection: sqlite3.Connection, config: Mapping, now: datetime | str) -> dict[str, int]:
+def _run_once_validated(
+    connection: sqlite3.Connection, config: Mapping, now: datetime | str, server_utc_offset_hours: float,
+) -> dict[str, int]:
     now_dt = _as_utc(now)
     now_iso = now_dt.isoformat()
     with connection:
@@ -787,11 +853,12 @@ def _run_once_validated(connection: sqlite3.Connection, config: Mapping, now: da
                 _insert_order_row(connection, int(pending["id"]), "blocked", now_iso, note=str(exc))
             raise
 
-        reconciled = reconcile(connection, mt5, config, now_dt)
+        reconciled = reconcile(connection, mt5, config, now_dt, server_utc_offset_hours)
         counts["filled"] += reconciled["filled"]
         counts["failed"] += reconciled["failed"]
 
-        _ensure_equity_start(connection, account, now_dt)
+        # Checked every run, so the cap trips even when there is nothing to send.
+        _check_kill_switch_and_loss_cap(connection, account, config, now_dt)
 
         for intent in _qualifying_intents(connection, now_dt):
             status = send_one(connection, mt5, intent, config, now_dt)
@@ -801,14 +868,17 @@ def _run_once_validated(connection: sqlite3.Connection, config: Mapping, now: da
     return counts
 
 
-def run_once(connection: sqlite3.Connection, config: Mapping, now: datetime | str) -> dict[str, int]:
+def run_once(
+    connection: sqlite3.Connection, config: Mapping, now: datetime | str, server_utc_offset_hours: float,
+) -> dict[str, int]:
     validate_config(config)
-    return _run_once_validated(connection, config, now)
+    return _run_once_validated(connection, config, now, server_utc_offset_hours)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--mt5-config", type=Path, required=True)
     parser.add_argument("--db", type=Path)
     parser.add_argument("--now", metavar="ISO")
     args = parser.parse_args(argv)
@@ -822,6 +892,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = json.loads(args.config.read_text(encoding="utf-8"))
         validate_config(config)
+        mt5_config = mt5_collector.load_config(args.mt5_config)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"Invalid config: {exc}", file=sys.stderr)
         return 1
@@ -833,7 +904,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             connection.execute("SELECT COALESCE(MAX(id), 0) FROM fx_demo_fills").fetchone()[0]
         )
         try:
-            counts = _run_once_validated(connection, config, now)
+            counts = _run_once_validated(connection, config, now, mt5_config["server_utc_offset_hours"])
         except (ImportError, RuntimeError) as exc:
             print(f"mt5_demo_sender failed: {exc}", file=sys.stderr)
             return 1
