@@ -301,6 +301,68 @@ def test_close_real_lots_before_reversal_or_flat(db, config, broker, next_slope)
         assert [row["action"] for row in intents(db)] == ["open", "close"]
 
 
+@pytest.mark.parametrize("action", ["hold", "flat", "skip", "close"])
+def test_new_decision_expires_unsent_learner_open_but_leaves_book_intent(db, config, broker, action):
+    seed(db)
+    run(db, config)
+    old, = intents(db)
+    book_id = db.execute("""
+        INSERT INTO fx_order_intents
+            (source, book_id, slot, action, instrument, label, side, lots, leverage,
+             reference_price, created_at, expires_at)
+        SELECT 'fx_book', 'flat_x10', slot, action, instrument, label, side, lots, leverage,
+               reference_price, created_at, expires_at
+        FROM fx_order_intents WHERE id = ?
+    """, (old["id"],)).lastrowid
+    book = intents(db)[1]
+    db.execute("""
+        INSERT INTO fx_order_decisions (intent_id, checked_at, decision, reasons)
+        VALUES (?, ?, 'would_send', '')
+    """, (old["id"], NOW.isoformat()))
+
+    if action in ("hold", "close"):
+        broker.positions = (position(old),)
+    if action in ("flat", "close"):
+        seed(db, slope=0 if action == "flat" else -0.0002)
+    elif action == "skip":
+        db.execute("UPDATE crypto_observations SET degraded = 1 WHERE interval = '1h'")
+
+    later = NOW + timedelta(minutes=1)
+    run(db, config, later)
+    assert decision(db)["action"] == action
+    expired, unchanged_book, *new = intents(db)
+    assert expired["id"] == old["id"]
+    assert [intent["action"] for intent in new] == (["close"] if action == "close" else [])
+    assert unchanged_book["id"] == book_id and unchanged_book == book
+    assert datetime.fromisoformat(expired["expires_at"]) < later < datetime.fromisoformat(book["expires_at"])
+    assert mt5_demo_sender.send_one(db, broker, dict(expired), config, later) is None
+    assert db.execute("SELECT 1 FROM fx_demo_orders").fetchone() is None
+
+
+@pytest.mark.parametrize("status", ["sending", "blocked"])
+def test_demo_order_preserves_intent_and_only_sending_blocks_new_open(db, config, broker, status):
+    seed(db)
+    run(db, config)
+    old, = intents(db)
+    db.execute("""
+        INSERT INTO fx_demo_orders (intent_id, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?)
+    """, (old["id"], status, NOW.isoformat(), NOW.isoformat()))
+    order = db.execute("SELECT * FROM fx_demo_orders").fetchone()
+
+    run(db, config, NOW + timedelta(minutes=1))
+    unchanged, *new = intents(db)
+    assert unchanged == old
+    assert db.execute("SELECT * FROM fx_demo_orders").fetchone() == order
+    if status == "sending":
+        assert not new
+        assert decision(db)["action"] == "skip"
+        assert decision(db)["reason"] == "previous open order is awaiting confirmation"
+    else:
+        fresh, = new
+        assert (fresh["action"], fresh["instrument"]) == ("open", EUR)
+
+
 def test_positions_unavailable_is_not_an_empty_account(db, config, broker):
     seed(db)
     broker.positions = None

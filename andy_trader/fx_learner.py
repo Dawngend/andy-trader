@@ -304,6 +304,14 @@ def _intent(connection, config, now, leverage, instrument, label, action, direct
           stop, target, reference, now.isoformat(), expires.isoformat()))
 
 
+def _has_sending_open(connection, instrument):
+    return connection.execute("""
+        SELECT 1 FROM fx_demo_orders o JOIN fx_order_intents i ON i.id = o.intent_id
+        WHERE i.instrument = ? AND i.action = 'open' AND o.status = 'sending'
+        LIMIT 1
+    """, (instrument,)).fetchone() is not None
+
+
 def _plan(connection, config, now, account, instrument, pick, positions, blocked, units):
     leverage = min(_field(account, "leverage"), config["max_leverage"])
     if len(positions) > 1:
@@ -319,6 +327,8 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
         raise _Skip("unmapped position with demo magic on symbol")
     if not pick.target:
         return "flat", "nonpositive best score" if pick.score <= 0 else "strategy target is flat"
+    if _has_sending_open(connection, instrument):
+        raise _Skip("previous open order is awaiting confirmation")
 
     proposed = dict(units)
     proposed[instrument] = units[instrument] + pick.target
@@ -331,7 +341,19 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
     return "open", "positive score and no learner position"
 
 
+def _expire_superseded_intents(connection, now, instrument, action):
+    # Expiry is inclusive, so an older intent must expire before this decision.
+    expired_at = (now - timedelta(microseconds=1)).isoformat()
+    connection.execute("""
+        UPDATE fx_order_intents SET expires_at = ?
+        WHERE source = 'fx_learner' AND instrument = ? AND expires_at > ?
+          AND NOT (created_at = ? AND action = ?)
+          AND NOT EXISTS (SELECT 1 FROM fx_demo_orders WHERE intent_id = fx_order_intents.id)
+    """, (expired_at, instrument, expired_at, now.isoformat(), action))
+
+
 def _log(connection, now, instrument, pick, action, reason):
+    _expire_superseded_intents(connection, now, instrument, action)
     connection.execute("""
         INSERT INTO fx_learner_decisions (decided_at, instrument, label, score, trade_count, target, action, reason)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
