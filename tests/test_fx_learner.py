@@ -34,8 +34,11 @@ class DemoTerminal:
         self.history = {}
         self.shutdowns = 0
 
-    def initialize(self):
+    def initialize(self, *, timeout):
         return True
+
+    def terminal_info(self):
+        return SimpleNamespace(connected=True)
 
     def shutdown(self):
         self.shutdowns += 1
@@ -54,7 +57,7 @@ class DemoTerminal:
 
 
 @pytest.fixture
-def broker(monkeypatch):
+def broker(monkeypatch, mt5_processes):
     terminal = DemoTerminal()
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: terminal)
     monkeypatch.setenv("FX_PRICE_VENUE", VENUE)

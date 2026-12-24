@@ -17,6 +17,9 @@ from andy_trader import (
 from andy_trader.store import Candle, connect, record_observations
 
 
+pytestmark = pytest.mark.usefixtures("mt5_processes")
+
+
 # Wednesday midday UTC (forex market open).
 OPEN_NOW = datetime(2026, 6, 3, 12, 0, tzinfo=UTC)
 # Saturday midday UTC (forex market closed).
@@ -64,9 +67,12 @@ class FakeMT5:
         self.shutdown_calls = 0
         self.order_send_calls = 0
 
-    def initialize(self) -> bool:
+    def initialize(self, *, timeout: int) -> bool:
         self.initialized += 1
         return True
+
+    def terminal_info(self):
+        return SimpleNamespace(connected=True)
 
     def shutdown(self) -> None:
         self.shutdown_calls += 1
@@ -366,10 +372,51 @@ def test_non_demo_account_at_learner_stops_before_intents_and_sender(tmp_path, m
     assert real_account.shutdown_calls == 1
 
 
+@pytest.mark.parametrize(
+    ("running", "reason"),
+    [(False, "MT5 is closed"), (True, "MT5 did not connect within 60 seconds")],
+)
+def test_unavailable_terminal_skips_price_dependent_steps(
+    tmp_path, monkeypatch, capsys, mt5_processes, running, reason,
+):
+    cfg = _sample_config(tmp_path)
+    cfg["learner"] = _learner_config()
+    cfg_path, mt5_path, db_path, _, _ = _write_configs_and_db(tmp_path, cfg)
+    if not running:
+        mt5_processes.stdout = b"INFO: No tasks are running which match the specified criteria."
+    fake = FakeMT5()
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    monkeypatch.setattr(fake, "terminal_info", lambda: SimpleNamespace(connected=False))
+    waits = []
+    monkeypatch.setattr(mt5_collector, "time", SimpleNamespace(
+        monotonic=lambda: sum(waits), sleep=waits.append,
+    ))
+
+    rc = fx_loop.main([
+        "--config", str(cfg_path), "--mt5-config", str(mt5_path),
+        "--db", str(db_path), "--now", OPEN_NOW.isoformat(),
+        "--lock-stale-seconds", "3600",
+    ])
+
+    assert rc == 0
+    assert fake.initialized == fake.shutdown_calls == int(running)
+    assert sum(waits) == (60 if running else 0)
+    assert fake.order_send_calls == 0
+    assert f"collect: skipped ({reason})" in capsys.readouterr().out
+    with closing(connect(db_path)) as conn:
+        rows = conn.execute("SELECT step, ok, detail FROM fx_loop_runs ORDER BY id").fetchall()
+        assert not conn.execute("SELECT 1 FROM crypto_observations").fetchall()
+    assert [step for step, _, _ in rows] == list(fx_loop.STEP_ORDER)
+    assert [step for step, ok, _ in rows if ok] == ["signals", "volatility", "gate"]
+    assert all(detail == f"skipped: {reason}" for _, ok, detail in rows if not ok)
+
+
 def test_collect_open_market_failure_skips_sender_without_calling_run_once(tmp_path, monkeypatch):
     _, _, db_path, cfg, mt5_cfg = _write_configs_and_db(tmp_path)
     fake_mt5 = FakeMT5(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_DEMO, rates_by_tf={})
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_mt5)
+    waits = []
+    monkeypatch.setattr(mt5_collector.time, "sleep", waits.append)
 
     sender_calls = []
     monkeypatch.setattr(mt5_demo_sender, "run_once", lambda *a, **k: sender_calls.append(True))
@@ -382,11 +429,17 @@ def test_collect_open_market_failure_skips_sender_without_calling_run_once(tmp_p
 
     with closing(connect(db_path)) as conn:
         results = fx_loop.run_loop(conn, cfg, mt5_cfg, OPEN_NOW, steps=steps)
+        degraded = conn.execute(
+            "SELECT instrument, interval FROM crypto_observations WHERE degraded = 1 ORDER BY interval"
+        ).fetchall()
 
     assert fake_mt5.shutdown_calls == 1
+    assert 0 < sum(waits) < 90
+    assert [tuple(row) for row in degraded] == [("EUR-USD", "1d"), ("EUR-USD", "1h")]
     assert order == ["signals", "volatility", "gate", "book", "intents"]
     assert sender_calls == []
     assert results[0].step == "collect" and results[0].ok is False and results[0].fatal is False
+    assert "failed=2" in results[0].detail
     assert results[-1].step == "sender" and results[-1].ok is False
     assert results[-1].detail == "skipped: collect"
 

@@ -310,7 +310,7 @@ def test_backfill_rejects_unconfigured_intervals(tmp_path):
             )
 
 
-def test_cli_backfill_year_validation_and_run(tmp_path, monkeypatch, capsys):
+def test_cli_backfill_year_validation_and_run(tmp_path, monkeypatch, capsys, mt5_processes):
     now = datetime(2026, 1, 12, 12, 0, tzinfo=UTC)
     config = make_config(symbol_map={"EUR-USD": "EURUSD"}, intervals=["1d"])
     config_path = write_config(tmp_path, config)
@@ -380,7 +380,7 @@ def test_cli_backfill_year_validation_and_run(tmp_path, monkeypatch, capsys):
     assert "first bar 2005-01-03" in out
 
 
-def test_cli_backfill_non_demo_stops_before_reading(tmp_path, monkeypatch, capsys):
+def test_cli_backfill_non_demo_stops_before_reading(tmp_path, monkeypatch, capsys, mt5_processes):
     now = datetime(2026, 1, 12, 12, 0, tzinfo=UTC)
     config = make_config(symbol_map={"EUR-USD": "EURUSD"}, intervals=["1d"])
     config_path = write_config(tmp_path, config)

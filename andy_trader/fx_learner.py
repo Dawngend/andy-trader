@@ -262,9 +262,7 @@ def _record_finished(connection, mt5, config, open_tickets, offset):
 
 def _demo_snapshot(connection, config, offset):
     mt5 = mt5_collector._mt5()
-    try:
-        if not mt5.initialize():
-            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+    with mt5_collector.ready_terminal(mt5):
         account = mt5_demo_sender._require_demo_account(mt5)
         positions = mt5.positions_get()
         if positions is None:
@@ -273,8 +271,6 @@ def _demo_snapshot(connection, config, offset):
         with connection:
             _record_finished(connection, mt5, config, {_field(p, "ticket") for p in positions}, offset)
         return account, held, blocked
-    finally:
-        mt5.shutdown()
 
 
 def _order_size(connection, instrument, pick, equity, config):

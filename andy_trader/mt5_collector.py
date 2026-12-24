@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 import json
 from math import isfinite
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import time
 
 from andy_trader.instruments import get_instrument
@@ -30,6 +32,9 @@ _REQUIRED_CONFIG_KEYS = (
     "history_days",
 )
 _ALLOWED_INTERVALS = ("1h", "1d")
+_CONNECT_TIMEOUT_SECONDS = 60
+_RATE_RETRIES_PER_PAIR = 3
+_RATE_RETRIES_PER_RUN = 75
 _SPEC_FIELDS = (
     "digits",
     "point",
@@ -55,11 +60,54 @@ _SPEC_FIELDS = (
 )
 
 
+class TerminalUnavailable(RuntimeError):
+    """MT5 is closed or not connected."""
+
+
 def _mt5():
     """Import MetaTrader5 lazily so tests and non-Windows machines do not require it."""
     import MetaTrader5
 
     return MetaTrader5
+
+
+def _terminal_running() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        processes = subprocess.run(
+            ["tasklist.exe", "/FI", "IMAGENAME eq terminal64.exe", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            check=True,
+            timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TerminalUnavailable(f"Could not check whether MT5 is running: {exc}") from exc
+    return any(line.lower().startswith(b'"terminal64.exe",') for line in processes.stdout.splitlines())
+
+
+@contextmanager
+def ready_terminal(mt5):
+    """Attach to an already-running MT5 terminal and wait for its broker connection."""
+    if not _terminal_running():
+        raise TerminalUnavailable("MT5 is closed")
+
+    deadline = time.monotonic() + _CONNECT_TIMEOUT_SECONDS
+    try:
+        if not mt5.initialize(timeout=_CONNECT_TIMEOUT_SECONDS * 1000):
+            raise TerminalUnavailable(f"MT5 initialize failed: {mt5.last_error()}")
+        while True:
+            terminal = mt5.terminal_info()
+            if terminal is not None and terminal.connected:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TerminalUnavailable(f"MT5 did not connect within {_CONNECT_TIMEOUT_SECONDS} seconds")
+            time.sleep(min(1, remaining))
+        yield
+    finally:
+        mt5.shutdown()
 
 
 def _as_utc(moment: datetime) -> datetime:
@@ -397,6 +445,8 @@ def collect(
     mt5,
     config: Mapping[str, object],
     now: datetime,
+    *,
+    sleeper: Callable[[float], None] | None = None,
 ) -> list[dict[str, object]]:
     """Collect specs and bid/ask candles for all configured instruments and intervals.
 
@@ -414,6 +464,9 @@ def collect(
     end = now_utc + timedelta(hours=offset_hours)
     start = end - timedelta(days=history_days)
 
+    if sleeper is None:
+        sleeper = time.sleep
+    retries_left = _RATE_RETRIES_PER_RUN
     summary: list[dict[str, object]] = []
     for instrument_name, symbol in symbol_map.items():  # type: ignore[union-attr]
         calendar_id, point = _prepare_symbol(
@@ -425,8 +478,16 @@ def collect(
             skipped_closed = 0
             failed = 0
             rates = mt5.copy_rates_range(symbol, timeframes[interval], start, end)
-            if rates is None or len(rates) == 0:
-                if is_open(calendar_id, now_utc):
+            missing = rates is None or len(rates) == 0
+            if missing and is_open(calendar_id, now_utc):
+                for _ in range(min(_RATE_RETRIES_PER_PAIR, retries_left)):
+                    sleeper(1)
+                    retries_left -= 1
+                    rates = mt5.copy_rates_range(symbol, timeframes[interval], start, end)
+                    missing = rates is None or len(rates) == 0
+                    if not missing:
+                        break
+                if missing:
                     _record_degraded_candle(
                         connection,
                         mt5,
@@ -438,7 +499,7 @@ def collect(
                         now_utc,
                     )
                     failed = 1
-            else:
+            if not missing:
                 candles, skipped_closed = rates_to_candles(
                     rates,
                     instrument_name,
@@ -628,77 +689,75 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("MetaTrader5 package is not installed; install it with: pip install MetaTrader5")
         return 1
 
-    if not mt5.initialize():
-        print(f"MT5 initialize failed: {mt5.last_error()}")
+    try:
+        with ready_terminal(mt5):
+            try:
+                account_login, server = check_demo(mt5)
+            except RuntimeError as exc:
+                print(str(exc))
+                return 1
+
+            symbol_map = config["symbol_map"]
+            first_instrument, first_symbol = next(iter(symbol_map.items()))  # type: ignore[union-attr]
+            first_calendar = get_instrument(first_instrument).calendar_id
+            mt5.symbol_select(first_symbol, True)
+            try:
+                observed_offset = check_server_offset(
+                    mt5,
+                    first_symbol,
+                    float(config["server_utc_offset_hours"]),  # type: ignore[arg-type]
+                    now,
+                    first_calendar,
+                )
+            except ValueError as exc:
+                print(str(exc))
+                return 1
+
+            print(f"mt5 demo account {account_login} on {server}")
+            if observed_offset is None:
+                print(f"server offset check skipped for {first_symbol} (market closed or tick missing)")
+            else:
+                configured_offset = float(config["server_utc_offset_hours"])  # type: ignore[arg-type]
+                print(
+                    f"server offset ok: configured {configured_offset:g}h, "
+                    f"observed {observed_offset:g}h"
+                )
+
+            with closing(connect(args.db or default_database_path())) as connection:
+                if backfill_from is not None:
+                    summary = backfill(
+                        connection,
+                        mt5,
+                        config,
+                        now,
+                        start_year=backfill_from,
+                        intervals=backfill_intervals,
+                        sleeper=time.sleep,
+                    )
+                else:
+                    summary = collect(connection, mt5, config, now)
+    except TerminalUnavailable as exc:
+        print(str(exc))
         return 1
 
-    try:
-        try:
-            account_login, server = check_demo(mt5)
-        except RuntimeError as exc:
-            print(str(exc))
-            return 1
-
-        symbol_map = config["symbol_map"]
-        first_instrument, first_symbol = next(iter(symbol_map.items()))  # type: ignore[union-attr]
-        first_calendar = get_instrument(first_instrument).calendar_id
-        mt5.symbol_select(first_symbol, True)
-        try:
-            observed_offset = check_server_offset(
-                mt5,
-                first_symbol,
-                float(config["server_utc_offset_hours"]),  # type: ignore[arg-type]
-                now,
-                first_calendar,
-            )
-        except ValueError as exc:
-            print(str(exc))
-            return 1
-
-        print(f"mt5 demo account {account_login} on {server}")
-        if observed_offset is None:
-            print(f"server offset check skipped for {first_symbol} (market closed or tick missing)")
-        else:
-            configured_offset = float(config["server_utc_offset_hours"])  # type: ignore[arg-type]
+    venue = config["venue"]
+    for row in summary:
+        if backfill_from is not None:
+            first_bar = row["first_bar_date"] or "none"
             print(
-                f"server offset ok: configured {configured_offset:g}h, "
-                f"observed {observed_offset:g}h"
+                f"{venue} {row['instrument']} {row['interval']} ({row['year_range']}): "
+                f"{row['recorded']} recorded, "
+                f"{row['skipped_closed']} skipped closed, "
+                f"{row['failed']} failed, "
+                f"first bar {first_bar}"
             )
-
-        with closing(connect(args.db or default_database_path())) as connection:
-            if backfill_from is not None:
-                summary = backfill(
-                    connection,
-                    mt5,
-                    config,
-                    now,
-                    start_year=backfill_from,
-                    intervals=backfill_intervals,
-                    sleeper=time.sleep,
-                )
-            else:
-                summary = collect(connection, mt5, config, now)
-
-        venue = config["venue"]
-        for row in summary:
-            if backfill_from is not None:
-                first_bar = row["first_bar_date"] or "none"
-                print(
-                    f"{venue} {row['instrument']} {row['interval']} ({row['year_range']}): "
-                    f"{row['recorded']} recorded, "
-                    f"{row['skipped_closed']} skipped closed, "
-                    f"{row['failed']} failed, "
-                    f"first bar {first_bar}"
-                )
-            else:
-                print(
-                    f"{venue} {row['instrument']} {row['interval']}: "
-                    f"{row['recorded']} recorded, "
-                    f"{row['skipped_closed']} skipped closed, "
-                    f"{row['failed']} failed"
-                )
-    finally:
-        mt5.shutdown()
+        else:
+            print(
+                f"{venue} {row['instrument']} {row['interval']}: "
+                f"{row['recorded']} recorded, "
+                f"{row['skipped_closed']} skipped closed, "
+                f"{row['failed']} failed"
+            )
 
     # Closed-market runs are silent (failed == 0) and exit 0, matching collect_forex.py.
     return 0 if any(row["failed"] == 0 for row in summary) else 1

@@ -34,6 +34,7 @@ from andy_trader.store import connect
 
 STEP_ORDER = ("collect", "signals", "volatility", "gate", "book", "learner", "intents", "sender")
 _SENDER_REQUIRED_STEPS = ("collect", "signals", "gate", "book", "intents")
+_COLLECT_DEPENDENT_STEPS = ("book", "learner", "intents", "sender")
 _LIFECYCLE_HORIZONS = ("5d", "20d")
 
 _TABLE_SQL = """
@@ -199,9 +200,7 @@ def _step_collect(context: dict[str, object]) -> tuple[bool, str]:
     assert isinstance(now, datetime)
 
     mt5 = mt5_collector._mt5()
-    try:
-        if not mt5.initialize():
-            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
+    with mt5_collector.ready_terminal(mt5):
         try:
             mt5_collector.check_demo(mt5)
         except mt5_demo_sender.DemoAccountError:
@@ -209,8 +208,6 @@ def _step_collect(context: dict[str, object]) -> tuple[bool, str]:
         except RuntimeError as exc:
             raise mt5_demo_sender.DemoAccountError(str(exc)) from exc
         summary = mt5_collector.collect(connection, mt5, mt5_config, now)
-    finally:
-        mt5.shutdown()
 
     recorded = sum(int(row["recorded"]) for row in summary)
     skipped_closed = sum(int(row["skipped_closed"]) for row in summary)
@@ -415,8 +412,13 @@ def run_loop(
 
     results: list[StepResult] = []
     step_ok: dict[str, bool] = {}
+    collect_skip: str | None = None
 
     for name in STEP_ORDER:
+        if collect_skip is not None and name in _COLLECT_DEPENDENT_STEPS:
+            results.append(_record_step(connection, run_id, name, False, collect_skip, now_iso, now_iso))
+            continue
+
         if name == "sender":
             failed_prereqs = [req for req in _SENDER_REQUIRED_STEPS if not step_ok.get(req, False)]
             if failed_prereqs:
@@ -434,6 +436,11 @@ def run_loop(
                 ok, detail = True, "ok"
             else:
                 ok, detail = True, str(outcome)
+        except mt5_collector.TerminalUnavailable as exc:
+            ok = False
+            detail = f"skipped: {exc}"
+            if name == "collect":
+                collect_skip = detail
         except mt5_demo_sender.DemoAccountError as exc:
             ok = False
             detail = str(exc) or type(exc).__name__
@@ -507,8 +514,11 @@ def main(
         release_lock(lock_path)
 
     for result in results:
-        status = "ok" if result.ok else "FAILED"
-        print(f"{result.step}: {status} ({result.detail})")
+        if result.detail.startswith("skipped: "):
+            print(f"{result.step}: skipped ({result.detail.removeprefix('skipped: ')})")
+        else:
+            status = "ok" if result.ok else "FAILED"
+            print(f"{result.step}: {status} ({result.detail})")
     ok_count = sum(result.ok for result in results)
     print(f"fx_loop summary: {ok_count}/{len(results)} steps ok")
 
