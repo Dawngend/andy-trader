@@ -767,6 +767,18 @@ def test_unreadable_price_keeps_last_known_bid_and_is_counted(tmp_path):
     assert f"2 of 2 open not priced now: 1 at last known bid (oldest {read_at}), 1 at cost" in copy.note
     assert "book read failed: OSError" in copy.note
 
+def test_read_only_page_uses_the_stored_bids(tmp_path):
+    with connect(tmp_path / "page.db") as conn:
+        setup_test_database(conn)
+        add_open_copy_position(conn, "seen", 0.5, 200, 0.0)  # cost 100, worth 90
+        collect_all_groups(conn, books_with_bids({"seen": 0.45}))
+        conn.commit()
+        conn.execute("PRAGMA query_only = ON")
+        copy = next(g for g in collect_all_groups(conn, None) if g.name == "copy_book")
+
+    assert copy.value == pytest.approx(90.0)
+
+
 
 def test_copy_account_has_own_row_outside_the_total(tmp_path):
     with connect(tmp_path / "copy_account.db") as conn:
