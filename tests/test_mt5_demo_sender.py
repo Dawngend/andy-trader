@@ -12,6 +12,9 @@ from andy_trader import fx_orders, mt5_collector, mt5_demo_sender
 from andy_trader.store import connect
 
 
+pytestmark = pytest.mark.usefixtures("mt5_processes")
+
+
 NOW = datetime(2026, 2, 10, 14, 0, tzinfo=UTC)  # 09:00 America/New_York
 LABEL = "momentum(lookback=20)"
 NULL_LABEL = "seeded_random(seed=0)"
@@ -130,10 +133,12 @@ class FakeMT5:
         self.sent_requests: list[dict] = []
         self.shutdown_called = 0
 
-    def initialize(self, *args, **kwargs) -> bool:
-        assert not args and not kwargs
+    def initialize(self, *, timeout: int) -> bool:
         self.calls.append(("initialize", ()))
         return self.init_ok
+
+    def terminal_info(self):
+        return SimpleNamespace(connected=True)
 
     def shutdown(self) -> None:
         self.calls.append(("shutdown", ()))
@@ -255,6 +260,21 @@ def add_intent(
     )
     cols = [col[0] for col in row.description]
     return dict(zip(cols, row.fetchone()))
+
+
+def test_closed_terminal_leaves_approved_intent_unsent(db, tmp_path, monkeypatch, mt5_processes):
+    cfg = make_config(tmp_path)
+    add_intent(db)
+    mt5_processes.stdout = b'"terminal64.exe.bak","42","Console","1","123 K"'
+    fake = FakeMT5()
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+
+    with pytest.raises(RuntimeError, match="MT5 is closed"):
+        mt5_demo_sender.run_once(db, cfg, NOW)
+
+    assert not any(name == "initialize" for name, _ in fake.calls)
+    assert fake.sent_requests == []
+    assert db.execute("SELECT 1 FROM fx_demo_orders").fetchone() is None
 
 
 @pytest.mark.parametrize(

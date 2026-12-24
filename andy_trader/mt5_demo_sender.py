@@ -779,10 +779,7 @@ def _run_once_validated(connection: sqlite3.Connection, config: Mapping, now: da
 
     mt5 = mt5_collector._mt5()
     counts = {status: 0 for status in _FINAL_STATUSES}
-    try:
-        if not mt5.initialize():
-            raise RuntimeError(f"MT5 initialize failed: {mt5.last_error()}")
-
+    with mt5_collector.ready_terminal(mt5):
         try:
             account = _require_demo_account(mt5)
         except DemoAccountError as exc:
@@ -800,8 +797,6 @@ def _run_once_validated(connection: sqlite3.Connection, config: Mapping, now: da
             status = send_one(connection, mt5, intent, config, now_dt)
             if status in counts:
                 counts[status] += 1
-    finally:
-        mt5.shutdown()
 
     return counts
 

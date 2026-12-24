@@ -9,7 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from andy_trader import mt5_collector
+from andy_trader.instruments import list_instruments
 from andy_trader.store import Candle, connect, record_observations
+
+
+pytestmark = pytest.mark.usefixtures("mt5_processes")
 
 
 class StructuredRow:
@@ -103,10 +107,12 @@ class FakeMT5:
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.shutdown_called = 0
 
-    def initialize(self, *args, **kwargs) -> bool:
-        assert not args and not kwargs
+    def initialize(self, *, timeout: int) -> bool:
         self.calls.append(("initialize", ()))
         return self.init_ok
+
+    def terminal_info(self):
+        return SimpleNamespace(connected=True)
 
     def shutdown(self) -> None:
         self.calls.append(("shutdown", ()))
@@ -435,6 +441,43 @@ def test_closure_handling_for_h1_and_d1():
     assert sat_skipped == 1
 
 
+@pytest.mark.parametrize("empty", [None, []])
+def test_collect_retries_empty_rates_for_the_same_range(tmp_path, empty):
+    now = datetime(2026, 1, 12, 10, tzinfo=UTC)
+    config = make_config(symbol_map={"EUR-USD": "EURUSD"}, intervals=["1h"])
+    key = ("EURUSD", FakeMT5.TIMEFRAME_H1)
+    fake = FakeMT5(rates={key: empty})
+
+    def wait(seconds):
+        fake._rates[key] = [{
+            "time": server_epoch("2026-01-12T09:00:00+00:00", 2),
+            "open": 1.1, "high": 1.1, "low": 1.1, "close": 1.1, "tick_volume": 100,
+        }]
+
+    with closing(connect(tmp_path / "synced.db")) as connection:
+        summary = mt5_collector.collect(connection, fake, config, now, sleeper=wait)
+        rows = connection.execute("SELECT degraded, close FROM crypto_observations").fetchall()
+
+    ranges = [args for name, args in fake.calls if name == "copy_rates_range"]
+    assert len(ranges) == 2 and ranges[0] == ranges[1]
+    assert summary[0]["recorded"] == 1 and summary[0]["failed"] == 0
+    assert [tuple(row) for row in rows] == [(0, 1.1)]
+
+
+def test_collect_caps_added_wait_across_all_pairs(tmp_path):
+    now = datetime(2026, 1, 12, 10, tzinfo=UTC)
+    symbol_map = {inst.instrument: inst.instrument.replace("-", "") for inst in list_instruments()}
+    config = make_config(symbol_map=symbol_map)
+    waits = []
+    with closing(connect(tmp_path / "outage.db")) as connection:
+        summary = mt5_collector.collect(connection, FakeMT5(), config, now, sleeper=waits.append)
+
+    assert 0 < sum(waits) < 90
+    assert {(row["instrument"], row["interval"]) for row in summary if row["failed"] == 1} == {
+        (instrument, interval) for instrument in symbol_map for interval in config["intervals"]
+    }
+
+
 def test_outage_open_records_degraded_and_closed_is_silent(tmp_path, monkeypatch):
     config = make_config(symbol_map={"EUR-USD": "EURUSD"}, intervals=["1h"])
     fake = FakeMT5(
@@ -444,10 +487,12 @@ def test_outage_open_records_degraded_and_closed_is_silent(tmp_path, monkeypatch
     )
 
     open_now = datetime(2026, 1, 12, 10, 0, tzinfo=UTC)
+    waits = []
     with closing(connect(tmp_path / "open_outage.db")) as connection:
-        summary = mt5_collector.collect(connection, fake, config, open_now)
+        summary = mt5_collector.collect(connection, fake, config, open_now, sleeper=waits.append)
         rows = connection.execute("SELECT * FROM crypto_observations").fetchall()
 
+    assert waits
     assert summary == [{"instrument": "EUR-USD", "interval": "1h", "recorded": 0, "skipped_closed": 0, "failed": 1}]
     assert len(rows) == 1
     assert rows[0]["degraded"] == 1
@@ -458,6 +503,8 @@ def test_outage_open_records_degraded_and_closed_is_silent(tmp_path, monkeypatch
     closed_db = tmp_path / "closed_outage.db"
     config_path = write_config(tmp_path, config)
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    waits.clear()
+    monkeypatch.setattr(mt5_collector.time, "sleep", waits.append)
     assert mt5_collector.main(["--config", str(config_path), "--db", str(closed_db), "--now", closed_now.isoformat()]) == 0
     with closing(connect(closed_db)) as connection:
         summary = mt5_collector.collect(connection, fake, config, closed_now)
@@ -465,6 +512,7 @@ def test_outage_open_records_degraded_and_closed_is_silent(tmp_path, monkeypatch
 
     assert summary == [{"instrument": "EUR-USD", "interval": "1h", "recorded": 0, "skipped_closed": 0, "failed": 0}]
     assert rows == []
+    assert waits == []
 
 
 def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeypatch, capsys):
@@ -514,6 +562,15 @@ def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeyp
         rates=rates,
     )
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    terminal_states = iter([None, SimpleNamespace(connected=False), SimpleNamespace(connected=True)])
+    waits = []
+
+    def terminal_info():
+        assert not any(name == "account_info" for name, _ in fake.calls)
+        return next(terminal_states)
+
+    monkeypatch.setattr(fake, "terminal_info", terminal_info)
+    monkeypatch.setattr(mt5_collector.time, "sleep", waits.append)
 
     with closing(connect(db_path)) as connection:
         crypto = Candle("BTC-USD", "bybit", "1h", "2026-01-12T10:00:00+00:00", 90, 95, 89, 94, 50)
@@ -525,6 +582,7 @@ def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeyp
 
     # First run via CLI
     assert mt5_collector.main(["--config", str(config_path), "--db", str(db_path), "--now", now.isoformat()]) == 0
+    assert len(waits) == 2 and 0 < sum(waits) < 60
     out = capsys.readouterr().out
     assert "mt5_demo EUR-USD 1h: 2 recorded, 1 skipped closed, 0 failed" in out
     assert "mt5_demo XAU-USD 1d: 1 recorded, 1 skipped closed, 0 failed" in out
@@ -597,6 +655,7 @@ def test_cli_missing_package_initialize_failure_and_all_failed_exit(tmp_path, mo
         error=(-6, "Disconnected"),
     )
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: all_failed)
+    monkeypatch.setattr(mt5_collector.time, "sleep", lambda _: None)
     assert mt5_collector.main(["--config", str(config_path), "--db", str(db_path), "--now", now_iso]) != 0
     assert all_failed.shutdown_called == 1
 
