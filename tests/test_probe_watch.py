@@ -7,6 +7,7 @@ import time
 
 import pytest
 import run_probe_watch as watch
+import trade_watch
 from andy_trader import llm_agent
 from andy_trader.ablation import run_ablation
 from andy_trader.portfolio import execute_paper_trade, get_or_create_state
@@ -103,7 +104,7 @@ def test_batch_once_each_book_and_risk_without_new_batch(setup, monkeypatch):
         return original(*args, **kwargs)
     monkeypatch.setattr(watch, 'check_and_enforce', risk)
     watch.run_pass(setup, now=NOW + timedelta(minutes=1))
-    assert calls == ['probe', 'probe', 'probe_x10', 'probe_x10']
+    assert calls == ['probe', 'probe']
     assert setup.execute('SELECT count(*) FROM paper_trades').fetchone()[0] == 2
 
 
@@ -179,7 +180,10 @@ def test_journals_every_exit_kind(setup, reason):
     assert lines[0]['entry_cost'] > 0
 
 
-def test_risk_bracket_mark_order_all_books(setup, monkeypatch):
+def test_risk_bracket_mark_order_for_paused_positions(setup, monkeypatch):
+    monkeypatch.setattr(watch, 'PAUSED_BOOKS', {'probe', 'probe_x10'})
+    for book in ('probe', 'probe_x10'):
+        open_position(setup, book)
     events = []
     for name in ('check_and_enforce', 'check_bracket', 'mark_to_market'):
         original = getattr(watch, name)
@@ -187,9 +191,8 @@ def test_risk_bracket_mark_order_all_books(setup, monkeypatch):
             events.append(_name)
             return _original(*a, **k)
         monkeypatch.setattr(watch, name, track)
-    monkeypatch.delenv('LLM_MODEL')
     watch.run_pass(setup, now=NOW)
-    assert events == ['check_and_enforce', 'check_bracket', 'mark_to_market'] * 4
+    assert events == ['check_and_enforce', 'check_bracket', 'mark_to_market'] * 2
 
 
 def test_fetches_parallel_with_eight_second_timeout(setup, monkeypatch):
@@ -238,6 +241,55 @@ def test_paused_book_opens_nothing_new(setup, monkeypatch, book):
     assert get_or_create_state(setup, predictor=active_book, instrument='BTC-USD', now_iso=NOW.isoformat()).position_qty > 0
 
 
+def test_paused_flat_books_skip_equity_but_keep_observations(setup, monkeypatch, tmp_path):
+    monkeypatch.setattr(watch, 'PAUSED_BOOKS', {'probe', 'probe_x10'})
+    watch.run_pass(setup, now=NOW)
+    assert setup.execute('SELECT count(*) FROM paper_equity_curve').fetchone()[0] == 0
+
+    later = NOW + timedelta(minutes=10)
+    monkeypatch.setattr(watch, 'fetch_binance', lambda i, *a: [bar(i, age=-9)])
+    watch.run_pass(setup, now=later)
+    assert setup.execute('SELECT count(*) FROM paper_equity_curve').fetchone()[0] == 0
+    assert [tuple(row) for row in setup.execute(
+        'SELECT instrument, open_time FROM crypto_observations ORDER BY instrument, open_time'
+    )] == [
+        (instrument, (time - timedelta(minutes=1)).isoformat())
+        for instrument in watch.INSTRUMENTS for time in (NOW, later)
+    ]
+    health = trade_watch.run_pass(
+        db_path=tmp_path / 'test.db', state_path=tmp_path / 'state.json',
+        log_path=tmp_path / 'watch.jsonl', alert_path=tmp_path / 'alert.md', now=later,
+    )
+    assert health['problems'] == []
+
+
+def test_paused_open_position_still_marks(setup, monkeypatch):
+    monkeypatch.setattr(watch, 'PAUSED_BOOKS', {'probe', 'probe_x10'})
+    open_position(setup, 'probe_x10')
+    monkeypatch.setattr(watch, 'fetch_binance', lambda i, *a: [bar(i, price=101)])
+    watch.run_pass(setup, now=NOW)
+    state = get_or_create_state(setup, predictor='probe_x10', instrument='BTC-USD', now_iso=NOW.isoformat())
+    assert state.position_qty > 0
+    rows = setup.execute(
+        'SELECT predictor, instrument, equity, recorded_at FROM paper_equity_curve'
+    ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ('probe_x10', 'BTC-USD', pytest.approx(state.cash + state.position_qty * 101), NOW.isoformat()),
+    ]
+
+
+def test_active_flat_book_still_marks_each_coin(setup, monkeypatch):
+    monkeypatch.delenv('LLM_MODEL')
+    watch.run_pass(setup, now=NOW)
+    rows = setup.execute(
+        'SELECT predictor, instrument, position_qty, equity, recorded_at '
+        'FROM paper_equity_curve ORDER BY instrument'
+    ).fetchall()
+    assert [tuple(row) for row in rows] == [
+        ('probe', instrument, 0, 1000, NOW.isoformat()) for instrument in watch.INSTRUMENTS
+    ]
+
+
 def test_all_paused_books_still_close_and_mark_without_predictions(setup, monkeypatch):
     monkeypatch.setattr(watch, 'PAUSED_BOOKS', {'probe', 'probe_x10'})
     for book in ('probe', 'probe_x10'):
@@ -248,7 +300,10 @@ def test_all_paused_books_still_close_and_mark_without_predictions(setup, monkey
     for book in ('probe', 'probe_x10'):
         assert get_or_create_state(setup, predictor=book, instrument='BTC-USD', now_iso=NOW.isoformat()).position_qty == 0
     assert setup.execute('SELECT count(*) FROM paper_trades').fetchone()[0] == 4
-    assert setup.execute('SELECT count(*) FROM paper_equity_curve').fetchone()[0] == 4
+    marks = setup.execute(
+        'SELECT predictor, instrument, position_qty FROM paper_equity_curve ORDER BY predictor'
+    ).fetchall()
+    assert [tuple(row) for row in marks] == [('probe', 'BTC-USD', 0), ('probe_x10', 'BTC-USD', 0)]
     assert setup.execute('SELECT count(*) FROM llm_decisions').fetchone()[0] == 0
     closed = [json.loads(line) for line in watch.JOURNAL_PATH.read_text().splitlines()
               if json.loads(line)['event'] == 'closed_trade']

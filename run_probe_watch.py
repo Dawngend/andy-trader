@@ -19,13 +19,13 @@ from andy_trader.portfolio import (initialize_portfolio, get_or_create_state,
     execute_paper_trade, check_bracket, mark_to_market)
 from andy_trader.predict import predict_once
 from andy_trader.probe_book import probe_trade_once, probe_x10_trade_once
-from andy_trader.risk import check_and_enforce
+from andy_trader.risk import check_and_enforce, initialize_risk
 from andy_trader.store import connect, default_database_path, record_observations
 
 INSTRUMENTS = tuple(f"{coin}-USD" for coin in ("BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK"))
 BOOKS = (("probe", 1, probe_trade_once), ("probe_x10", 10, probe_x10_trade_once))
 # Both books lost money with no edge: probe -$1,283 since Oct 16 (2026-11-14 totals),
-# probe_x10 -$1,180 in 29 round trips. Risk and marks still run; empty this set to resume both.
+# probe_x10 -$1,180 in 29 round trips. Empty this set to resume both.
 PAUSED_BOOKS = {"probe", "probe_x10"}
 LOCK_PATH = REPO_ROOT / ".probe-watch.lock"
 JOURNAL_PATH = REPO_ROOT / ".probe-watch.jsonl"
@@ -73,6 +73,7 @@ def run_pass(connection, *, now=None):
     started = time.monotonic()
     initialize_portfolio(connection)
     initialize_ledger(connection)
+    initialize_risk(connection)  # Trade watch reads risk_events even when both books are flat.
     connection.execute("CREATE TABLE IF NOT EXISTS probe_batch_claims "
                        "(book TEXT NOT NULL, batch_id TEXT NOT NULL, claimed_at TEXT NOT NULL, UNIQUE(book, batch_id))")
     after_id = connection.execute("SELECT COALESCE(MAX(id), 0) FROM paper_trades").fetchone()[0]
@@ -112,7 +113,17 @@ def run_pass(connection, *, now=None):
             prices[instrument] = float(row["close"])
     try:
         for book, leverage, _ in BOOKS:
+            open_instruments = None
+            if book in PAUSED_BOOKS:
+                open_instruments = {
+                    row["instrument"] for row in connection.execute(
+                        "SELECT instrument FROM paper_portfolio_state "
+                        "WHERE predictor = ? AND position_qty != 0", (book,)
+                    )
+                }
             for instrument, price in prices.items():
+                if open_instruments is not None and instrument not in open_instruments:
+                    continue
                 # Protective exits run before AI; the minimum hold applies only to signal exits.
                 state = get_or_create_state(connection, predictor=book, instrument=instrument,
                                             starting_cash=1000, leverage=leverage, now_iso=moment.isoformat())
