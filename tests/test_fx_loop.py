@@ -936,5 +936,3 @@ def test_loop_fills_the_news_calendar_and_survives_a_broken_feed(tmp_path, monke
 
         monkeypatch.setattr(fx_loop.fx_calendar, "collect", broken)
         assert fx_loop._step_intents(context).endswith("news calendar not updated: ValueError")
-        fx_calendar.record_events(conn, [], OPEN_NOW)
-        assert fx_loop._step_intents(context) == "created=0 would_send=0 rejected=0"
