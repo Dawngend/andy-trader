@@ -77,6 +77,20 @@ def add_trading_time(calendar_id: str, start: datetime, delta: timedelta) -> dat
         start = next_open(calendar_id, close)
 
 
+def _holiday_closure(start: datetime, stop: datetime) -> timedelta:
+    """Closed time between start and stop, inside one trading week, for Christmas and New Year.
+
+    Spot markets skip the trading day that ends at 17:00 New York on 25 December and 1 January.
+    """
+    closed = timedelta(0)
+    day = _new_york(start)
+    while _at_five(day, -1) < stop:
+        if (day.month, day.day) in ((12, 25), (1, 1)):
+            closed += max(min(stop, _at_five(day, 0)) - max(start, _at_five(day, -1)), timedelta(0))
+        day += timedelta(days=1)
+    return closed
+
+
 def trading_age_minutes(calendar_id: str, earlier: datetime, later: datetime) -> float:
     if not _has_weekly_close(calendar_id):
         return (later - earlier).total_seconds() / 60
@@ -84,7 +98,8 @@ def trading_age_minutes(calendar_id: str, earlier: datetime, later: datetime) ->
     start = next_open(calendar_id, earlier)
     while start < later:
         close = _session_close(start)
-        elapsed += min(close, later) - start
+        stop = min(close, later)
+        elapsed += stop - start - _holiday_closure(start, stop)
         if later <= close:
             break
         start = next_open(calendar_id, close)
