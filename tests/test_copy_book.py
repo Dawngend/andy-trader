@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from andy_trader import learning_rule
 from andy_trader import copy_book as copy
 from andy_trader.complete_set import taker_fee
 from andy_trader.store import connect
@@ -949,6 +950,41 @@ def test_unpaused_wallet_still_copies(db, network):
     assert row["wallet_name"] == "dromedaryy"
     assert row["tx_hash"] == "tx_active"
     assert row["fill_price"] == pytest.approx(0.90)
+
+
+@pytest.mark.parametrize("apply", [True, False])
+def test_learning_cut_applies_only_when_enabled(db, network, monkeypatch, apply):
+    wallet = "dromedaryy"
+    address = copy.WALLETS[wallet]
+    for i in range(30):
+        insert_settled(db, wallet, f"tx_loss_{i}", f"loss_{i}", -10.0)
+
+    pass_now = NOW + timedelta(seconds=1)
+    monkeypatch.setattr(copy, "_utc_now", lambda: pass_now)
+    monkeypatch.setattr(learning_rule, "APPLY", apply)
+    network["activity"][address] = [make_trade(tx="tx_start", ts=1000)]
+    assert copy.run_once(db) == []
+    network["activity"][address] = [
+        make_trade(tx="tx_new_a", asset="tok_a", cid="new_a", ts=1300),
+        make_trade(tx="tx_new_b", asset="tok_b", cid="new_b", ts=1301),
+    ]
+    evaluate = Mock(wraps=learning_rule.evaluate)
+    monkeypatch.setattr(learning_rule, "evaluate", evaluate)
+
+    assert copy.run_once(db) == []
+    evaluate.assert_called_once_with(db, f"copy:{wallet}", pass_now)
+    assert {tuple(row) for row in db.execute(
+        "SELECT wallet_name, tx_hash, token_id FROM copy_book_seen"
+    )} == {(wallet, "tx_new_a", "tok_a"), (wallet, "tx_new_b", "tok_b")}
+    skips = [tuple(row) for row in db.execute("SELECT wallet_name, reason, count FROM copy_book_skips")]
+    opened = {row["tx_hash"] for row in positions(db) if row["settled_at"] is None}
+    if apply:
+        assert skips == [(wallet, "learning_cut", 2)]
+        assert opened == set()
+        assert copy.BOOK_READS == 0
+    else:
+        assert skips == []
+        assert opened == {"tx_new_a", "tx_new_b"}
 
 
 def test_reader_error_for_first_wallet_does_not_stop_the_pass(db, network):

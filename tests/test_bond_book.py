@@ -473,6 +473,20 @@ def add_cohort_position(db, mid, *, title="Will Bitcoin reach 150,000?", side="N
               "2026-10-31T00:00:00+00:00", settled_at, win, pnl))
 
 
+def test_learning_cut_skips_slice_before_order_book_read(db, network):
+    question = "Bitcoin above 100,000?"
+    for index in range(30):
+        add_cohort_position(db, f"loss-{index}", title=question, win=0)
+    now = datetime(2026, 11, 2, tzinfo=UTC)
+    network["events"] = [event(markets=[
+        market(question=question, endDate=(now + timedelta(days=1)).isoformat()),
+    ])]
+
+    assert bond.run_once(db, now=now) == []
+    assert network["book_calls"] == []
+    assert dict(db.execute("SELECT reason, count FROM bond_book_skips")) == {"learning_cut": 2}
+
+
 def block_cohort_side_effects(monkeypatch):
     def unexpected(*args, **kwargs):
         pytest.fail("Cohort reporting must not collect, initialize, settle, or journal")

@@ -9,6 +9,7 @@ import re
 import sqlite3
 from urllib.parse import urlencode
 
+from andy_trader import learning_rule
 from andy_trader.cheap_ask_book import compute_bootstrap_interval
 from andy_trader.complete_set import (
     CLOB_BOOK_URL, CRYPTO_TAKER_FEE_RATE, GAMMA_EVENTS_URL,
@@ -230,8 +231,12 @@ def consider_side(connection, event_id, market, side, token, now) -> None:
         (str(market["id"]), side),
     ).fetchone():
         return
-    if strategy_slice(market["question"], side) in PAUSED_SLICES:
+    slice_name = strategy_slice(market["question"], side)
+    if slice_name in PAUSED_SLICES:
         record_skip(connection, now, "slice_paused")
+        return
+    if learning_rule.is_cut(connection, f"bond:{slice_name}", now):
+        record_skip(connection, now, "learning_cut")
         return
     gamma = gamma_price(market, side)
     if gamma is not None and gamma < PREFILTER_BELOW:
