@@ -1,5 +1,5 @@
-"""One paper-only trend40 pass. Run every hour; the rebalance itself happens
-once per UTC day, see `andy_trader.trend_book`."""
+"""One paper-only trend book pass. Run every hour; each coin rebalances
+at most once per UTC day, see `andy_trader.trend_book`."""
 from __future__ import annotations
 
 import argparse

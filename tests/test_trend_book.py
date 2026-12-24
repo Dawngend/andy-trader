@@ -1,9 +1,11 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
-from andy_trader import trend_book
-from andy_trader.portfolio import execute_paper_trade, get_or_create_state
+from andy_trader import total_pnl, trend_book
+from andy_trader.dashboard import build_dashboard_state
+from andy_trader.portfolio import execute_paper_trade, get_or_create_state, mark_to_market
 from andy_trader.risk import RiskDecision
 from andy_trader.store import Candle, connect, record_observations
 
@@ -23,10 +25,13 @@ def price_bar(price=100, age_seconds=65, instrument=INSTRUMENT):
     return Candle(instrument, "binance", "1m", open_time.isoformat(), price, price, price, price, 1)
 
 
+def record(db, candles, *, at=NOW):
+    record_observations(db, candles, observed_at=at.isoformat())
+
+
 @pytest.fixture
-def db(tmp_path, monkeypatch):
-    monkeypatch.setattr(trend_book, "INSTRUMENTS", (INSTRUMENT,))
-    with connect(tmp_path / "test.db") as connection:
+def db():
+    with connect(Path(":memory:")) as connection:
         yield connection
 
 
@@ -40,16 +45,14 @@ def falling_closes(count=41, start=100.0, step=1.0):
 
 
 def test_rising_series_opens_long(db):
-    record_observations(db, rising_closes())
-    record_observations(db, [price_bar()])
+    record(db, rising_closes() + [price_bar()])
     trend_book.run_once(db, now=NOW)
     state = get_or_create_state(db, predictor="trend40", instrument=INSTRUMENT, now_iso=NOW.isoformat())
     assert state.position_qty > 0
 
 
 def test_falling_series_opens_short(db):
-    record_observations(db, falling_closes())
-    record_observations(db, [price_bar()])
+    record(db, falling_closes() + [price_bar()])
     trend_book.run_once(db, now=NOW)
     state = get_or_create_state(db, predictor="trend40", instrument=INSTRUMENT, now_iso=NOW.isoformat())
     assert state.position_qty < 0
@@ -72,16 +75,17 @@ def test_vote_uses_three_lookbacks_without_changing_trend40(db, earlier_closes, 
     closes = {offset: daily(offset, 100) for offset in range(1, 62)}
     for offset, close in zip((21, 41, 61), earlier_closes):
         closes[offset] = daily(offset, close)
-    record_observations(db, list(closes.values()) + [price_bar()])
+    record(db, list(closes.values()) + [price_bar()])
     trend_book.run_once(db, now=NOW)
     sides = dict(db.execute("SELECT predictor, side FROM paper_trades").fetchall())
     trend40_side = "long" if 100 > earlier_closes[1] else "short"
-    assert sides == {"trend_vote": vote_side, "trend40": trend40_side, "acct500": trend40_side}
+    assert sides == {"trend_vote": vote_side, "trend40": trend40_side,
+                     "trend40_nostop": trend40_side, "acct500": trend40_side}
 
 
 @pytest.mark.parametrize("count", [0, 40, 41, 60])
 def test_vote_fewer_than_61_closes_skips_trade(db, count):
-    record_observations(db, rising_closes(count=count) + [price_bar()])
+    record(db, rising_closes(count=count) + [price_bar()])
     trend_book.run_once(db, now=NOW)
     state = get_or_create_state(db, predictor="trend_vote", instrument=INSTRUMENT, now_iso=NOW.isoformat())
     assert state.position_qty == 0
@@ -89,8 +93,7 @@ def test_vote_fewer_than_61_closes_skips_trade(db, count):
 
 
 def test_fewer_than_41_closes_skips_instrument(db):
-    record_observations(db, rising_closes(count=40))
-    record_observations(db, [price_bar()])
+    record(db, rising_closes(count=40) + [price_bar()])
     trend_book.run_once(db, now=NOW)
     state = get_or_create_state(db, predictor="trend40", instrument=INSTRUMENT, now_iso=NOW.isoformat())
     assert state.position_qty == 0
@@ -99,19 +102,29 @@ def test_fewer_than_41_closes_skips_instrument(db):
 
 @pytest.mark.parametrize("book, count", [("trend40", 41), ("trend_vote", 61)])
 def test_todays_incomplete_candle_is_ignored(db, book, count):
-    closes = rising_closes(count=count)
-    record_observations(db, closes)
     # A today-dated candle with a value that would flip the signal if counted.
-    record_observations(db, [daily(0, 1.0)])
-    record_observations(db, [price_bar()])
+    record(db, rising_closes(count=count) + [daily(0, 1.0), price_bar()])
     trend_book.run_once(db, now=NOW)
     state = get_or_create_state(db, predictor=book, instrument=INSTRUMENT, now_iso=NOW.isoformat())
     assert state.position_qty > 0
 
 
+def test_trend_waits_until_yesterdays_close_is_confirmed(db):
+    midnight = NOW.replace(hour=0)
+    finished = daily(1, 200.0)
+    record(db, rising_closes(count=42)[1:] + [price_bar()])
+    record(db, [finished], at=midnight - timedelta(minutes=1))
+    record(db, [daily(1, 1.0)], at=midnight - timedelta(seconds=1))
+    trend_book.run_once(db, now=NOW)
+    assert db.execute("SELECT side FROM paper_trades WHERE predictor='trend40'").fetchone() is None
+
+    record(db, [finished], at=midnight)
+    trend_book.run_once(db, now=NOW + timedelta(minutes=1))
+    assert db.execute("SELECT side FROM paper_trades WHERE predictor='trend40'").fetchone()[0] == "long"
+
+
 def test_no_trade_when_side_already_matches(db):
-    record_observations(db, rising_closes())
-    record_observations(db, [price_bar()])
+    record(db, rising_closes() + [price_bar()])
     execute_paper_trade(db, predictor="trend40", instrument=INSTRUMENT, target_side="long",
                          price=100, now_iso=(NOW - timedelta(days=1)).isoformat(),
                          starting_cash=1000, reason="pre-existing long")
@@ -120,8 +133,7 @@ def test_no_trade_when_side_already_matches(db):
 
 
 def test_flip_when_side_differs(db):
-    record_observations(db, falling_closes())
-    record_observations(db, [price_bar()])
+    record(db, falling_closes() + [price_bar()])
     execute_paper_trade(db, predictor="trend40", instrument=INSTRUMENT, target_side="long",
                          price=100, now_iso=(NOW - timedelta(days=1)).isoformat(),
                          starting_cash=1000, reason="pre-existing long")
@@ -132,26 +144,28 @@ def test_flip_when_side_differs(db):
     assert [row["side"] for row in trades] == ["long", "flat", "short"]
 
 
-def test_second_run_same_day_makes_no_new_trades(db):
-    record_observations(db, rising_closes(count=61))
-    record_observations(db, [price_bar()])
+def test_trend_claims_each_coin_once_per_day(db, monkeypatch):
+    other = "ETH-USD"
+    monkeypatch.setattr(trend_book, "INSTRUMENTS", (INSTRUMENT, other))
+    record(db, rising_closes(count=61) + [price_bar()])
     trend_book.run_once(db, now=NOW)
-    count = db.execute("SELECT count(*) FROM paper_trades").fetchone()[0]
-    assert count == 3
-    record_observations(db, [daily(1, 1.0), price_bar(price=101, age_seconds=5)])
-    trend_book.run_once(db, now=NOW + timedelta(minutes=1))
-    assert db.execute("SELECT count(*) FROM paper_trades").fetchone()[0] == count
-    assert db.execute("SELECT count(*) FROM trend_rebalance_claims").fetchone()[0] == 1
+
+    later = NOW + timedelta(minutes=1)
+    record(db, [daily(offset, 200 - offset, instrument=other) for offset in range(1, 62)]
+           + [daily(1, 1.0), price_bar(price=101, age_seconds=5), price_bar(instrument=other)], at=later)
+    trend_book.run_once(db, now=later)
+    trades = db.execute("SELECT instrument, side FROM paper_trades WHERE predictor='trend40' ORDER BY id")
+    assert [tuple(trade) for trade in trades] == [(INSTRUMENT, "long"), (other, "long")]
     marks = db.execute(
-        "SELECT predictor, mark_price FROM paper_equity_curve ORDER BY id DESC LIMIT 3"
+        "SELECT predictor, mark_price FROM paper_equity_curve WHERE instrument = ? AND recorded_at = ?",
+        (INSTRUMENT, later.isoformat()),
     ).fetchall()
-    assert dict(marks) == {"trend40": 101.0, "trend_vote": 101.0, "acct500": 101.0}
+    assert dict(marks) == {"trend40": 101.0, "trend40_nostop": 101.0, "trend_vote": 101.0, "acct500": 101.0}
 
 
 @pytest.mark.parametrize("book", ["trend40", "trend_vote"])
 def test_stale_price_skips_instrument(db, book):
-    record_observations(db, rising_closes(count=61))
-    record_observations(db, [price_bar(age_seconds=200)])
+    record(db, [price_bar(age_seconds=200)])
     trend_book.run_once(db, now=NOW)
     state = get_or_create_state(db, predictor=book, instrument=INSTRUMENT, now_iso=NOW.isoformat())
     assert state.position_qty == 0
@@ -161,8 +175,7 @@ def test_stale_price_skips_instrument(db, book):
 
 @pytest.mark.parametrize("book", ["trend40", "trend_vote", "acct500"])
 def test_risk_interlock_closes_open_position_and_opens_nothing(db, monkeypatch, book):
-    record_observations(db, rising_closes(count=61))
-    record_observations(db, [price_bar()])
+    record(db, rising_closes(count=61) + [price_bar()])
     execute_paper_trade(db, predictor=book, instrument=INSTRUMENT, target_side="short",
                          price=100, now_iso=(NOW - timedelta(days=1)).isoformat(),
                          starting_cash=1000, reason="pre-existing short")
@@ -177,22 +190,58 @@ def test_risk_interlock_closes_open_position_and_opens_nothing(db, monkeypatch, 
 
 
 def test_account_book_starts_with_its_own_cash(db):
-    record_observations(db, [price_bar()])
+    record(db, [price_bar()])
     trend_book.run_once(db, now=NOW)
     cash = dict(db.execute("SELECT predictor, starting_cash FROM paper_portfolio_state").fetchall())
-    assert cash == {"trend40": 1000.0, "trend_vote": 1000.0, "acct500": 62.5}
+    assert cash == {"trend40": 1000.0, "trend40_nostop": 1000.0, "trend_vote": 1000.0, "acct500": 62.5}
 
 
 def test_account_book_opens_first_position_on_a_claimed_day(db):
-    record_observations(db, rising_closes(count=61) + [price_bar()])
+    record(db, rising_closes(count=61) + [price_bar()])
     trend_book.initialize_trend_book(db)
+    for book in ("trend40", "trend_vote", "acct500"):
+        mark_to_market(db, predictor=book, instrument=INSTRUMENT, price=100,
+                       starting_cash=trend_book.BOOK_STARTING_CASH[book], now_iso=NOW.isoformat())
     db.execute("INSERT INTO trend_rebalance_claims VALUES (?, ?)", (NOW.date().isoformat(), NOW.isoformat()))
     trend_book.run_once(db, now=NOW)
-    trades = db.execute("SELECT predictor, side, reason FROM paper_trades").fetchall()
-    assert [(row["predictor"], row["side"]) for row in trades] == [("acct500", "long")]
+    trades = db.execute("SELECT predictor, side, reason FROM paper_trades ORDER BY predictor").fetchall()
+    assert [(row["predictor"], row["side"]) for row in trades] == [("acct500", "long"), ("trend40_nostop", "long")]
     assert trades[0]["reason"].startswith("acct500: 40d return +")
 
     # Once it has traded, it waits for the next day like the other books.
-    record_observations(db, [daily(1, 1.0), price_bar(price=101, age_seconds=5)])
-    trend_book.run_once(db, now=NOW + timedelta(minutes=1))
-    assert db.execute("SELECT count(*) FROM paper_trades").fetchone()[0] == 1
+    later = NOW + timedelta(minutes=1)
+    record(db, [daily(1, 1.0), price_bar(price=101, age_seconds=5)], at=later)
+    trend_book.run_once(db, now=later)
+    assert db.execute("SELECT count(*) FROM paper_trades").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("price, halt", [(90, None), (75, "drawdown"), (60, "total loss")])
+def test_trend_no_daily_stop_is_a_separate_paper_test(db, price, halt):
+    trend_book.run_once(db, now=NOW - timedelta(days=1))  # first run has no quote
+    funded = dict(db.execute("SELECT instrument, cash FROM paper_portfolio_state WHERE predictor='trend40_nostop'"))
+    assert funded == dict.fromkeys(trend_book.INSTRUMENTS, 1000.0)
+    record(db, rising_closes() + [price_bar()])
+    trend_book.run_once(db, now=NOW)
+    fills = dict(db.execute(
+        "SELECT predictor, qty FROM paper_trades WHERE predictor IN ('trend40', 'trend40_nostop')"
+    ))
+    assert fills["trend40_nostop"] == fills["trend40"] > 0
+
+    later = NOW + timedelta(minutes=1)
+    record(db, [price_bar(price=price, age_seconds=5)], at=later)
+    trend_book.run_once(db, now=later)
+    switches = dict(db.execute("SELECT predictor, tripped_reason FROM risk_kill_switch"))
+    assert switches["trend40"].startswith(halt or "daily loss")
+    state = get_or_create_state(db, predictor="trend40_nostop", instrument=INSTRUMENT, now_iso=later.isoformat())
+    if halt is None:
+        assert "trend40_nostop" not in switches and state.position_qty == fills["trend40_nostop"]
+    else:
+        assert switches["trend40_nostop"].startswith(halt) and state.position_qty == 0
+
+    *groups, total = total_pnl.collect_all_groups(db)
+    test_book = next(group for group in groups if group.name == "trend40_nostop")
+    assert test_book.starting_cash == 8000.0 and test_book.pnl < 0
+    assert test_book.note.startswith("separate paper test; started 2026-10-18 UTC")
+    assert total == total_pnl.collect_total([group for group in groups if group is not test_book])
+    books = build_dashboard_state(db)["crypto_overview"]["books"]
+    assert any(book["name"] == "40-day trend, no daily stop" for book in books)

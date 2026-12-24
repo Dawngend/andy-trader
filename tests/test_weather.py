@@ -115,8 +115,8 @@ class FakeNetwork:
             return [{"slug": query["slug"], "markets": self.markets}]
         if parsed.path.endswith("/markets"):
             prices = self.resolutions.get(query["slug"])
-            if prices is None:
-                return [{"closed": False}]
+            if prices is None or query.get("closed") != "true":
+                return []
             return [{"closed": True, "outcomePrices": json.dumps(prices)}]
         if parsed.path.endswith("/book"):
             return self.books.get(query["token_id"], {"asks": [], "bids": []})
