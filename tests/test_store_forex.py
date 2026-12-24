@@ -152,7 +152,7 @@ def test_settlement_uses_registered_calendar_and_defaults_unknown_instruments(tm
         )
         assert {row[0] for row in settled} == {"BTC-USD", "UNLISTED-USD"}
 
-        after_open_grace = FRIDAY_RESOLUTION + timedelta(days=14)
+        after_open_grace = FRIDAY_RESOLUTION + timedelta(days=18)  # past Christmas and New Year
         assert settle_due_predictions(connection, now_iso=after_open_grace.isoformat()) == {
             "due": 2, "settled": 2, "unresolvable": 0,
         }
