@@ -51,6 +51,14 @@ def test_trading_age_excludes_weekend_closure():
     assert trading_age_minutes(FX, SUNDAY_OPEN, SUNDAY_OPEN + timedelta(seconds=30)) == 0.5
 
 
+def test_trading_age_leaves_out_christmas_and_new_year():
+    # Christmas 2026 is a Friday, so the week ends on Thursday 24 December at 17:00 New York.
+    assert trading_age_minutes(FX, datetime(2026, 12, 24, 21, tzinfo=UTC), datetime(2026, 12, 27, 23, tzinfo=UTC)) == 120
+    # New Year 2025 is a Wednesday: only the day between the two 17:00 closes is missing.
+    assert trading_age_minutes(FX, datetime(2024, 12, 31, 21, tzinfo=UTC), datetime(2025, 1, 1, 23, tzinfo=UTC)) == 120
+    assert trading_age_minutes(FX, datetime(2025, 1, 1, 10, tzinfo=UTC), datetime(2025, 1, 1, 12, tzinfo=UTC)) == 0
+
+
 def test_add_trading_time_starts_at_reopening_and_can_end_at_close():
     assert add_trading_time(FX, WEEKEND, timedelta(0)) == SUNDAY_OPEN
     assert add_trading_time(FX, WEEKEND, MINUTE) == SUNDAY_OPEN + MINUTE

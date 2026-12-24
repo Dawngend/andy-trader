@@ -14,8 +14,9 @@ PAIRS = ("EUR-USD", "GBP-USD")
 USD_PAIRS = (*PAIRS, "USD-JPY", "AUD-USD", "USD-CAD")
 NULL = "seeded_random(seed=0)"
 STRATEGY = "momentum(lookback=20)"
-START = date(2024, 1, 1)
-NOW = datetime(2024, 6, 1, tzinfo=UTC)
+# Signals logged before 23 Dec 2026 are left out of the gate, so these dates come after it.
+START = date(2027, 1, 1)
+NOW = datetime(2027, 6, 1, tzinfo=UTC)
 
 
 def day(offset):
@@ -103,6 +104,16 @@ def test_settled_returns_charge_position_changes_from_previous_log(connection):
     [(stamp, net_return)] = returns["GBP-USD"]
     assert stamp == day(0)
     assert net_return == pytest.approx(0.015)
+
+
+def test_signals_logged_on_unfinished_daily_bars_are_left_out(connection):
+    log_rows(connection, [("EUR-USD", STRATEGY, 0, 1, 0.02), ("EUR-USD", STRATEGY, 1, 1, 0.01)])
+    with connection:
+        connection.execute("UPDATE fx_signals SET created_at = '2026-12-22T07:10:01+00:00' WHERE close_date = ?",
+                           (day(0),))
+    returns = fx_gate.settled_returns(connection, STRATEGY, PAIRS, round_trip_cost_bps=0)
+    assert returns == {"EUR-USD": [(day(1), 0.01)]}
+    assert connection.execute("SELECT count(*) FROM fx_signals").fetchone()[0] == 2
 
 
 def test_five_usd_pairs_do_not_multiply_the_sample(connection):

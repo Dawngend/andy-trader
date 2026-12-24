@@ -14,6 +14,8 @@ from andy_trader.store import default_database_path
 
 
 _BASELINES = {"buy_and_hold", "always_flat"}
+# Signals logged before commit a15fd90 (23 Dec 2026) were built on unfinished daily bars.
+_FIRST_CLEAN_SIGNAL_AT = "2026-12-23T05:13:40+00:00"
 
 
 def currency_legs(instrument):
@@ -60,10 +62,10 @@ def settled_returns(connection, label, instruments, *, round_trip_cost_bps):
         f"""
         SELECT instrument, close_date, position, gross_return, settled_at
         FROM fx_signals
-        WHERE label = ? AND instrument IN ({slots})
+        WHERE label = ? AND instrument IN ({slots}) AND julianday(created_at) >= julianday(?)
         ORDER BY instrument, close_date
         """,
-        (label, *instruments),
+        (label, *instruments, _FIRST_CLEAN_SIGNAL_AT),
     )
     half_cost = round_trip_cost_bps / 2 / 10_000
     previous = {}

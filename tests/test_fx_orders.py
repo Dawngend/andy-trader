@@ -235,9 +235,9 @@ def test_clean_intent_would_send_and_recorded_once(db, tmp_path, monkeypatch):
 
     assert first == {"would_send": 1, "rejected": 0}
     assert second == {"would_send": 0, "rejected": 0}
-    rows = db.execute("SELECT intent_id, decision, reasons, price_checked FROM fx_order_decisions").fetchall()
+    rows = db.execute("SELECT intent_id, decision, reasons FROM fx_order_decisions").fetchall()
     assert len(rows) == 1
-    assert tuple(rows[0]) == (1, "would_send", "", pytest.approx(1.10))
+    assert tuple(rows[0]) == (1, "would_send", "")
 
 
 def test_expiry_boundary_exact_passes_one_second_later_fails(db, tmp_path, monkeypatch):
@@ -312,6 +312,8 @@ def test_market_closed_blackout_and_gate_blocks_open_only(db, tmp_path, monkeypa
     assert blackout_decision.decision == "rejected"
     assert len(blackout_decision.reasons) == 1
     assert "blackout" in blackout_decision.reasons[0]
+    # The news pause never stops a close.
+    assert fx_orders.evaluate_intent(db, close_intent, cfg, OPEN_NOW).decision == "would_send"
 
     # Clear blackout by checking 2 hours later, then make gate ineligible.
     later = OPEN_NOW + timedelta(hours=2)
@@ -370,8 +372,11 @@ def test_real_gate_verdict_uses_fx_signals_table(db, tmp_path):
         strat_ret = 0.002 if offset % 2 == 0 else 0.004
         null_ret = -0.001 if offset % 2 == 0 else 0.001
         for inst in ("EUR-USD", "GBP-USD"):
-            rows.append((inst, LABEL, day, 1, 1.0, day, next_day, 1.0 + strat_ret, strat_ret, OPEN_NOW.isoformat()))
-            rows.append((inst, NULL_LABEL, day, 1, 1.0, day, next_day, 1.0 + null_ret, null_ret, OPEN_NOW.isoformat()))
+            logged_at = fx_gate._FIRST_CLEAN_SIGNAL_AT
+            rows.append((inst, LABEL, day, 1, 1.0, logged_at, next_day, 1.0 + strat_ret, strat_ret,
+                         OPEN_NOW.isoformat()))
+            rows.append((inst, NULL_LABEL, day, 1, 1.0, logged_at, next_day, 1.0 + null_ret, null_ret,
+                         OPEN_NOW.isoformat()))
     with db:
         db.executemany(
             """
@@ -523,35 +528,6 @@ def test_exposure_cap_hand_calculated_rejects_usd_stack_and_allows_offset(db, tm
     assert allowed.reasons == ()
 
 
-def test_price_drift_exact_limit_just_over_and_missing_price(db, tmp_path, monkeypatch):
-    monkeypatch.setattr(fx_orders, "gate_verdict", allow_gate)
-    insert_position(db, entry_price=1.10, entry_time=OPEN_NOW)
-    cfg = make_config(tmp_path, max_price_drift_bps=10.0)
-    fx_orders.create_intents(db, BOOK_ID, OPEN_NOW, expiry_seconds=300)
-    [intent] = fetch_intents(db)
-
-    # Missing daily close rejects with price_checked=None.
-    missing = fx_orders.evaluate_intent(db, intent, cfg, OPEN_NOW)
-    assert missing.decision == "rejected"
-    assert missing.price_checked is None
-    assert len(missing.reasons) == 1
-    assert "missing daily close" in missing.reasons[0]
-
-    # Exact 10 bps drift: 1.10 * (1 + 10 / 10_000) = 1.1011 -> passes.
-    record_close(db, "EUR-USD", 1.1011, day=OPEN_DAY)
-    exact = fx_orders.evaluate_intent(db, intent, cfg, OPEN_NOW)
-    assert exact.decision == "would_send"
-    assert exact.price_checked == pytest.approx(1.1011)
-
-    # Just over 10 bps: 1.101101 -> 10.009 bps -> fails.
-    record_close(db, "EUR-USD", 1.101101, day=OPEN_DAY + timedelta(days=1))
-    over = fx_orders.evaluate_intent(db, intent, cfg, OPEN_NOW)
-    assert over.decision == "rejected"
-    assert over.price_checked == pytest.approx(1.101101)
-    assert len(over.reasons) == 1
-    assert "price drift" in over.reasons[0]
-
-
 def test_all_checks_failing_together_lists_every_reason(db, tmp_path, monkeypatch):
     monkeypatch.setattr(fx_orders, "gate_verdict", block_gate)
     # Seed 1 recent would_send on EUR-USD to trigger max_orders_per_hour=1.
@@ -590,8 +566,6 @@ def test_all_checks_failing_together_lists_every_reason(db, tmp_path, monkeypatc
     # Engage kill switch.
     switch = tmp_path / "kill.switch"
     switch.write_text("stop", encoding="utf-8")
-    # Price drifted well past 10 bps.
-    record_close(db, "EUR-USD", 1.20)
 
     # Create open intent that expired days before SATURDAY_NOW, exceeds lots & leverage.
     insert_position(db, slot=f"{LABEL}|EUR-USD", instrument="EUR-USD", side="long",
@@ -609,7 +583,6 @@ def test_all_checks_failing_together_lists_every_reason(db, tmp_path, monkeypatc
     )
     decision = fx_orders.evaluate_intent(db, bad_intent, cfg, SATURDAY_NOW)
     assert decision.decision == "rejected"
-    assert decision.price_checked == pytest.approx(1.20)
 
     joined = " | ".join(decision.reasons)
     expected_keywords = (
@@ -622,7 +595,6 @@ def test_all_checks_failing_together_lists_every_reason(db, tmp_path, monkeypatc
         "last hour",
         "gate",
         "exposure",
-        "price drift",
     )
     for keyword in expected_keywords:
         assert keyword in joined, f"missing failure reason for {keyword}: {decision.reasons}"

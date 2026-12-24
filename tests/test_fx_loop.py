@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from andy_trader import (
+    fx_calendar,
     fx_loop,
     fx_strategies,
     mt5_collector,
@@ -771,7 +772,8 @@ def test_full_loop_fills_latest_learner_open_with_empty_gate(tmp_path, monkeypat
             return super().copy_rates_range(symbol, timeframe, start, end)
 
         def symbol_info_tick(self, symbol):
-            return SimpleNamespace(bid=price, ask=price + 0.00001)
+            bid = 3 - price if self.reverse_nzd and symbol == "NZDUSD" else price
+            return SimpleNamespace(bid=bid, ask=bid + 0.00001)
 
         def order_check(self, request):
             return SimpleNamespace(retcode=0)
@@ -822,3 +824,13 @@ def test_fx_loop_source_never_touches_broker_order_or_position_apis():
     source = Path(fx_loop.__file__).read_text(encoding="utf-8")
     for forbidden in ("order_send", "MetaTrader5", "orders_get", "positions_get"):
         assert forbidden not in source, f"fx_loop.py must not contain {forbidden!r}"
+
+
+def test_missing_news_calendar_is_named_in_the_intents_log_line(tmp_path):
+    _, _, db_path, cfg, _ = _write_configs_and_db(tmp_path)
+    with closing(connect(db_path)) as conn:
+        fx_loop._init_all_tables(conn)
+        context = {"connection": conn, "config": cfg, "now": OPEN_NOW, "failed_pairs": []}
+        assert fx_loop._step_intents(context) == "created=0 would_send=0 rejected=0 news calendar missing"
+        fx_calendar.record_events(conn, [], OPEN_NOW)
+        assert fx_loop._step_intents(context) == "created=0 would_send=0 rejected=0"

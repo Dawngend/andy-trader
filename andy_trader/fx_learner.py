@@ -15,7 +15,7 @@ from math import fsum, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import fmean, pstdev
 
-from andy_trader import fx_book, fx_demo_config, fx_gate, fx_orders, fx_sizing, fx_strategies
+from andy_trader import fx_book, fx_demo_config, fx_gate, fx_orders, fx_sizing, fx_strategies, market_calendar
 from andy_trader import mt5_collector, mt5_demo_sender
 from andy_trader.instruments import get_instrument
 from andy_trader.mt5_demo_sender import _field
@@ -24,6 +24,11 @@ from andy_trader.mt5_demo_sender import _field
 _HOUR = timedelta(hours=1)
 _WARMUP = 250
 _BASELINES = {"buy_and_hold", "always_flat", "seeded_random"}
+_HOLE_WINDOW_MINUTES = 48 * 60
+_MAX_HOLE_MINUTES = 3 * 60
+# Intents 12 to 19 were closed by hand on 24 Dec 2026 to remove duplicate positions, so their
+# results say nothing about the strategies.
+_FORCED_CLOSES = (12, 19)
 
 
 class _Skip(ValueError):
@@ -67,15 +72,28 @@ def init_tables(connection):
         CREATE TABLE IF NOT EXISTS fx_learner_trades (
             intent_id INTEGER PRIMARY KEY, instrument TEXT NOT NULL, label TEXT NOT NULL,
             side TEXT NOT NULL, volume REAL NOT NULL, opened_at TEXT NOT NULL,
-            closed_at TEXT NOT NULL, net_pnl REAL NOT NULL, net_return REAL NOT NULL
+            closed_at TEXT NOT NULL, net_pnl REAL NOT NULL, net_return REAL NOT NULL,
+            counts INTEGER NOT NULL DEFAULT 1
         )
     """)
+    _add_counts_column(connection)
     connection.execute("""
         CREATE TABLE IF NOT EXISTS fx_learner_decisions (
             decided_at TEXT NOT NULL, instrument TEXT NOT NULL, label TEXT, score REAL,
             trade_count INTEGER NOT NULL, target INTEGER, action TEXT NOT NULL, reason TEXT NOT NULL
         )
     """)
+
+
+def _add_counts_column(connection):
+    """Add the counts column to an older table and mark the forced closes, once."""
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(fx_learner_trades)")}
+    if "counts" in columns:
+        return
+    with connection:
+        connection.execute("ALTER TABLE fx_learner_trades ADD COLUMN counts INTEGER NOT NULL DEFAULT 1")
+        connection.execute("UPDATE fx_learner_trades SET counts = 0 WHERE intent_id BETWEEN ? AND ?",
+                           _FORCED_CLOSES)
 
 
 def _load_bars(connection, instrument, venue, limit, now):
@@ -86,7 +104,7 @@ def _load_bars(connection, instrument, venue, limit, now):
           AND julianday(open_time) <= julianday(?) AND close IS NOT NULL
         ORDER BY open_time DESC, last_seen_at DESC, rowid DESC
     """, (instrument, venue, (now - _HOUR).isoformat()))
-    closes, spreads = [], []
+    closes, spreads, open_times = [], [], []
     previous_time = None
     for open_time, close, spread in rows:
         if open_time == previous_time:
@@ -96,11 +114,13 @@ def _load_bars(connection, instrument, venue, limit, now):
         if not isfinite(close) or close <= 0:
             raise _Skip("invalid hourly close")
         closes.append(close)
+        open_times.append(datetime.fromisoformat(open_time))
         if spread is not None and isfinite(spread) and spread >= 0:
             spreads.append(spread)
         previous_time = open_time
         if len(closes) == limit:
             break
+    _check_recent_holes(instrument, open_times, now)
     if len(closes) < 300:
         raise _Skip(f"insufficient finished hourly bars: {len(closes)} of 300")
     if not spreads:
@@ -109,15 +129,34 @@ def _load_bars(connection, instrument, venue, limit, now):
     return closes, fmean(spreads) / 20_000
 
 
+def _check_recent_holes(instrument, open_times, now):
+    """Skip a pair whose last 48 market hours miss more than 3 market hours of bars.
+
+    The strategies read the bars as back-to-back hours, so a hole changes the pick.
+    """
+    calendar_id = get_instrument(instrument).calendar_id
+    later = now
+    for opened in open_times:  # newest first
+        missing = market_calendar.trading_age_minutes(calendar_id, opened + _HOUR, later)
+        if missing > _MAX_HOLE_MINUTES:
+            raise _Skip(f"hole in hourly prices: {missing / 60:.1f} market hours missing "
+                        f"before {later.isoformat()}")
+        if market_calendar.trading_age_minutes(calendar_id, opened, now) >= _HOLE_WINDOW_MINUTES:
+            return
+        later = opened
+
+
 def _trade_evidence(connection, instrument, now, settings):
     rows = connection.execute("""
         SELECT label, opened_at, closed_at, net_return FROM fx_learner_trades
-        WHERE instrument = ? AND closed_at <= ?
+        WHERE instrument = ? AND closed_at <= ? AND counts = 1
     """, (instrument, now.isoformat()))
+    calendar_id = get_instrument(instrument).calendar_id
     evidence = {}
     for label, opened_at, closed_at, net_return in rows:
         closed = datetime.fromisoformat(closed_at)
-        hours = max(1.0, (closed - datetime.fromisoformat(opened_at)) / _HOUR)
+        held = market_calendar.trading_age_minutes(calendar_id, datetime.fromisoformat(opened_at), closed)
+        hours = max(1.0, held / 60)
         age = (now - closed) / _HOUR
         weight = settings["trade_weight"] * hours * 0.5 ** (age / settings["half_life_bars"])
         total, weights, count = evidence.get(label, (0.0, 0.0, 0))
@@ -289,11 +328,8 @@ def _order_size(connection, instrument, pick, equity, config):
     return lots, stop, target
 
 
-def _intent(connection, config, now, leverage, instrument, label, action, direction, lots, stop, target):
-    # Drift compares two daily snapshots. Stops and sizing instead use the latest hourly close.
-    reference = fx_demo_config._latest_daily_close(connection, config["venue"], instrument)
-    if reference is None:
-        raise _Skip("missing usable daily close for drift check")
+def _intent(connection, config, now, leverage, instrument, label, action, direction, lots, stop, target, reference):
+    # The sender compares the live price with this reference before a new trade.
     expires = now + timedelta(seconds=config["learner"]["expiry_seconds"])
     connection.execute("""
         INSERT INTO fx_order_intents (source, book_id, slot, action, instrument, label, side,
@@ -321,7 +357,7 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
         if pos.direction == pick.target:
             return "hold", "real position matches target"
         _intent(connection, config, now, leverage, instrument, pos.label, "close", pos.direction,
-                pos.lots, None, None)
+                pos.lots, None, None, pick.close)
         return "close", "target changed; wait for confirmed exit before opening"
     if blocked:
         raise _Skip("unmapped position with demo magic on symbol")
@@ -336,7 +372,8 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
     if breached:
         raise _Skip(f"exposure cap exceeded for {', '.join(sorted(breached))}")
     lots, stop, target = _order_size(connection, instrument, pick, _field(account, "equity"), config)
-    _intent(connection, config, now, leverage, instrument, pick.label, "open", pick.target, lots, stop, target)
+    _intent(connection, config, now, leverage, instrument, pick.label, "open", pick.target, lots, stop, target,
+            pick.close)
     units[instrument] += pick.target
     return "open", "positive score and no learner position"
 

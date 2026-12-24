@@ -441,7 +441,9 @@ def _seed_fx(connection, now):
             VALUES (?, ?, ?, ?, 'open', ?, ?, 10009, ?)
         """, (ident, 100 + ident, pair.replace("-", ""), side, volume, entry, stamp))
     connection.execute("""
-        INSERT INTO fx_learner_trades VALUES (3, 'USD-JPY', 'momentum(lookback=20)', 'long', 0.02, ?, ?, -7.25, -0.01)
+        INSERT INTO fx_learner_trades
+            (intent_id, instrument, label, side, volume, opened_at, closed_at, net_pnl, net_return)
+        VALUES (3, 'USD-JPY', 'momentum(lookback=20)', 'long', 0.02, ?, ?, -7.25, -0.01)
     """, (stamp, now.isoformat()))
     connection.executemany("""
         INSERT INTO fx_learner_decisions (decided_at, instrument, action, reason, trade_count)

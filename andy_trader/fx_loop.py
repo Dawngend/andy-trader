@@ -17,6 +17,7 @@ import uuid
 
 from andy_trader import (
     fx_book,
+    fx_calendar,
     fx_forward,
     fx_gate,
     fx_learner,
@@ -327,7 +328,11 @@ def _step_intents(context: dict[str, object]) -> str:
         for book in config["books"]  # type: ignore[union-attr]
     )
     counts = fx_orders.run_dry_run(connection, config, now, context["failed_pairs"])
-    return f"created={created} would_send={counts['would_send']} rejected={counts['rejected']}"
+    detail = f"created={created} would_send={counts['would_send']} rejected={counts['rejected']}"
+    # Without the table the news pause can never trigger; say so instead of failing quietly.
+    if not fx_calendar._calendar_exists(connection):
+        detail += " news calendar missing"
+    return detail
 
 
 def _step_sender(context: dict[str, object]) -> str:

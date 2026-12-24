@@ -5,13 +5,12 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from fractions import Fraction
 import json
-from math import isclose, isfinite
+from math import isfinite
 from pathlib import Path
 import sys
 
-from andy_trader import fx_backtest, fx_calendar, fx_gate, market_calendar
+from andy_trader import fx_calendar, fx_gate, market_calendar
 from andy_trader.instruments import get_instrument, list_instruments
 from andy_trader.store import connect, default_database_path
 
@@ -85,7 +84,6 @@ class Decision:
     intent_id: int
     decision: str
     reasons: tuple[str, ...]
-    price_checked: float | None
 
 
 def init_tables(connection) -> None:
@@ -289,8 +287,7 @@ def _check_kill_switch(config: Mapping, reasons: list[str]) -> None:
         reasons.append(f"kill switch engaged: {path}")
 
 
-def _check_market_and_blackout(connection, instrument: str, config: Mapping,
-                               now_dt: datetime, reasons: list[str]) -> bool:
+def _check_market(instrument: str, now_dt: datetime, reasons: list[str]) -> bool:
     try:
         info = get_instrument(instrument)
     except KeyError:
@@ -299,7 +296,10 @@ def _check_market_and_blackout(connection, instrument: str, config: Mapping,
 
     if not market_calendar.is_open(info.calendar_id, now_dt):
         reasons.append(f"market {info.calendar_id} is closed for {instrument}")
+    return True
 
+
+def _check_blackout(connection, instrument: str, config: Mapping, now_dt: datetime, reasons: list[str]) -> None:
     before = config.get("blackout_minutes_before")
     after = config.get("blackout_minutes_after")
     impact = config.get("blackout_min_impact")
@@ -314,7 +314,6 @@ def _check_market_and_blackout(connection, instrument: str, config: Mapping,
         minutes_before=before, minutes_after=after, min_impact=impact,
     ):
         reasons.append(f"news blackout active for {instrument}")
-    return True
 
 
 def _check_size_and_leverage(intent: Mapping, config: Mapping, reasons: list[str]) -> None:
@@ -426,37 +425,6 @@ def _check_open_gate_and_exposure(connection, intent: Mapping, config: Mapping,
         reasons.append(f"exposure cap {float(cap):g} exceeded for {', '.join(sorted(breached))}")
 
 
-def _check_price_drift(connection, intent: Mapping, config: Mapping, reasons: list[str]) -> float | None:
-    instrument = intent["instrument"]
-    if not _table_exists(connection, "crypto_observations"):
-        reasons.append(f"missing daily close for {instrument}")
-        return None
-    _, closes = fx_backtest.load_daily_closes(connection, instrument)
-    if not closes or not _is_number(closes[-1]) or closes[-1] <= 0:
-        reasons.append(f"missing daily close for {instrument}")
-        return None
-    price = float(closes[-1])
-
-    reference = intent["reference_price"]
-    max_drift = config.get("max_price_drift_bps")
-    if not _is_number(reference) or reference <= 0:
-        reasons.append(f"invalid reference_price: {reference!r}")
-        return price
-    if not _is_number(max_drift) or max_drift < 0:
-        reasons.append("missing or invalid max_price_drift_bps")
-        return price
-
-    ref_exact = Fraction(str(float(reference)))
-    price_exact = Fraction(str(price))
-    limit_exact = Fraction(str(float(max_drift)))
-    drift_exact = abs(price_exact - ref_exact) * 10_000 / ref_exact
-    if drift_exact > limit_exact and not isclose(float(drift_exact), float(limit_exact), rel_tol=1e-12, abs_tol=1e-12):
-        reasons.append(
-            f"price drift {float(drift_exact):.2f} bps exceeds max_price_drift_bps {float(max_drift):g}"
-        )
-    return price
-
-
 def evaluate_intent(connection, intent: Mapping, config: Mapping, now, failed_pairs=()) -> Decision:
     now_dt = _as_utc(now)
     reasons: list[str] = []
@@ -465,18 +433,20 @@ def evaluate_intent(connection, intent: Mapping, config: Mapping, now, failed_pa
         reasons.append(f"invalid action: {action!r}")
 
     _check_expiry(intent, now_dt, reasons)
-    known = _check_market_and_blackout(connection, intent["instrument"], config, now_dt, reasons)
+    known = _check_market(intent["instrument"], now_dt, reasons)
     _check_size_and_leverage(intent, config, reasons)
-    # The kill switch, the hourly limit and a failed download stop new trades only, never a close.
+    # The kill switch, the hourly limit, a failed download and the news pause stop new trades only,
+    # never a close. The sender checks price drift against the live price.
     if action == "open":
         _check_kill_switch(config, reasons)
         _check_rate_limit(connection, config, now_dt, reasons)
         _check_failed_download(intent["instrument"], failed_pairs, reasons)
+        if known:
+            _check_blackout(connection, intent["instrument"], config, now_dt, reasons)
         _check_open_gate_and_exposure(connection, intent, config, known, reasons)
-    price_checked = _check_price_drift(connection, intent, config, reasons)
 
     outcome = "would_send" if not reasons else "rejected"
-    return Decision(int(intent["id"]), outcome, tuple(reasons), price_checked)
+    return Decision(int(intent["id"]), outcome, tuple(reasons))
 
 
 def _undecided_intents(connection) -> list[dict]:
@@ -504,16 +474,10 @@ def run_dry_run(connection, config: Mapping, now, failed_pairs=()) -> dict[str, 
             decision = evaluate_intent(connection, intent, config, now_dt, failed_pairs)
             connection.execute(
                 """
-                INSERT INTO fx_order_decisions (intent_id, checked_at, decision, reasons, price_checked)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO fx_order_decisions (intent_id, checked_at, decision, reasons)
+                VALUES (?, ?, ?, ?)
                 """,
-                (
-                    decision.intent_id,
-                    checked_at,
-                    decision.decision,
-                    "; ".join(decision.reasons),
-                    decision.price_checked,
-                ),
+                (decision.intent_id, checked_at, decision.decision, "; ".join(decision.reasons)),
             )
             if decision.decision == "would_send":
                 would_send += 1

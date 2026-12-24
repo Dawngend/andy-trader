@@ -415,6 +415,17 @@ def _check_spread(mt5, connection: sqlite3.Connection, instrument: str, symbol: 
         )
 
 
+def _check_drift(reference: object, price: float, max_drift_bps: object) -> None:
+    """Refuse a new trade when the live price moved too far from the price the decision used."""
+    if not _is_positive(reference):
+        raise RejectAtSendError(f"invalid reference_price: {reference!r}")
+    drift = abs(price - float(reference)) / float(reference) * 10_000.0
+    if drift > float(max_drift_bps):
+        raise RejectAtSendError(
+            f"price drift {drift:.2f} bps exceeds max_price_drift_bps {float(max_drift_bps):g}"
+        )
+
+
 def build_request(
     mt5,
     intent: Mapping,
@@ -445,11 +456,13 @@ def build_request(
     if action == "open":
         _check_spread(mt5, connection, intent["instrument"], symbol, str(config["venue"]))
         order_type = mt5.ORDER_TYPE_BUY if side == "long" else mt5.ORDER_TYPE_SELL
+        price = _tick_price(mt5, symbol, order_type)
+        _check_drift(intent["reference_price"], price, config["max_price_drift_bps"])
         request = {
             **base,
             "volume": _round_and_validate_volume(intent["lots"], spec, max_lots),
             "type": order_type,
-            "price": _tick_price(mt5, symbol, order_type),
+            "price": price,
         }
         if intent.get("stop_price") is not None:
             request["sl"] = float(intent["stop_price"])
