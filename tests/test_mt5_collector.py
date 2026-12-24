@@ -261,6 +261,9 @@ def test_check_server_offset_matches_mismatches_and_skips():
 
     assert mt5_collector.check_server_offset(two_hours_off, "EURUSD", 2, closed_now, "fx_ny_close") is None
 
+    old_tick = FakeMT5(ticks={"EURUSD": SimpleNamespace(time=server_epoch("2026-01-12T09:15:00+00:00", 2))})
+    assert mt5_collector.check_server_offset(old_tick, "EURUSD", 2, open_now, "fx_ny_close") is None
+
     missing_tick = FakeMT5(ticks={})
     assert mt5_collector.check_server_offset(missing_tick, "EURUSD", 2, open_now, "fx_ny_close") is None
 

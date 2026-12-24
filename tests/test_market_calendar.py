@@ -59,6 +59,14 @@ def test_trading_age_leaves_out_christmas_and_new_year():
     assert trading_age_minutes(FX, datetime(2025, 1, 1, 10, tzinfo=UTC), datetime(2025, 1, 1, 12, tzinfo=UTC)) == 0
 
 
+def test_market_is_closed_on_christmas_and_new_year():
+    assert is_open(FX, datetime(2026, 12, 24, 21, 59, tzinfo=UTC))
+    assert not is_open(FX, datetime(2026, 12, 25, 12, tzinfo=UTC))
+    assert not is_open(FX, datetime(2025, 1, 1, 12, tzinfo=UTC))
+    assert is_open(FX, datetime(2025, 1, 1, 22, 1, tzinfo=UTC))
+    assert is_open("24x7", datetime(2026, 12, 25, 12, tzinfo=UTC))
+
+
 def test_add_trading_time_starts_at_reopening_and_can_end_at_close():
     assert add_trading_time(FX, WEEKEND, timedelta(0)) == SUNDAY_OPEN
     assert add_trading_time(FX, WEEKEND, MINUTE) == SUNDAY_OPEN + MINUTE

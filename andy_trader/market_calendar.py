@@ -41,7 +41,9 @@ def _session_close(when: datetime) -> datetime:
 
 
 def is_open(calendar_id: str, when: datetime) -> bool:
-    return not _has_weekly_close(calendar_id) or _is_weekly_open(_new_york(when))
+    if not _has_weekly_close(calendar_id):
+        return True
+    return _is_weekly_open(_new_york(when)) and not _holiday_closure(when, when + timedelta(seconds=1))
 
 
 def current_session_open(calendar_id: str, when: datetime) -> datetime:

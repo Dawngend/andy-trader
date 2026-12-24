@@ -227,7 +227,9 @@ def check_server_offset(
         datetime.fromtimestamp(float(tick_time), UTC) - now_utc
     ).total_seconds() / 3600
     observed_offset = round(observed_hours * 2) / 2
-    if abs(observed_hours - offset_hours) >= 0.5:
+    if abs(observed_hours - observed_offset) > 5 / 60:
+        return None  # an old tick, not a wrong clock: broker offsets are whole or half hours
+    if observed_offset != offset_hours:
         raise ServerOffsetMismatch(
             f"Change server_utc_offset_hours in the MT5 config: configured {offset_hours:g}h, "
             f"observed {observed_offset:g}h"
