@@ -1,6 +1,7 @@
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from math import fsum, sqrt
+import sqlite3
 from statistics import pstdev
 from types import SimpleNamespace
 
@@ -88,8 +89,8 @@ def config():
     }
 
 
-def candle(instrument, at, price, *, interval="1h", spread=1, venue=VENUE, degraded=False):
-    return Candle(instrument, venue, interval, at.isoformat(), price, price, price,
+def candle(instrument, at, price, *, spread=1, venue=VENUE, degraded=False):
+    return Candle(instrument, venue, "1h", at.isoformat(), price, price, price,
                   price, 100, spread_bps=spread, degraded=degraded)
 
 
@@ -106,12 +107,10 @@ def seed_spec(db, instrument=EUR, *, venue=VENUE, contract_size=100_000.0,
     }, now)
 
 
-def seed(db, instrument=EUR, *, end=NOW, count=300, slope=0.0002, spread=1, base=1.0,
-         daily_close=1.02, with_spec=True):
+def seed(db, instrument=EUR, *, end=NOW, count=300, slope=0.0002, spread=1, base=1.0, with_spec=True):
     prices = [base + slope * (i + 0.25 * (i % 2)) for i in range(count)]
     bars = [candle(instrument, end - (count - i) * HOUR, price, spread=spread)
             for i, price in enumerate(prices)]
-    bars.append(candle(instrument, end - 2 * timedelta(days=1), daily_close, interval="1d"))
     record_observations(db, bars, observed_at=end.isoformat())
     if with_spec:
         seed_spec(db, instrument, now=end)
@@ -199,7 +198,7 @@ def test_open_uses_finished_revised_bars_and_caps_lots(db, config, broker):
     assert (order["action"], order["side"], order["lots"], order["leverage"]) == ("open", "long", 0.12, 50)
     assert datetime.fromisoformat(order["created_at"]) == NOW
     assert datetime.fromisoformat(order["expires_at"]) == NOW + timedelta(minutes=30)
-    assert order["reference_price"] == 1.02  # same daily close the dry-run drift check will see
+    assert order["reference_price"] == prices[-1]  # newest hourly close; the sender compares it with the live price
     distance = prices[-1] * sqrt(24) * pstdev(returns[-240:])
     # Both 240 closes and 240 returns give the same economic distance here (within 1%).
     assert prices[-1] - order["stop_price"] == pytest.approx(2 * distance, rel=0.01)
@@ -224,7 +223,6 @@ def test_score_charges_half_mean_spread_per_unit_of_turnover(db, config, broker)
     spreads = [1 if i % 3 else 4 for i in range(300)]
     bars = [candle(EUR, NOW - (300 - i) * HOUR, price, spread=spreads[i])
             for i, price in enumerate(prices)]
-    bars.append(candle(EUR, NOW - 48 * HOUR, 1.25, interval="1d"))
     record_observations(db, bars, observed_at=NOW.isoformat())
     run(db, config)
     pick = decision(db)
@@ -503,7 +501,7 @@ def test_gold_opens_with_broker_spec_and_sizes_by_contract_size(db, config, brok
     config["quote_to_account_rate"][XAU] = 1
     config["max_lots_per_order"] = 10
     broker.account.equity = 10_000
-    prices = seed(db, XAU, base=3000.0, slope=2.0, daily_close=3500.0, with_spec=False)
+    prices = seed(db, XAU, base=3000.0, slope=2.0, with_spec=False)
     seed_spec(db, XAU, contract_size=50.0, point=0.01, digits=2, now=NOW - HOUR)
     seed_spec(db, XAU, contract_size=100.0, lot_step=0.01, min_lot=0.01, point=0.01, digits=2, now=NOW)
 
@@ -539,7 +537,7 @@ def test_finished_gold_trade_records_net_return_and_missing_spec_stays_pending(d
     config["symbol_map"][XAU] = "XAUUSD"
     config["quote_to_account_rate"][XAU] = 1
     config["max_lots_per_order"] = 10
-    seed(db, XAU, base=3000.0, slope=2.0, daily_close=3500.0, with_spec=False)
+    seed(db, XAU, base=3000.0, slope=2.0, with_spec=False)
     seed_spec(db, XAU, contract_size=100.0, lot_step=0.01, min_lot=0.01, point=0.01, digits=2)
     seed(db, EUR)
 
@@ -568,3 +566,50 @@ def test_finished_gold_trade_records_net_return_and_missing_spec_stays_pending(d
     assert set(recorded) == {EUR, XAU}
     assert recorded[XAU]["net_pnl"] == 145.0
     assert recorded[XAU]["net_return"] == pytest.approx(145.0 / (0.05 * 100.0 * 3000.0))
+
+
+@pytest.mark.parametrize("closed_market", [False, True])
+def test_hole_in_last_48_market_hours_skips_the_pair(db, config, broker, closed_market):
+    if closed_market:
+        now = datetime(2026, 6, 1, 12, tzinfo=UTC)  # Monday
+        friday_close = datetime(2026, 5, 29, 21, tzinfo=UTC)
+        missing = [friday_close + hour * HOUR for hour in range(48)]
+    else:
+        now = NOW  # Wednesday
+        missing = [NOW - hour * HOUR for hour in range(7, 11)]
+    seed(db, end=now, count=400)
+    db.executemany("DELETE FROM crypto_observations WHERE interval = '1h' AND open_time = ?",
+                   [(at.isoformat(),) for at in missing])
+    run(db, config, now)
+    if closed_market:
+        assert decision(db)["action"] == "open"
+    else:
+        assert decision(db)["action"] == "skip"
+        assert decision(db)["reason"].startswith("hole in hourly prices: 4.0 market hours missing")
+        assert not intents(db)
+
+
+def test_forced_closes_stay_in_the_report_but_not_in_learning(config):
+    with closing(sqlite3.connect(":memory:")) as old:
+        old.execute("""CREATE TABLE fx_learner_trades (
+            intent_id INTEGER PRIMARY KEY, instrument TEXT NOT NULL, label TEXT NOT NULL,
+            side TEXT NOT NULL, volume REAL NOT NULL, opened_at TEXT NOT NULL,
+            closed_at TEXT NOT NULL, net_pnl REAL NOT NULL, net_return REAL NOT NULL)""")
+        old.executemany("INSERT INTO fx_learner_trades VALUES (?, ?, 'strategy A', 'long', 0.1, ?, ?, 1, 0.001)",
+                        [(i, EUR, (NOW - 2 * HOUR).isoformat(), (NOW - HOUR).isoformat()) for i in range(11, 21)])
+        fx_learner.init_tables(old)
+        forced = [row[0] for row in old.execute("SELECT intent_id FROM fx_learner_trades WHERE counts = 0")]
+        assert forced == list(range(12, 20))
+        assert fx_learner._trade_evidence(old, EUR, NOW, config["learner"])["strategy A"][2] == 2
+        assert "Finished trades: 10" in fx_learner.report(old)
+
+
+def test_trade_held_over_a_weekend_is_scored_by_market_hours(db, config):
+    opened = datetime(2026, 5, 29, 20, tzinfo=UTC)  # Friday, one market hour before the close
+    closed = datetime(2026, 6, 1, 0, tzinfo=UTC)  # three market hours after the Sunday open
+    db.execute("""INSERT INTO fx_learner_trades
+        (intent_id, instrument, label, side, volume, opened_at, closed_at, net_pnl, net_return)
+        VALUES (1, ?, 'strategy A', 'long', 0.1, ?, ?, 8, 0.0008)""", (EUR, opened.isoformat(), closed.isoformat()))
+    total, weight, _ = fx_learner._trade_evidence(db, EUR, closed, config["learner"])["strategy A"]
+    assert weight == 3 * 4  # trade_weight x 4 market hours, not 52 clock hours
+    assert total == pytest.approx(weight * 0.0008 / 4)

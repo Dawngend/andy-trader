@@ -1177,3 +1177,23 @@ def test_non_demo_account_refuses_both_opens_and_closes(db, tmp_path, monkeypatc
     assert fake.sent_requests == []
     statuses = dict(db.execute("SELECT intent_id, status FROM fx_demo_orders").fetchall())
     assert [statuses[i["id"]] for i in (close, new_open, late_close)] == ["blocked"] * 3
+
+
+def test_drift_from_the_reference_refuses_a_new_trade_but_not_a_close(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)  # max_price_drift_bps = 10
+    fake = FakeMT5()  # live ask 1.10005
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+    close = add_held_position(db, fake, cfg, "held|EUR-USD")
+    with db:
+        db.execute("UPDATE fx_order_intents SET reference_price = 1.0 WHERE id = ?", (close["id"],))
+    far = add_intent(db, slot="far|EUR-USD", reference_price=1.0978)  # about 20 bps away
+    near = add_intent(db, slot="near|EUR-USD", reference_price=1.0999)
+
+    counts = mt5_demo_sender.run_once(db, cfg, NOW, 0)
+
+    assert counts == {"filled": 2, "failed": 0, "rejected_at_send": 1, "blocked": 0}
+    status, note = db.execute("SELECT status, note FROM fx_demo_orders WHERE intent_id = ?", (far["id"],)).fetchone()
+    assert status == "rejected_at_send"
+    assert note.startswith("price drift 20.50 bps exceeds max_price_drift_bps 10")
+    slippage, = db.execute("SELECT slippage_bps FROM fx_demo_fills WHERE intent_id = ?", (near["id"],)).fetchone()
+    assert slippage == pytest.approx((1.10005 - 1.0999) / 1.0999 * 10_000)

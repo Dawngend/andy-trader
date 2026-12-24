@@ -78,8 +78,10 @@ def seed_settled_signals(connection, days: int, *, start: date = date(2026, 1, 1
         strat_ret = 0.002 if offset % 2 == 0 else 0.004
         null_ret = -0.001 if offset % 2 == 0 else 0.001
         for inst in ("EUR-USD", "GBP-USD"):
-            rows.append((inst, LABEL, day, 1, 1.0, day, next_day, 1.0 + strat_ret, strat_ret, NOW.isoformat()))
-            rows.append((inst, NULL_LABEL, day, 1, 1.0, day, next_day, 1.0 + null_ret, null_ret, NOW.isoformat()))
+            rows.append((inst, LABEL, day, 1, 1.0, fx_gate._FIRST_CLEAN_SIGNAL_AT, next_day, 1.0 + strat_ret,
+                         strat_ret, NOW.isoformat()))
+            rows.append((inst, NULL_LABEL, day, 1, 1.0, fx_gate._FIRST_CLEAN_SIGNAL_AT, next_day, 1.0 + null_ret,
+                         null_ret, NOW.isoformat()))
     with connection:
         connection.executemany(
             """

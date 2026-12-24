@@ -665,7 +665,6 @@ def _fx_decisions(connection: sqlite3.Connection) -> list[dict[str, str]]:
         "nonpositive best score": "No strategy had a positive score.",
         "strategy target is flat": "The strategy calls for no trade.",
         "positive score and no learner position": "The strategy scored above zero and has no open trade.",
-        "missing usable daily close for drift check": "No usable daily price to check how far the price has moved.",
         "below minimum lot": "The trade would be smaller than the broker allows.",
     }
     return [
