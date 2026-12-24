@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from andy_trader import fx_book, fx_calendar, fx_forward, fx_gate, fx_orders
+from andy_trader import fx_book, fx_calendar, fx_forward, fx_gate, fx_orders, mt5_demo_sender
 from andy_trader.store import Candle, connect, record_observations
 
 
@@ -259,7 +259,7 @@ def test_expiry_boundary_exact_passes_one_second_later_fails(db, tmp_path, monke
     assert "expired" in after_limit.reasons[0]
 
 
-def test_kill_switch_rejects_open_and_close_and_removing_allows_again(db, tmp_path, monkeypatch):
+def test_kill_switch_rejects_open_but_never_a_close(db, tmp_path, monkeypatch):
     monkeypatch.setattr(fx_orders, "gate_verdict", allow_gate)
     record_close(db, "EUR-USD", 1.10)
     insert_position(db, slot=f"{LABEL}|EUR-USD", entry_price=1.10, entry_time=OPEN_NOW)
@@ -270,11 +270,11 @@ def test_kill_switch_rejects_open_and_close_and_removing_allows_again(db, tmp_pa
 
     switch_path = tmp_path / "kill.switch"
     switch_path.write_text("engaged", encoding="utf-8")
-    for intent in (open_intent, close_intent):
-        decision = fx_orders.evaluate_intent(db, intent, cfg, OPEN_NOW)
-        assert decision.decision == "rejected"
-        assert len(decision.reasons) == 1
-        assert "kill switch" in decision.reasons[0]
+    blocked = fx_orders.evaluate_intent(db, open_intent, cfg, OPEN_NOW)
+    assert blocked.decision == "rejected"
+    assert len(blocked.reasons) == 1
+    assert "kill switch" in blocked.reasons[0]
+    assert fx_orders.evaluate_intent(db, close_intent, cfg, OPEN_NOW).decision == "would_send"
 
     switch_path.unlink()
     for intent in (open_intent, close_intent):
@@ -416,13 +416,14 @@ def test_size_and_leverage_checks_fail_independently(db, tmp_path, monkeypatch):
     assert exact_limits.decision == "would_send"
 
 
-def test_orders_per_hour_counts_only_recent_would_send_of_same_instrument(db, tmp_path, monkeypatch):
+def test_hourly_limit_counts_new_trades_over_all_pairs_and_never_blocks_a_close(db, tmp_path, monkeypatch):
     monkeypatch.setattr(fx_orders, "gate_verdict", allow_gate)
     record_close(db, "EUR-USD", 1.10)
     record_close(db, "GBP-USD", 1.25)
     fx_orders.init_tables(db)
+    mt5_demo_sender.init_tables(db)
 
-    def seed_decided(slot: str, instrument: str, checked_at: datetime, decision: str) -> None:
+    def seed_decided(slot: str, instrument: str, checked_at: datetime, decision: str, action: str = "open") -> int:
         created = checked_at.isoformat()
         expires = (checked_at + timedelta(seconds=300)).isoformat()
         with db:
@@ -431,9 +432,9 @@ def test_orders_per_hour_counts_only_recent_would_send_of_same_instrument(db, tm
                 INSERT INTO fx_order_intents (
                     source, book_id, slot, action, instrument, label, side, lots,
                     leverage, stop_price, target_price, reference_price, created_at, expires_at
-                ) VALUES ('fx_book', ?, ?, 'open', ?, ?, 'long', 0.1, 10.0, NULL, NULL, 1.10, ?, ?)
+                ) VALUES ('fx_book', ?, ?, ?, ?, ?, 'long', 0.1, 10.0, NULL, NULL, 1.10, ?, ?)
                 """,
-                (BOOK_ID, slot, instrument, LABEL, created, expires),
+                (BOOK_ID, slot, action, instrument, LABEL, created, expires),
             )
             db.execute(
                 """
@@ -442,30 +443,42 @@ def test_orders_per_hour_counts_only_recent_would_send_of_same_instrument(db, tm
                 """,
                 (cur.lastrowid, checked_at.isoformat(), decision),
             )
+        return int(cur.lastrowid)
 
-    # 1. Old would_send on EUR-USD (exact 3600s ago -> outside last hour).
+    def seed_order_status(intent_id: int, status: str) -> None:
+        with db:
+            db.execute(
+                "INSERT INTO fx_demo_orders (intent_id, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (intent_id, status, OPEN_NOW.isoformat(), OPEN_NOW.isoformat()),
+            )
+
+    # Counted: approved opens from the last hour, on two different pairs.
+    seed_decided("a|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=4), "would_send")
+    seed_decided("b|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=3), "would_send")
+    # Not counted: too old, rejected, a close, an approval that expired without being sent,
+    # and an approval the sender refused.
     seed_decided("old|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(seconds=3600), "would_send")
-    # 2. Recent rejected on EUR-USD (must not count).
-    seed_decided("rej|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=5), "rejected")
-    # 3. Recent would_send on GBP-USD (different instrument, must not count).
-    seed_decided("other|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=5), "would_send")
-    # 4. One recent would_send on EUR-USD (counts = 1).
-    seed_decided("recent1|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=10), "would_send")
+    seed_decided("rej|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=2), "rejected")
+    seed_decided("shut|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=2), "would_send", action="close")
+    stale = seed_decided("stale|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=30), "would_send")
+    refused = seed_decided("refused|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=1), "would_send")
+    seed_order_status(refused, "rejected_at_send")
 
     insert_position(db, slot="new|EUR-USD", instrument="EUR-USD", entry_price=1.10, entry_time=OPEN_NOW)
+    insert_trade(db, slot="done|EUR-USD", exit_price=1.10, exit_time=OPEN_NOW)
     fx_orders.create_intents(db, BOOK_ID, OPEN_NOW, expiry_seconds=300)
-    candidate = fetch_intents(db)[-1]
+    by_slot = {intent["slot"]: intent for intent in fetch_intents(db)}
+    new_open, close = by_slot["new|EUR-USD"], by_slot["done|EUR-USD"]
+    cfg = make_config(tmp_path, max_orders_per_hour=3)
 
-    # Limit 2: only 1 recent would_send on EUR-USD -> passes.
-    cfg_two = make_config(tmp_path, max_orders_per_hour=2)
-    assert fx_orders.evaluate_intent(db, candidate, cfg_two, OPEN_NOW).decision == "would_send"
+    assert fx_orders.evaluate_intent(db, new_open, cfg, OPEN_NOW).decision == "would_send"
 
-    # Add a second recent would_send on EUR-USD (counts = 2 >= limit 2 -> rejected).
-    seed_decided("recent2|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=1), "would_send")
-    decision = fx_orders.evaluate_intent(db, candidate, cfg_two, OPEN_NOW)
+    # A sent open still counts after its intent expired.
+    seed_order_status(stale, "filled")
+    decision = fx_orders.evaluate_intent(db, new_open, cfg, OPEN_NOW)
     assert decision.decision == "rejected"
-    assert len(decision.reasons) == 1
-    assert "last hour" in decision.reasons[0]
+    assert decision.reasons == ("3 new trades in the last hour >= max_orders_per_hour 3",)
+    assert fx_orders.evaluate_intent(db, close, cfg, OPEN_NOW).decision == "would_send"
 
 
 def test_exposure_cap_hand_calculated_rejects_usd_stack_and_allows_offset(db, tmp_path, monkeypatch):

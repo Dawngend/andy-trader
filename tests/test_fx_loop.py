@@ -167,7 +167,7 @@ def _sample_config(tmp_path: Path) -> dict[str, object]:
         "kill_switch_path": str(tmp_path / "kill.switch"),
         "max_lots_per_order": 1.0,
         "max_leverage": 20.0,
-        "max_orders_per_hour": 5,
+        "max_orders_per_hour": 12,
         "max_price_drift_bps": 10.0,
         "expiry_seconds": 300.0,
         "magic": 202612,
@@ -411,37 +411,71 @@ def test_unavailable_terminal_skips_price_dependent_steps(
     assert all(detail == f"skipped: {reason}" for _, ok, detail in rows if not ok)
 
 
-def test_collect_open_market_failure_skips_sender_without_calling_run_once(tmp_path, monkeypatch):
+def test_failed_download_blocks_only_new_trades_on_that_traded_pair(tmp_path, monkeypatch):
     _, _, db_path, cfg, mt5_cfg = _write_configs_and_db(tmp_path)
-    fake_mt5 = FakeMT5(trade_mode=FakeMT5.ACCOUNT_TRADE_MODE_DEMO, rates_by_tf={})
+    cfg["instruments"] = ["EUR-USD", "GBP-USD"]
+    mt5_cfg["symbol_map"] = {"EUR-USD": "EURUSD", "GBP-USD": "GBPUSD", "EUR-JPY": "EURJPY"}
+    monkeypatch.setenv("FX_PRICE_VENUE", cfg["venue"])
+    bar = {"time": (OPEN_NOW - timedelta(hours=2)).timestamp(), "open": 1.1, "high": 1.1, "low": 1.1,
+           "close": 1.1, "tick_volume": 10, "spread": 1}
+
+    class PartlyFailingMT5(FakeMT5):
+        def copy_rates_range(self, symbol, timeframe, start, end):
+            return [] if symbol in ("GBPUSD", "EURJPY") else [bar]
+
+    fake_mt5 = PartlyFailingMT5()
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_mt5)
-    waits = []
-    monkeypatch.setattr(mt5_collector.time, "sleep", waits.append)
+    monkeypatch.setattr(mt5_collector.time, "sleep", lambda _: None)
+
+    def add_intents_then_run_real_step(ctx):
+        conn = ctx["connection"]
+        for instrument, action, price in (("GBP-USD", "open", 1.25), ("GBP-USD", "close", 1.25),
+                                          ("EUR-USD", "open", 1.1)):
+            conn.execute(
+                """
+                INSERT INTO fx_order_intents (
+                    source, book_id, slot, action, instrument, label, side, lots,
+                    leverage, stop_price, target_price, reference_price, created_at, expires_at
+                ) VALUES ('fx_learner', 'learner', ?, ?, ?, 'momentum(lookback=20)', 'long', 0.1,
+                          10.0, NULL, NULL, ?, ?, ?)
+                """,
+                (f"{action}|{instrument}", action, instrument, price, OPEN_NOW.isoformat(),
+                 (OPEN_NOW + timedelta(minutes=5)).isoformat()),
+            )
+        return fx_loop._step_intents(ctx)
 
     sender_calls = []
-    monkeypatch.setattr(mt5_demo_sender, "run_once", lambda *a, **k: sender_calls.append(True))
-
-    order: list[str] = []
-    steps = {
-        name: (lambda n: (lambda ctx: (order.append(n), f"{n} ok")[1]))(name)
-        for name in ("signals", "volatility", "gate", "book", "intents")
-    }
+    steps = _recording_steps([], overrides={
+        "intents": add_intents_then_run_real_step,
+        "sender": lambda ctx: sender_calls.append(True),
+    })
+    del steps["collect"]
 
     with closing(connect(db_path)) as conn:
+        fx_loop._init_all_tables(conn)
+        prior_day = (OPEN_NOW - timedelta(days=1)).replace(hour=0).isoformat()
+        record_observations(conn, [
+            Candle("EUR-USD", "mt5_demo", "1d", prior_day, 1.1, 1.1, 1.1, 1.1, 1.0),
+            Candle("GBP-USD", "mt5_demo", "1d", prior_day, 1.25, 1.25, 1.25, 1.25, 1.0),
+        ], observed_at=OPEN_NOW.isoformat())
         results = fx_loop.run_loop(conn, cfg, mt5_cfg, OPEN_NOW, steps=steps)
-        degraded = conn.execute(
-            "SELECT instrument, interval FROM crypto_observations WHERE degraded = 1 ORDER BY interval"
-        ).fetchall()
+        decisions = {
+            slot: (decision, reasons)
+            for slot, decision, reasons in conn.execute(
+                """SELECT i.slot, d.decision, d.reasons FROM fx_order_decisions d
+                   JOIN fx_order_intents i ON i.id = d.intent_id"""
+            )
+        }
 
-    assert fake_mt5.shutdown_calls == 1
-    assert 0 < sum(waits) < 90
-    assert [tuple(row) for row in degraded] == [("EUR-USD", "1d"), ("EUR-USD", "1h")]
-    assert order == ["signals", "volatility", "gate", "book", "intents"]
-    assert sender_calls == []
-    assert results[0].step == "collect" and results[0].ok is False and results[0].fatal is False
-    assert "failed=2" in results[0].detail
-    assert results[-1].step == "sender" and results[-1].ok is False
-    assert results[-1].detail == "skipped: collect"
+    # EUR-JPY is collected but not traded, so its failure does not count.
+    assert results[0].step == "collect" and results[0].ok
+    assert results[0].detail.endswith("new_trades_blocked=GBP-USD")
+    assert sender_calls == [True]
+    assert decisions == {
+        "open|GBP-USD": ("rejected", "price download failed for GBP-USD"),
+        "close|GBP-USD": ("would_send", ""),
+        "open|EUR-USD": ("would_send", ""),
+    }
 
 
 def test_non_demo_account_at_collect_stops_run_and_exits_nonzero(tmp_path, monkeypatch):
@@ -665,9 +699,9 @@ def test_empty_eligible_still_runs_book_and_calls_sender(tmp_path, monkeypatch):
     sender_invocations = []
     real_run_once = mt5_demo_sender.run_once
 
-    def spy_run_once(connection, config, now):
+    def spy_run_once(connection, config, now, server_utc_offset_hours):
         sender_invocations.append(now)
-        return real_run_once(connection, config, now)
+        return real_run_once(connection, config, now, server_utc_offset_hours)
 
     monkeypatch.setattr(mt5_demo_sender, "run_once", spy_run_once)
 
