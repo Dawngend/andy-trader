@@ -3,15 +3,10 @@
 Serves one page over plain HTTP on 127.0.0.1, never the network -- this reads
 your live trading database and has no reason to ever leave your machine.
 
-**What this shows and what it does not.** Live collected prices, every
-prediction as it is logged and settled, the running Brier-skill scoreboard per
-predictor, the CT-07 model registry (every retrain, promoted or rejected, with
-its holdout score), and CT-08's paper portfolios (simulated cash and position
-per predictor, real trading costs, an append-only equity curve). Every dollar
-shown is simulated -- `andy_trader.portfolio` never touches a real exchange
-account, and paper trading only happens for a (predictor, instrument) pair you
-have explicitly run a cycle for. Nothing trades itself into existence just by
-this dashboard being open.
+**What this shows and what it does not.** Forex demo trades, crypto paper books,
+live collected prices, logged and settled predictions, the Brier-skill
+scoreboard, the model registry, and the older paper portfolio charts. Every
+dollar shown is simulated; the dashboard never connects to a trading terminal.
 
 No third-party dependencies: stdlib http.server + sqlite3 + string templating,
 matching the rest of the project.
@@ -19,7 +14,8 @@ matching the rest of the project.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from contextlib import closing
+from datetime import UTC, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
@@ -27,18 +23,22 @@ from pathlib import Path
 import sqlite3
 import statistics
 import sys
+import threading
+import time
 from typing import Sequence
 
 from andy_trader.env import REPO_ROOT, load_env_file
-from andy_trader.predict import DEFAULT_MAX_DATA_AGE_MINUTES, load_closes, score_all
+from andy_trader.predict import DEFAULT_MAX_DATA_AGE_MINUTES, score_all
 from andy_trader.store import (
-    connect,
+    BUSY_TIMEOUT_SECONDS,
     default_database_path,
     fetch_settled,
     settlement_lag_minutes,
 )
+from andy_trader.total_pnl import _table_exists, collect_all_groups, format_money, get_baseline
 
 DEFAULT_PORT = 8787
+STATE_CACHE_SECONDS = 60  # one full read of the 2 GB database takes about 20 seconds
 RECENT_PREDICTIONS_LIMIT = 40
 RECENT_REGISTRY_LIMIT = 20
 
@@ -61,6 +61,27 @@ def _scheduled_series() -> tuple[tuple[str, str], ...]:
     return tuple(sorted({*regular, *fast}))
 
 
+def _observation_values(connection: sqlite3.Connection, instrument: str | None = None):
+    # Seek past each index prefix instead of walking every bar for DISTINCT.
+    if instrument is None:
+        sql = "SELECT instrument FROM crypto_observations WHERE instrument > ? ORDER BY instrument LIMIT 1"
+        prefix = ()
+    else:
+        sql = ("SELECT interval FROM crypto_observations WHERE instrument = ? AND interval > ? "
+               "ORDER BY interval LIMIT 1")
+        prefix = (instrument,)
+    value = ""
+    while (entry := connection.execute(sql, (*prefix, value)).fetchone()) is not None:
+        value = entry[0]
+        yield value
+
+
+def _observed_series(connection: sqlite3.Connection):
+    for instrument in _observation_values(connection):
+        for interval in _observation_values(connection, instrument):
+            yield instrument, interval
+
+
 def _collector_health(
     connection: sqlite3.Connection,
     now: datetime,
@@ -74,24 +95,24 @@ def _collector_health(
     series are reported for backwards-compatible diagnostic use.
     """
 
-    rows = connection.execute(
-        """
-        SELECT instrument, interval,
-               MAX(last_seen_at) AS last_seen_at,
-               MAX(open_time) AS latest_bar_at
-        FROM crypto_observations
-        WHERE degraded = 0 AND close IS NOT NULL
-        GROUP BY instrument, interval
-        ORDER BY instrument, interval
-        """
-    ).fetchall()
-    by_key = {(row["instrument"], row["interval"]): row for row in rows}
-    selected = sorted(by_key) if expected_series is None else sorted(set(expected_series))
+    selected = _observed_series(connection) if expected_series is None else sorted(set(expected_series))
     series = []
     most_recent = None
     for instrument, interval in selected:
-        row = by_key.get((instrument, interval))
-        if row is None:
+        # Bound the lookup even if the latest collection attempts all failed.
+        row = connection.execute("""
+            SELECT MAX(last_seen_at) AS last_seen_at, MAX(open_time) AS latest_bar_at
+            FROM (
+                SELECT last_seen_at, open_time, degraded, close
+                FROM crypto_observations INDEXED BY crypto_observations_lookup
+                WHERE instrument = ? AND interval = ?
+                ORDER BY open_time DESC LIMIT 128
+            )
+            WHERE degraded = 0 AND close IS NOT NULL
+        """, (instrument, interval)).fetchone()
+        if row["latest_bar_at"] is None:
+            if expected_series is None:
+                continue
             series.append(
                 {
                     "instrument": instrument,
@@ -111,7 +132,7 @@ def _collector_health(
         latest_bar_at = row["latest_bar_at"]
         data_age_seconds = _seconds_since(latest_bar_at, now)
         interval_seconds = {"1m": 60, "1h": 3600, "4h": 14_400, "1d": 86_400}.get(
-            row["interval"], 0
+            interval, 0
         )
         # Bar open_time naturally trails the wall clock by up to one complete
         # interval. Twenty extra minutes covers the 15-minute scheduler plus a
@@ -119,8 +140,8 @@ def _collector_health(
         data_stale = data_age_seconds > interval_seconds + 20 * 60
         series.append(
             {
-                "instrument": row["instrument"],
-                "interval": row["interval"],
+                "instrument": instrument,
+                "interval": interval,
                 "last_seen_at": last_seen_at,
                 "age_seconds": age_seconds,
                 "stale": age_seconds > 20 * 60,  # scheduled cycle runs every 15 min
@@ -205,23 +226,35 @@ def _recent_predictions(connection: sqlite3.Connection) -> list[dict[str, object
 
 
 def _latest_prices(connection: sqlite3.Connection) -> list[dict[str, object]]:
-    rows = connection.execute(
-        """
-        SELECT instrument, interval, close, open_time
-        FROM (
-            SELECT instrument, interval, close, open_time, venue, times_seen,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY instrument, interval
-                       ORDER BY open_time DESC, times_seen DESC, venue ASC
-                   ) AS rank
-            FROM crypto_observations
-            WHERE degraded = 0 AND close IS NOT NULL
-        )
-        WHERE rank = 1
-        ORDER BY instrument, interval
-        """
-    ).fetchall()
-    return [dict(row) for row in rows]
+    prices = []
+    for instrument, interval in _observed_series(connection):
+        price = connection.execute("""
+            SELECT instrument, interval, close, open_time
+            FROM crypto_observations INDEXED BY crypto_observations_lookup
+            WHERE instrument = ? AND interval = ? AND degraded = 0 AND close IS NOT NULL
+            ORDER BY open_time DESC, times_seen DESC, venue ASC LIMIT 1
+        """, (instrument, interval)).fetchone()
+        if price is not None:
+            prices.append(dict(price))
+    return prices
+
+
+def _chart_prices(connection: sqlite3.Connection, instrument: str) -> list[dict[str, object]]:
+    prices = []
+    with closing(connection.execute("""
+        SELECT open_time, close
+        FROM crypto_observations INDEXED BY crypto_observations_lookup
+        WHERE instrument = ? AND interval = '1h' AND degraded = 0 AND close IS NOT NULL
+          AND (venue != 'coingecko' OR strftime('%M:%S', open_time) = '00:00')
+        ORDER BY open_time DESC, times_seen DESC, venue ASC, first_seen_at DESC
+    """, (instrument,))) as rows:
+        for stamp, price in rows:
+            if not prices or stamp != prices[-1]["time"]:
+                prices.append({"time": stamp, "close": price})
+                if len(prices) == 200:
+                    break
+    prices.reverse()
+    return prices
 
 
 def _scoreboard(
@@ -448,10 +481,7 @@ def _portfolios(
         latest_equity = curve[-1]["equity"] if curve else float(row["cash"])
         starting_equity = float(row["starting_cash"])
         risk_state = _risk_state(connection, predictor=predictor, instrument=instrument)
-        price_series = [
-            {"time": open_time, "close": close}
-            for open_time, close in load_closes(connection, instrument, interval="1h", limit=200)
-        ]
+        price_series = _chart_prices(connection, instrument)
         summaries.append(
             {
                 "predictor": predictor,
@@ -518,6 +548,234 @@ def _json_safe(value: object) -> object:
     return value
 
 
+def _read_only(path: Path, timeout: float = BUSY_TIMEOUT_SECONDS) -> sqlite3.Connection:
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=timeout)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def _manila(stamp: str) -> str:
+    when = datetime.fromisoformat(stamp)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return when.astimezone(timezone(timedelta(hours=8))).strftime("%d %b %Y, %H:%M")
+
+
+def _fx_strategy(label: str) -> str:
+    family, _, args = label.rstrip(")").partition("(")
+    settings = dict(item.split("=", 1) for item in args.split(", ") if "=" in item)
+    if family == "trend_ma" and {"fast", "slow"} <= settings.keys():
+        return f"Moving-average trend ({settings['fast']} and {settings['slow']} hours)"
+    names = {"trend_ma": "Moving-average trend", "momentum": "Momentum",
+             "breakout": "Price breakout", "mean_reversion": "Return to the average"}
+    name = names.get(family, "Other strategy")
+    hours = settings.get("lookback") or settings.get("window")
+    if hours and "entry_z" in settings and "exit_z" in settings:
+        return (f"{name} ({hours} hours; enter {settings['entry_z']} and exit "
+                f"{settings['exit_z']} standard deviations from average)")
+    return f"{name} ({hours} hours)" if hours else name
+
+
+def _fx_loop_status(connection: sqlite3.Connection, now: datetime) -> str:
+    from andy_trader.fx_loop import STEP_ORDER
+
+    if _table_exists(connection, "fx_loop_runs"):
+        last = connection.execute("""
+            SELECT MIN(started_at) AS started_at, SUM(ok) AS passed FROM fx_loop_runs
+            WHERE run_id = (SELECT run_id FROM fx_loop_runs ORDER BY id DESC LIMIT 1)
+        """).fetchone()
+        if last["started_at"] is not None:
+            stamp, passed = last
+            minutes = max(0, int(_seconds_since(stamp, now) / 60))
+            if minutes < 1:
+                age = "just now"
+            elif minutes < 60:
+                age = f"{minutes} {'minute' if minutes == 1 else 'minutes'} ago"
+            else:
+                hours = minutes // 60
+                age = f"{hours} {'hour' if hours == 1 else 'hours'} ago"
+            steps = len(STEP_ORDER)
+            status = f"all {steps} steps ok" if passed == steps else f"{passed} of {steps} steps ok"
+            return f"Ran {age}, {status} ({_manila(stamp)})."
+    return "No loop has been recorded yet."
+
+
+def _fx_open_trades(connection: sqlite3.Connection) -> list[dict[str, object]]:
+    from andy_trader.fx_learner import _Skip, _broker_spec
+    from andy_trader.instruments import get_instrument
+
+    if not all(_table_exists(connection, table) for table in ("fx_order_intents", "fx_demo_fills")):
+        return []
+    trades = connection.execute("""
+        SELECT i.instrument, i.label, i.side, i.stop_price, i.target_price, f.filled_at, f.fill_price,
+               f.volume - COALESCE((
+                   SELECT SUM(c.volume) FROM fx_demo_fills c
+                   WHERE c.position_ticket = f.position_ticket AND c.action = 'close' AND c.id > f.id
+               ), 0) AS lots
+        FROM fx_order_intents i
+        JOIN fx_demo_fills f ON f.intent_id = i.id
+        LEFT JOIN fx_learner_trades t ON t.intent_id = i.id
+        WHERE i.source = 'fx_learner' AND i.action = 'open' AND t.intent_id IS NULL
+          AND f.position_ticket IS NOT NULL
+        ORDER BY f.filled_at DESC, f.id DESC
+    """)
+    has_prices = _table_exists(connection, "crypto_observations")
+    has_specs = _table_exists(connection, "mt5_symbol_specs")
+    result = []
+    for trade in trades:
+        if trade["lots"] <= 1e-9:
+            continue
+        instrument = trade["instrument"]
+        info = get_instrument(instrument)
+        price = connection.execute("""
+            SELECT close, open_time, venue FROM crypto_observations
+            WHERE instrument = ? AND degraded = 0 AND close > 0
+            ORDER BY open_time DESC, last_seen_at DESC, rowid DESC LIMIT 1
+        """, (instrument,)).fetchone() if has_prices else None
+        pnl = None
+        if price is not None:
+            contract_size = info.contract_size
+            if has_specs:
+                try:
+                    contract_size = _broker_spec(connection, instrument, {"venue": price["venue"]}).contract_size
+                except _Skip:
+                    pass
+            if contract_size is not None:
+                direction = 1 if trade["side"] == "long" else -1
+                pnl = direction * (price["close"] - trade["fill_price"]) * trade["lots"] * contract_size
+        result.append({
+            "pair": instrument.replace("-", "/"), "strategy": _fx_strategy(trade["label"]),
+            "side": "Buy" if trade["side"] == "long" else "Sell", "lots": trade["lots"],
+            "opened": _manila(trade["filled_at"]), "stop": trade["stop_price"], "target": trade["target_price"],
+            "price": price["close"] if price is not None else None,
+            "price_time": _manila(price["open_time"]) if price is not None else None,
+            "approx_result": pnl, "currency": info.quote_currency,
+        })
+    return result
+
+
+def _fx_decisions(connection: sqlite3.Connection) -> list[dict[str, str]]:
+    if not _table_exists(connection, "fx_learner_decisions"):
+        return []
+    actions = {"close": "Plan to close", "hold": "Keep open", "flat": "Stay out", "skip": "Skip this round"}
+    reasons = {
+        "real position matches target": "The demo trade already matches the strategy.",
+        "target changed; wait for confirmed exit before opening": "The strategy changed direction; wait until the trade closes.",
+        "unmapped position with demo magic on symbol": "A demo trade on this pair could not be identified.",
+        "nonpositive best score": "No strategy had a positive score.",
+        "strategy target is flat": "The strategy calls for no trade.",
+        "positive score and no learner position": "The strategy scored above zero and has no open trade.",
+        "missing usable daily close for drift check": "No usable daily price to check how far the price has moved.",
+        "below minimum lot": "The trade would be smaller than the broker allows.",
+    }
+    return [
+        {"pair": pair.replace("-", "/"), "time": _manila(stamp),
+         "action": ("Plan to buy" if target == 1 else "Plan to sell") if action == "open"
+         else actions.get(action, "Unknown decision"),
+         "reason": reasons.get(reason) or (
+             (reason or "No reason was recorded.")
+             .replace("mt5_demo", "the demo broker")
+             .replace("JSON", "stored data")
+         )}
+        for stamp, pair, action, target, reason in connection.execute("""
+            SELECT decided_at, instrument, action, target, reason FROM (
+                SELECT decided_at, instrument, action, target, reason,
+                       row_number() OVER (PARTITION BY instrument ORDER BY decided_at DESC, rowid DESC) AS n
+                FROM fx_learner_decisions
+            ) WHERE n = 1 ORDER BY instrument
+        """)
+    ]
+
+
+def _forex_overview(path: Path, now: datetime) -> dict[str, object]:
+    if not path.is_file():
+        return {"message": "The forex demo database is missing."}
+    try:
+        with closing(_read_only(path, timeout=0.5)) as connection:
+            opened = []
+            finished = []
+            if _table_exists(connection, "fx_learner_trades"):
+                opened = _fx_open_trades(connection)
+                finished = [
+                    {"pair": pair.replace("-", "/"), "strategy": _fx_strategy(label),
+                     "side": "Buy" if side == "long" else "Sell", "lots": lots,
+                     "closed": _manila(stamp), "result": pnl}
+                    for pair, label, side, lots, stamp, pnl in connection.execute("""
+                        SELECT instrument, label, side, volume, closed_at, net_pnl
+                        FROM fx_learner_trades ORDER BY closed_at DESC, intent_id DESC
+                    """)
+                ]
+            return {
+                "message": "" if opened or finished else "No forex demo trades have been recorded yet.",
+                "loop": _fx_loop_status(connection, now), "open": opened, "finished": finished,
+                "finished_total": math.fsum(trade["result"] for trade in finished),
+                "decisions": _fx_decisions(connection),
+            }
+    except sqlite3.Error as exc:
+        if (exc.sqlite_errorcode & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return {"message": "The forex demo database is locked right now."}
+        return {"message": "The forex demo database could not be read."}
+
+
+def _book_name(name: str) -> str:
+    names = {
+        "complete_set": "Matching bets", "bond_book": "High-probability bets",
+        "price_target_book": "Price-target bets", "copy_book": "Copied bets",
+        "acct500": "Separate $500 test book", "trend40": "40-day trend",
+        "trend40_nostop": "40-day trend, no daily stop",
+        "acct500_copy_v2": "Separate $500 copied-bets book",
+        "trend_vote": "Trend vote", "probe": "Prediction test (1×)",
+        "probe_x10": "Prediction test (10×)", "llm:agent": "AI predictions",
+        "model:promoted": "Selected prediction model", "fast:continuation": "Fast price momentum",
+    }
+    return names.get(name, name.replace("_", " ").replace(":", " ").capitalize())
+
+
+def _betting_decisions(connection: sqlite3.Connection) -> list[dict[str, str]]:
+    from andy_trader.learning_rule import _stat
+
+    if not _table_exists(connection, "learning_rule_journal"):
+        return []
+    names = {"price_target_no": "Price target: No", "price_target_yes": "Price target: Yes",
+             "up_down": "Up or down", "above_below": "Above or below", "other": "Other markets"}
+    decisions = []
+    for key, stamp, count, average in connection.execute("""
+        SELECT strategy_key, decided_at, events, mean FROM (
+            SELECT *, row_number() OVER (PARTITION BY strategy_key ORDER BY id DESC) AS n
+            FROM learning_rule_journal
+        ) WHERE n = 1 AND decision = 'cut' AND applied = 1 ORDER BY strategy_key
+    """):
+        book, _, strategy = key.partition(":")
+        name = _book_name(f"{book}_book")
+        if strategy:
+            name += f" — {names.get(strategy, strategy.replace('_', ' '))}"
+        results = "result" if count == 1 else "results"
+        decisions.append({"name": name, "time": _manila(stamp),
+                          "decision": f"Stopped betting: {count:,} {results}, average {_stat(average)}"})
+    return decisions
+
+
+def _crypto_overview(connection: sqlite3.Connection) -> dict[str, object]:
+    *groups, total = collect_all_groups(connection, read_books=None)  # read only: no requests, no saving
+    baseline = get_baseline(connection)
+    positions = {}
+    if _table_exists(connection, "paper_portfolio_state"):
+        positions = dict(connection.execute("""
+            SELECT predictor, SUM(position_qty != 0) FROM paper_portfolio_state GROUP BY predictor
+        """))
+    return {
+        "since_zero": format_money(total.pnl - baseline[1], show_sign=True) if baseline else None,
+        "zero_time": _manila(baseline[0]) if baseline else None,
+        "books": [
+            {"name": _book_name(group.name), "profit": format_money(group.pnl, show_sign=True),
+             "positions": positions.get(group.name, group.open_count)}
+            for group in groups
+            if group.newest_time is not None or positions.get(group.name)
+        ],
+        "decisions": _betting_decisions(connection),
+    }
+
+
 def build_dashboard_state(connection: sqlite3.Connection) -> dict[str, object]:
     """Pure, read-only snapshot of everything the dashboard displays.
 
@@ -538,6 +796,7 @@ def build_dashboard_state(connection: sqlite3.Connection) -> dict[str, object]:
     )
     return {
         "generated_at": now_iso,
+        "crypto_overview": _crypto_overview(connection),
         "collector_health": _collector_health(
             connection, now, expected_series=_scheduled_series()
         ),
@@ -565,6 +824,7 @@ _PAGE = """<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Andy Trader Monitor</title>
 <style>
   :root { color-scheme: dark; }
@@ -604,9 +864,69 @@ _PAGE = """<!doctype html>
   .summary-label { font-size:11px; color:#8fa3b0; text-transform:uppercase; letter-spacing:.05em; }
   .summary-value { font-size:22px; font-weight:700; }
   .summary-sub { font-size:12px; color:#8fa3b0; }
+  #overview { margin-bottom:20px; }
+  .overview-grid { display:grid; grid-template-columns:minmax(0, 3fr) minmax(0, 2fr); gap:20px; align-items:start; }
+  #overview h2 { font-size:16px; color:inherit; text-transform:none; letter-spacing:0; }
+  #overview h3 { font-size:13px; margin:16px 0 4px; }
+  #overview p { margin:0 0 8px; }
+  #overview p:empty { display:none; }
+  #overview th, #overview td { white-space:normal; vertical-align:top; }
+  #overview th, #overview small { color:#8fa3b0; }
+  #overview small { display:block; font-size:12px; }
+  #overview .number { text-align:right; font-variant-numeric:tabular-nums; }
+  #overview .amount { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  #overview ul { list-style:none; margin:0; padding:0; }
+  #overview li { border-bottom:1px solid #1a232c; padding:5px 6px; }
+  @media (max-width:760px) {
+    body { padding:12px; }
+    .overview-grid, .grid, .bigchart-row { grid-template-columns:minmax(0, 1fr); }
+    .grid > .card { overflow-x:auto; }
+    #overview .card { padding:12px 10px; }
+    #overview th, #overview td { padding:4px; }
+  }
 </style>
 </head>
 <body>
+  <section id="overview" aria-label="Trading overview">
+    <p><strong>No real money is involved.</strong> All times below are in Manila.</p>
+    <div class="overview-grid">
+      <section class="card">
+        <h2>Forex, demo money</h2>
+        <p id="fx-loop"></p>
+        <p id="fx-message">Reading the forex demo records.</p>
+        <div id="fx-trades" hidden>
+          <h3>Open trades</h3>
+          <p id="fx-no-open" hidden>No open trades.</p>
+          <table id="fx-open">
+            <thead><tr><th>Trade</th><th class="number">Stop / target</th><th class="number">Latest price</th><th class="number">Result (approx.)</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <h3>Finished trades</h3>
+          <p id="fx-total"></p>
+          <table id="fx-finished">
+            <thead><tr><th>Trade</th><th>Closed</th><th class="number">Result</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div id="fx-decisions" hidden>
+          <h3>Last decision for each pair</h3>
+          <ul></ul>
+        </div>
+      </section>
+      <section class="card">
+        <h2>Crypto, paper money</h2>
+        <p id="crypto-total">Reading the paper book results.</p>
+        <h3>Active books</h3>
+        <p id="crypto-no-books" hidden>No active paper books yet.</p>
+        <table id="crypto-books">
+          <thead><tr><th>Book</th><th class="number">Profit or loss</th><th class="number">Open positions</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <h3>Betting decisions in force</h3>
+        <ul id="crypto-decisions"></ul>
+      </section>
+    </div>
+  </section>
   <h1>Andy Trader &mdash; Live Monitor <span class="badge">PAPER &middot; SIMULATED CAPITAL &middot; REAL MARKET</span></h1>
   <div class="sub">Real prices, real predictions, real settlement, simulated cash and positions only &mdash; nothing here ever touches a real exchange account.</div>
   <div id="err"></div>
@@ -666,6 +986,90 @@ function fmtTime(iso) {
 }
 function td(v) { const e = document.createElement("td"); e.textContent = v; return e; }
 function row(cells) { const r = document.createElement("tr"); cells.forEach(c => r.appendChild(c)); return r; }
+
+function detail(cell, text) {
+  const small = document.createElement("small");
+  small.textContent = text;
+  cell.appendChild(small);
+  return cell;
+}
+
+const prices = new Intl.NumberFormat("en-US", {maximumFractionDigits: 6});
+const results = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: "exceptZero"
+});
+function price(value) { return value == null ? "—" : prices.format(value); }
+function numberCell(value) {
+  const cell = td(value);
+  cell.className = "number";
+  return cell;
+}
+function setOverviewRows(id, rows) {
+  const table = document.getElementById(id);
+  table.hidden = !rows.length;
+  table.tBodies[0].replaceChildren(...rows);
+}
+function decisionItem(title, text, time) {
+  const item = document.createElement("li");
+  const name = document.createElement("strong");
+  name.textContent = title;
+  item.append(name, `: ${text}`);
+  if (time) detail(item, time);
+  return item;
+}
+function tradeCell(trade) {
+  return detail(td(`${trade.pair} · ${trade.side} · ${prices.format(trade.lots)} lots`), trade.strategy);
+}
+
+function renderOverview(fx, crypto) {
+  document.getElementById("fx-loop").textContent = fx.loop || "";
+  document.getElementById("fx-message").textContent = fx.message;
+  document.getElementById("fx-trades").hidden = !!fx.message;
+  const open = fx.open || [], finished = fx.finished || [], decisions = fx.decisions || [];
+  document.getElementById("fx-no-open").hidden = open.length > 0;
+  setOverviewRows("fx-open", open.map(t => row([
+    detail(tradeCell(t), `Opened ${t.opened}`),
+    detail(numberCell(price(t.stop)), price(t.target)),
+    detail(numberCell(price(t.price)), t.price_time || "Not stored"),
+    numberCell(t.approx_result == null ? "Unavailable" : `${results.format(t.approx_result)} ${t.currency}`),
+  ])));
+  const total = document.getElementById("fx-total");
+  total.textContent = "No finished trades.";
+  if (finished.length) {
+    const amount = document.createElement("strong");
+    amount.className = "amount";
+    amount.textContent = results.format(fx.finished_total);
+    total.replaceChildren("Total from finished trades: ", amount, " (demo account currency)");
+  }
+  setOverviewRows("fx-finished", finished.map(t => row([
+    tradeCell(t), td(t.closed), numberCell(results.format(t.result)),
+  ])));
+  const fxDecisions = document.getElementById("fx-decisions");
+  fxDecisions.hidden = !decisions.length;
+  fxDecisions.querySelector("ul").replaceChildren(...decisions.map(d =>
+    decisionItem(d.pair, `${d.action}. ${d.reason}`, d.time)));
+
+  const since = document.getElementById("crypto-total");
+  since.textContent = "No zero point has been recorded yet.";
+  if (crypto.since_zero != null) {
+    const amount = document.createElement("strong");
+    amount.className = "amount";
+    amount.textContent = crypto.since_zero;
+    since.replaceChildren("Since the zero point: ", amount);
+    detail(since, `Counting from ${crypto.zero_time}`);
+  }
+  document.getElementById("crypto-no-books").hidden = crypto.books.length > 0;
+  setOverviewRows("crypto-books", crypto.books.map(b => row([
+    td(b.name), numberCell(b.profit), numberCell(b.positions),
+  ])));
+  const cuts = document.getElementById("crypto-decisions");
+  cuts.replaceChildren(...crypto.decisions.map(d => decisionItem(d.name, d.decision, d.time)));
+  if (!crypto.decisions.length) {
+    const item = document.createElement("li");
+    item.textContent = "No strategies are stopped.";
+    cuts.append(item);
+  }
+}
 
 function sparkline(values) {
   if (!values || values.length < 2) return document.createTextNode("-");
@@ -948,6 +1352,7 @@ async function refresh() {
     if (!res.ok) throw new Error("HTTP " + res.status);
     const s = await res.json();
     document.getElementById("err").style.display = "none";
+    renderOverview(s.forex_overview, s.crypto_overview);
 
     renderSummary(s.portfolio_summary);
     renderBigCharts(s.portfolios);
@@ -1144,8 +1549,11 @@ async function refresh() {
     err.style.display = "block";
   }
 }
-refresh();
-setInterval(refresh, 10000);
+async function keepFresh() {
+  await refresh();
+  setTimeout(keepFresh, 30000);
+}
+keepFresh();
 </script>
 </body>
 </html>
@@ -1154,9 +1562,26 @@ setInterval(refresh, 10000);
 
 class _Handler(BaseHTTPRequestHandler):
     database_path: Path = None  # set by run()
+    state_lock = threading.Lock()
+    state_body: bytes | None = None
+    state_time = 0.0
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass  # keep stdout quiet; this is a local monitor, not a service
+
+    def _state(self) -> bytes:
+        """The page data, rebuilt at most once a minute however many tabs are open."""
+        handler = type(self)
+        with self.state_lock:
+            if handler.state_body is None or time.monotonic() - handler.state_time > STATE_CACHE_SECONDS:
+                with closing(_read_only(self.database_path)) as connection:
+                    state = build_dashboard_state(connection)
+                state["forex_overview"] = _forex_overview(
+                    self.database_path.with_name("fx_demo.db"), datetime.now(UTC)
+                )
+                handler.state_body = json.dumps(_json_safe(state)).encode("utf-8")
+                handler.state_time = time.monotonic()
+            return handler.state_body
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/" or self.path == "":
@@ -1169,9 +1594,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/state":
             try:
-                with connect(self.database_path) as connection:
-                    state = build_dashboard_state(connection)
-                body = json.dumps(_json_safe(state)).encode("utf-8")
+                body = self._state()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))

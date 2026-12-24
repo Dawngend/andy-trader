@@ -1,25 +1,38 @@
 """Tests for the dashboard's read-only state projection."""
 
+from contextlib import closing
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 import json
+from http.server import ThreadingHTTPServer
 import sqlite3
+from threading import Thread, Timer
+from urllib.request import urlopen
+
+import pytest
+
+from andy_trader import fx_learner, fx_loop, fx_orders, learning_rule, mt5_collector, mt5_demo_sender
 
 from andy_trader.dashboard import (
+    _Handler,
     _PAGE,
+    _chart_prices,
     _collector_health,
+    _forex_overview,
     _json_safe,
     _latest_prices,
     _portfolios,
     _registry,
     build_dashboard_state,
 )
-from andy_trader.portfolio import run_paper_cycle
+from andy_trader.portfolio import execute_paper_trade, mark_to_market, run_paper_cycle
 from andy_trader.risk import initialize_risk
 from andy_trader.store import Candle, initialize_database, record_observations
+from andy_trader.total_pnl import create_snapshot_table, set_baseline
 
 
-def _conn() -> sqlite3.Connection:
-    connection = sqlite3.connect(":memory:")
+def _conn(path=":memory:") -> sqlite3.Connection:
+    connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     initialize_database(connection)
     return connection
@@ -394,3 +407,225 @@ def test_registry_shows_an_undemoted_promoted_model_as_still_promoted() -> None:
     rows = _registry(connection)
 
     assert rows[0]["demoted"] is False
+
+
+def _seed_fx(connection, now):
+    fx_learner.init_tables(connection)
+    fx_orders.init_tables(connection)
+    fx_loop.init_tables(connection)
+    mt5_demo_sender.init_tables(connection)
+    stamp = (now - timedelta(minutes=12)).isoformat()
+    connection.executemany("""
+        INSERT INTO fx_loop_runs (run_id, started_at, step, ok, detail, finished_at)
+        VALUES (?, ?, ?, ?, '', ?)
+    """, [("prior", stamp, "collect", 0, stamp)] +
+         [("latest", stamp, step, 1, stamp) for step in fx_loop.STEP_ORDER])
+    connection.execute("""
+        UPDATE fx_loop_runs SET started_at = ?
+        WHERE run_id = 'latest' AND step = ?
+    """, ((now - timedelta(minutes=11)).isoformat(), fx_loop.STEP_ORDER[0]))
+    for ident, pair, side, label, volume, entry, stop, target in (
+        (1, "EUR-USD", "long", "trend_ma(fast=5, slow=20)", 0.10, 1.1, 1.09, 1.14),
+        (2, "GBP-USD", "short", "breakout(window=55)", 0.05, 1.3, 1.33, 1.25),
+        (3, "USD-JPY", "long", "momentum(lookback=20)", 0.02, 150.0, 149.0, 151.0),
+    ):
+        connection.execute("""
+            INSERT INTO fx_order_intents (
+                id, source, book_id, slot, action, instrument, label, side, lots, leverage,
+                stop_price, target_price, reference_price, created_at, expires_at
+            ) VALUES (?, 'fx_learner', 'learner', ?, 'open', ?, ?, ?, 0.5, 100, ?, ?, ?, ?, ?)
+        """, (ident, pair, pair, label, side, stop, target, entry, stamp, now.isoformat()))
+        connection.execute("""
+            INSERT INTO fx_demo_fills
+                (intent_id, position_ticket, symbol, side, action, volume, fill_price, retcode, filled_at)
+            VALUES (?, ?, ?, ?, 'open', ?, ?, 10009, ?)
+        """, (ident, 100 + ident, pair.replace("-", ""), side, volume, entry, stamp))
+    connection.execute("""
+        INSERT INTO fx_learner_trades VALUES (3, 'USD-JPY', 'momentum(lookback=20)', 'long', 0.02, ?, ?, -7.25, -0.01)
+    """, (stamp, now.isoformat()))
+    connection.executemany("""
+        INSERT INTO fx_learner_decisions (decided_at, instrument, action, reason, trade_count)
+        VALUES (?, ?, ?, ?, 0)
+    """, [(stamp, "EUR-USD", "skip", "below minimum lot"),
+          (stamp, "EUR-USD", "hold", "real position matches target"),
+          (stamp, "GBP-USD", "flat", "nonpositive best score"),
+          (stamp, "USD-JPY", "unexpected_action", "")])
+    older = (now - timedelta(hours=2)).isoformat()
+    newest = (now - timedelta(hours=1)).isoformat()
+    record_observations(connection, [
+        replace(_candle(venue="mt5_demo", open_time=older, close=1.105), instrument="EUR-USD"),
+        replace(_candle(venue="mt5_demo", open_time=newest, close=1.111), instrument="EUR-USD"),
+        replace(_candle(venue="mt5_demo", open_time=newest, close=1.31), instrument="GBP-USD"),
+    ])
+    mt5_collector.record_spec(connection, "mt5_demo", "EUR-USD", {
+        "symbol": "EURUSD", "trade_contract_size": 50_000, "volume_step": 0.01, "volume_min": 0.01,
+    }, now)
+    connection.commit()
+
+
+def test_forex_overview_shows_open_finished_and_latest_decisions(tmp_path, monkeypatch) -> None:
+    now = datetime(2026, 12, 24, 17, 12, tzinfo=UTC)
+    path = tmp_path / "fx_demo.db"
+    with closing(_conn(path)) as connection:
+        _seed_fx(connection, now)
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: pytest.fail("dashboard contacted MT5"))
+
+    forex = _forex_overview(path, now)
+
+    assert forex["loop"] == "Ran 12 minutes ago, all 8 steps ok (25 Dec 2026, 01:00)."
+    trades = {trade["pair"]: trade for trade in forex["open"]}
+    assert set(trades) == {"EUR/USD", "GBP/USD"}
+    assert trades["EUR/USD"] == {
+        "pair": "EUR/USD", "side": "Buy", "lots": 0.10, "opened": "25 Dec 2026, 01:00",
+        "strategy": "Moving-average trend (5 and 20 hours)", "stop": 1.09, "target": 1.14,
+        "price": 1.111, "price_time": "25 Dec 2026, 00:12", "approx_result": pytest.approx(55),
+        "currency": "USD",
+    }
+    assert trades["GBP/USD"]["side"] == "Sell"
+    assert trades["GBP/USD"]["approx_result"] == pytest.approx(-50)
+    assert forex["finished"] == [
+        {"pair": "USD/JPY", "side": "Buy", "strategy": "Momentum (20 hours)", "lots": 0.02,
+         "closed": "25 Dec 2026, 01:12", "result": -7.25},
+    ]
+    assert forex["finished_total"] == -7.25
+    assert forex["decisions"] == [
+        {"pair": "EUR/USD", "time": "25 Dec 2026, 01:00", "action": "Keep open",
+         "reason": "The demo trade already matches the strategy."},
+        {"pair": "GBP/USD", "time": "25 Dec 2026, 01:00", "action": "Stay out",
+         "reason": "No strategy had a positive score."},
+        {"pair": "USD/JPY", "time": "25 Dec 2026, 01:00", "action": "Unknown decision",
+         "reason": "No reason was recorded."},
+    ]
+
+
+def _seed_crypto(connection, now):
+    stamp = now.isoformat()
+    create_snapshot_table(connection)
+    set_baseline(connection, 20.0, stamp)
+    for book, price in (("trend40", 110.0), ("acct500", 90.0)):
+        execute_paper_trade(connection, predictor=book, instrument="BTC-USD",
+                            target_side="long", price=100.0, now_iso=stamp, reason="test entry",
+                            starting_cash=1_000.0, fee_bps=0, slippage_bps=0)
+        mark_to_market(connection, predictor=book, instrument="BTC-USD", price=price, now_iso=stamp)
+    learning_rule._journal(connection, "bond:price_target_no", now, "cut", 234, -4.64, -1)
+    learning_rule._journal(connection, "price_target", now, "cut", 75, -8, -4)
+    learning_rule._journal(connection, "price_target", now, "normal", 80, 1, 2)
+    learning_rule._journal(connection, "copy:alex", now, "would_halve", 8, -2, 2)
+    connection.commit()
+
+
+def test_crypto_overview_uses_zero_point_and_only_cuts_still_in_force() -> None:
+    with closing(_conn()) as connection:
+        _seed_crypto(connection, datetime(2026, 12, 24, 17, 12, tzinfo=UTC))
+        crypto = build_dashboard_state(connection)["crypto_overview"]
+
+    assert crypto["since_zero"] == "+$80.00"
+    assert crypto["zero_time"] == "25 Dec 2026, 01:12"
+    assert crypto["books"] == [
+        {"name": "40-day trend", "profit": "+$100.00", "positions": 1},
+        {"name": "Separate $500 test book", "profit": "-$100.00", "positions": 1},
+    ]
+    assert crypto["decisions"] == [{
+        "name": "High-probability bets — Price target: No",
+        "time": "25 Dec 2026, 01:12",
+        "decision": "Stopped betting: 234 results, average -4.64",
+    }]
+
+
+def _request_state(path):
+    class Handler(_Handler):
+        database_path = path
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        worker.start()
+        try:
+            with urlopen(f"http://127.0.0.1:{server.server_port}/api/state", timeout=3) as response:
+                return json.load(response)
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("condition", ["missing", "locked", "empty"])
+def test_forex_unavailable_does_not_break_the_dashboard(tmp_path, condition) -> None:
+    crypto_path = tmp_path / "crypto_observations.db"
+    with closing(_conn(crypto_path)):
+        pass
+    forex_path = tmp_path / "fx_demo.db"
+    messages = {
+        "missing": "The forex demo database is missing.",
+        "locked": "The forex demo database is locked right now.",
+        "empty": "No forex demo trades have been recorded yet.",
+    }
+    if condition == "missing":
+        state = _request_state(crypto_path)
+        assert not forex_path.exists()
+    else:
+        with closing(sqlite3.connect(forex_path)) as connection:
+            if condition == "locked":
+                connection.execute("BEGIN EXCLUSIVE")
+            state = _request_state(crypto_path)
+
+    assert state["forex_overview"]["message"] == messages[condition]
+    assert state["crypto_overview"]["books"] == []
+    assert state["latest_prices"] == []
+
+
+def test_forex_waits_for_a_brief_write_lock(tmp_path) -> None:
+    path = tmp_path / "fx_demo.db"
+    with closing(sqlite3.connect(path, check_same_thread=False)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        release = Timer(0.05, writer.rollback)
+        release.start()
+        try:
+            forex = _forex_overview(path, datetime.now(UTC))
+        finally:
+            release.join()
+
+    assert forex["message"] == "No forex demo trades have been recorded yet."
+
+
+def test_dashboard_never_opens_a_database_for_writing(tmp_path, monkeypatch) -> None:
+    crypto_path = tmp_path / "crypto_observations.db"
+    forex_path = tmp_path / "fx_demo.db"
+    for path in (crypto_path, forex_path):
+        with closing(_conn(path)):
+            pass
+    connect = sqlite3.connect
+    opened = []
+
+    def read_only(database, *args, **kwargs):
+        opened.append(database)
+        assert kwargs.get("uri") and database.endswith("?mode=ro")
+        return connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", read_only)
+    state = _request_state(crypto_path)
+
+    assert opened == [f"{path.as_uri()}?mode=ro" for path in (crypto_path, forex_path)]
+    assert state["forex_overview"]["message"] == "No forex demo trades have been recorded yet."
+
+
+def test_dashboard_prices_seek_past_old_bars() -> None:
+    with closing(_conn()) as connection:
+        now = datetime.now(UTC)
+        record_observations(connection, (
+            _candle(venue="binance", open_time=(now - timedelta(hours=i)).isoformat(), close=100.0)
+            for i in range(4_000)
+        ), observed_at=(now - timedelta(minutes=5)).isoformat())
+        record_observations(connection, [
+            _candle(venue="binance", open_time=(now - timedelta(hours=1)).isoformat(), close=100.0),
+            _candle(venue="bybit", open_time=(now + timedelta(seconds=1)).isoformat(),
+                    close=None, degraded=True),
+        ], observed_at=now.isoformat())
+        # Abort if SQLite walks the entire series instead of stopping at the newest bars.
+        connection.set_progress_handler(lambda: 1, 25_000)
+        health = _collector_health(connection, now, expected_series=(("BTC-USD", "1h"),))
+        assert health["healthy"]
+        assert health["series"][0]["latest_bar_at"] == now.isoformat()
+        assert health["series"][0]["last_seen_at"] == now.isoformat()
+        assert _latest_prices(connection)[0]["open_time"] == now.isoformat()
+        prices = _chart_prices(connection, "BTC-USD")
+        assert len(prices) == 200
+        assert prices[0]["time"] == (now - timedelta(hours=199)).isoformat()
