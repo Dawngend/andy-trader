@@ -334,6 +334,8 @@ def save_last_bids(connection: sqlite3.Connection, bids: dict[str, float], read_
 
 
 def load_last_bids(connection: sqlite3.Connection) -> dict[str, tuple[float, str]]:
+    if not _table_exists(connection, "copy_book_last_bids"):
+        return {}
     rows = connection.execute("SELECT token_id, bid, read_at FROM copy_book_last_bids").fetchall()
     return {row[0]: (float(row[1]), row[2]) for row in rows}
 
@@ -349,7 +351,7 @@ def unpriced_note(open_count: int, last_known_times: list[str], at_cost: int) ->
 
 def value_open_copy_positions(
     connection: sqlite3.Connection,
-    read_books: Callable[[list[str]], list[dict]],
+    read_books: Callable[[list[str]], list[dict]] | None,
 ) -> tuple[float, str]:
     """Value open copy positions at the best bid.
 
@@ -360,9 +362,10 @@ def value_open_copy_positions(
         "SELECT token_id, shares, fill_price * shares + fee FROM copy_book_positions WHERE settled_at IS NULL"
     ).fetchall()
     bids, read_note = {}, ""
-    if rows:
+    if rows and read_books:
         bids, read_note = read_best_bids(sorted({row[0] for row in rows}), read_books)
-    save_last_bids(connection, bids, datetime.now(UTC).isoformat())
+    if bids:
+        save_last_bids(connection, bids, datetime.now(UTC).isoformat())
     last_bids = load_last_bids(connection)
 
     open_value = 0.0
@@ -389,7 +392,7 @@ def value_open_copy_positions(
 
 def collect_polymarket_books(
     connection: sqlite3.Connection,
-    read_books: Callable[[list[str]], list[dict]] = fetch_books,
+    read_books: Callable[[list[str]], list[dict]] | None = fetch_books,
 ) -> list[GroupResult]:
     results: list[GroupResult] = []
     for book_name, table_name in POLYMARKET_BOOKS:
@@ -572,7 +575,7 @@ def collect_total(groups: list[GroupResult]) -> GroupResult:
 
 def collect_all_groups(
     connection: sqlite3.Connection,
-    read_books: Callable[[list[str]], list[dict]] = fetch_books,
+    read_books: Callable[[list[str]], list[dict]] | None = fetch_books,
 ) -> list[GroupResult]:
     groups: list[GroupResult] = []
     groups.extend(collect_crypto_portfolios(connection))
