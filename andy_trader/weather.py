@@ -265,7 +265,7 @@ def fetch_event_markets(city: str, local_day: date,
 def market_resolution(slug: str, fetch: FetchJson = http_get_json) -> bool | None:
     """True if YES won, False if NO won, None if not resolved (read, never inferred)."""
 
-    payload = fetch(f"{GAMMA_MARKETS_URL}?{urlencode({'slug': slug})}")
+    payload = fetch(f"{GAMMA_MARKETS_URL}?{urlencode({'slug': slug, 'closed': 'true'})}")
     if not isinstance(payload, list) or not payload:
         return None
     market = payload[0]

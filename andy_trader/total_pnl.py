@@ -1,7 +1,7 @@
 """Total Paper P&L Report Across All Books, including trend40 and trend_vote.
 
-The acct500 book is a separate 500 dollar test account: it gets its own row
-but is left out of the TOTAL row so the existing totals do not change.
+The acct500 and trend40_nostop test accounts get their own rows
+but are left out of the TOTAL row.
 """
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import sqlite3
 
-from andy_trader.trend_book import ACCOUNT_BOOK
+from andy_trader.trend_book import ACCOUNT_BOOK, NO_DAILY_STOP_BOOK
 
 POLYMARKET_BOOKS = [
     ("bond_book", "bond_book_positions"),
@@ -19,6 +19,7 @@ POLYMARKET_BOOKS = [
 
 # Dawn chose 10,000 dollars as reference budget on 2026-10-29.
 REPORT_BUDGET = 10000.0
+SEPARATE_TEST_BOOKS = (ACCOUNT_BOOK, NO_DAILY_STOP_BOOK)
 
 
 @dataclass
@@ -43,7 +44,7 @@ def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
 
 
 def _counts_toward_total(group: GroupResult) -> bool:
-    return group.name not in ("TOTAL", ACCOUNT_BOOK)
+    return group.name != "TOTAL" and group.name not in SEPARATE_TEST_BOOKS
 
 
 def create_snapshot_table(connection: sqlite3.Connection) -> None:
@@ -135,8 +136,8 @@ def collect_crypto_portfolios(connection: sqlite3.Connection) -> list[GroupResul
         "SELECT DISTINCT predictor FROM paper_portfolio_state ORDER BY predictor"
     )
     predictors = [row[0] for row in cursor.fetchall()]
-    # Show the separate test account after the other books (sort is stable).
-    predictors.sort(key=lambda predictor: predictor == ACCOUNT_BOOK)
+    # Show separate test accounts after the other crypto books.
+    predictors.sort(key=lambda predictor: predictor in SEPARATE_TEST_BOOKS)
     if not predictors:
         return []
 
@@ -188,6 +189,11 @@ def collect_crypto_portfolios(connection: sqlite3.Connection) -> list[GroupResul
                 note = f"no equity row yet: {', '.join(missing)}"
         if predictor == ACCOUNT_BOOK:
             note = "separate 500 dollar test account" + (f"; {note}" if note else "")
+        elif predictor == NO_DAILY_STOP_BOOK:
+            started_at = connection.execute(
+                "SELECT claimed_at FROM trend_rebalance_claims WHERE day = ?", (NO_DAILY_STOP_BOOK,)
+            ).fetchone()[0]
+            note = f"separate paper test; started {started_at[:10]} UTC" + (f"; {note}" if note else "")
 
         results.append(
             GroupResult(

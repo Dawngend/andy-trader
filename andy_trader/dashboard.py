@@ -722,6 +722,7 @@ def _book_name(name: str) -> str:
         "complete_set": "Matching bets", "bond_book": "High-probability bets",
         "price_target_book": "Price-target bets", "copy_book": "Copied bets",
         "acct500": "Separate $500 test book", "trend40": "40-day trend",
+        "trend40_nostop": "40-day trend, no daily stop",
         "trend_vote": "Trend vote", "probe": "Prediction test (1×)",
         "probe_x10": "Prediction test (10×)", "llm:agent": "AI predictions",
         "model:promoted": "Selected prediction model", "fast:continuation": "Fast price momentum",
