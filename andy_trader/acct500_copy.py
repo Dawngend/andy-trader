@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 import sqlite3
 from typing import Callable
 
+from andy_trader.copy_bids import best_bid
 from andy_trader.copy_book import PAUSED_WALLETS, SHARES, fetch_book
 
 ACCOUNT_NAME = "acct500_copy_v2"
@@ -66,11 +67,6 @@ def eligible_positions(connection: sqlite3.Connection) -> list[dict]:
     columns = [column[0] for column in cursor.description]
     rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
     return [row for row in rows if row["wallet_name"] not in PAUSED_WALLETS]
-
-
-def best_bid(book: dict) -> float | None:
-    prices = [float(level["price"]) for level in book.get("bids") or []]
-    return max(prices) if prices else None
 
 
 def build_account(rows: list[dict], read_book: Callable[[str], dict] = fetch_book) -> Account:
