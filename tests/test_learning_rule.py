@@ -8,6 +8,16 @@ from andy_trader import learning_rule as rule
 NOW = datetime(2026, 12, 24, 12, tzinfo=UTC)
 BEFORE = (NOW - timedelta(days=1)).isoformat()
 PRICE_TARGET = "price_target"
+JUDGED = rule.COPY_JUDGED_FROM.isoformat()
+# Copy positions open at 0.50 with no fee, so an open position is worth 100 * (best_bid - 0.50).
+COPY_TABLE = """
+    CREATE TABLE copy_book_positions (
+        condition_id TEXT, event_slug TEXT, wallet_name TEXT, settled_at TEXT, pnl REAL,
+        opened_at TEXT DEFAULT '2026-12-01T00:00:00+00:00',
+        shares REAL DEFAULT 100, fill_price REAL DEFAULT 0.5, fee REAL DEFAULT 0, best_bid REAL
+    );
+"""
+COPY_INSERT = "INSERT INTO copy_book_positions (condition_id, event_slug, wallet_name, settled_at, pnl) VALUES"
 
 
 @pytest.fixture
@@ -31,6 +41,26 @@ def add_price_events(db, results):
     start = db.execute("SELECT COUNT(*) FROM price_target_book_positions").fetchone()[0]
     db.executemany("INSERT INTO price_target_book_positions VALUES ('', ?, ?, ?)",
                    ((f"event-{index}", BEFORE, pnl) for index, pnl in enumerate(results, start)))
+
+
+@pytest.fixture
+def copy_book(db):
+    db.executescript(COPY_TABLE)
+    return db
+
+
+def add_copies(db, rows):
+    """Rows of (event, opened_at, settled_at, pnl, best_bid) for wallet alice."""
+    db.executemany("""
+        INSERT INTO copy_book_positions (condition_id, wallet_name, opened_at, settled_at, pnl, best_bid)
+        VALUES (?, 'alice', ?, ?, ?, ?)
+    """, rows)
+
+
+def last_reason(db, key):
+    return db.execute("""
+        SELECT reason FROM learning_rule_journal WHERE strategy_key = ? ORDER BY id DESC LIMIT 1
+    """, (key,)).fetchone()[0]
 
 
 @pytest.mark.parametrize(("df", "expected"), [(29, 1.311), (200, 1.286)])
@@ -66,10 +96,7 @@ def test_events_group_within_each_key_and_require_every_position_settled(price_b
         CREATE TABLE bond_book_positions (
             market_id TEXT, event_id TEXT, title TEXT, side TEXT, settled_at TEXT, pnl REAL
         );
-        CREATE TABLE copy_book_positions (
-            condition_id TEXT, event_slug TEXT, wallet_name TEXT, settled_at TEXT, pnl REAL
-        );
-    """)
+    """ + COPY_TABLE)
     same_time = NOW.astimezone(timezone(timedelta(hours=-5))).isoformat()
     after = (NOW + timedelta(microseconds=1)).isoformat()
     positions = [
@@ -89,9 +116,9 @@ def test_events_group_within_each_key_and_require_every_position_settled(price_b
     ]
     db.executemany("INSERT INTO price_target_book_positions VALUES (?, ?, ?, ?)", positions)
     db.executemany("INSERT INTO bond_book_positions VALUES (?, ?, 'Will BTC reach $100k?', 'No', ?, ?)", positions)
-    db.executemany("INSERT INTO copy_book_positions VALUES (?, NULLIF(?, ''), 'alice', ?, ?)", positions)
+    db.executemany(f"{COPY_INSERT} (?, NULLIF(?, ''), 'alice', ?, ?)", positions)
     db.execute("INSERT INTO bond_book_positions VALUES ('m13', 'shared', 'Will BTC reach $100k?', 'Yes', NULL, NULL)")
-    db.execute("INSERT INTO copy_book_positions VALUES ('m13', 'shared', 'bob', NULL, NULL)")
+    db.execute(f"{COPY_INSERT} ('m13', 'shared', 'bob', NULL, NULL)")
 
     for key in (PRICE_TARGET, "bond:price_target_no", "copy:alice"):
         assert rule.evaluate(db, key, NOW) == "normal"
@@ -124,13 +151,13 @@ def test_journal_appends_only_on_key_transitions(price_book):
     add_price_events(db, [-4.0])
     cut_at = NOW + timedelta(minutes=1)
     assert rule.is_cut(db, PRICE_TARGET, cut_at)
-    add_price_events(db, [125.0])
-    assert not rule.is_cut(db, PRICE_TARGET, cut_at)
+    add_price_events(db, [125.0] * 40)
+    assert rule.is_cut(db, PRICE_TARGET, cut_at)
 
     rows = db.execute("""
         SELECT decision, events, applied FROM learning_rule_journal WHERE strategy_key = ? ORDER BY id
     """, (PRICE_TARGET,)).fetchall()
-    assert rows == [("normal", 0, 0), ("would_halve", 1, 0), ("cut", 30, 1), ("normal", 31, 0)]
+    assert rows == [("normal", 0, 0), ("would_halve", 1, 0), ("cut", 30, 1)]
     assert db.execute("""
         SELECT decided_at, reason FROM learning_rule_journal WHERE strategy_key = ? AND decision = 'cut'
     """, (PRICE_TARGET,)).fetchone() == (cut_at.isoformat(), "cut: 30 events, mean -4.00, upper90 -4.00")
@@ -169,21 +196,18 @@ def report_path(tmp_path, monkeypatch):
 @pytest.mark.parametrize("history_size", [0, 21])
 def test_report_discovers_keys_and_persists_current_decisions(price_book, report_path, history_size):
     db = price_book
-    db.executescript("""
+    db.executescript(COPY_TABLE + """
         CREATE TABLE bond_book_positions (
             market_id TEXT, event_id TEXT, title TEXT, side TEXT, settled_at TEXT, pnl REAL
-        );
-        CREATE TABLE copy_book_positions (
-            condition_id TEXT, event_slug TEXT, wallet_name TEXT, settled_at TEXT, pnl REAL
         );
         INSERT INTO bond_book_positions VALUES
             ('b1', 'e1', 'Will BTC reach $100k?', 'No', NULL, NULL),
             ('b2', 'e1', 'Will BTC reach $100k?', 'Yes', NULL, NULL);
-        INSERT INTO copy_book_positions VALUES ('c0', '', 'bob', NULL, NULL);
+        INSERT INTO copy_book_positions (condition_id, event_slug, wallet_name) VALUES ('c0', '', 'bob');
         INSERT INTO price_target_book_positions VALUES ('p1', '', NULL, NULL);
     """)
     db.execute("UPDATE bond_book_positions SET settled_at = ?, pnl = 2 WHERE side = 'No'", (BEFORE,))
-    db.executemany("INSERT INTO copy_book_positions VALUES (?, '', 'alice', ?, -4)",
+    db.executemany(f"{COPY_INSERT} (?, '', 'alice', ?, -4)",
                    ((f"c{i}", BEFORE) for i in range(1, 31)))
     for i in range(history_size):
         rule.evaluate(db, f"copy:former-{i}", NOW - timedelta(days=1))
@@ -251,3 +275,44 @@ def test_dry_run_does_not_create_missing_database(report_path, tmp_path, capsys)
     assert "unable to open database file" in capsys.readouterr().err
     assert not (tmp_path / "paper.db").exists()
     assert not report_path.parent.exists()
+
+
+def test_copy_wallet_with_many_open_losers_is_cut(copy_book):
+    add_copies(copy_book, [(f"won-{i}", JUDGED, BEFORE, 2.0, None) for i in range(5)])
+    add_copies(copy_book, [(f"open-{i}", JUDGED, None, None, 0.20) for i in range(40)])
+
+    assert rule.evaluate(copy_book, "copy:alice", NOW) == "cut"
+    assert last_reason(copy_book, "copy:alice") == "cut: 45 events, mean -26.44, upper90 -24.47"
+
+
+def test_open_copies_without_a_stored_bid_are_left_out_and_counted(copy_book):
+    add_copies(copy_book, [(f"won-{i}", JUDGED, BEFORE, 2.0, None) for i in range(5)])
+    add_copies(copy_book, [(f"open-{i}", JUDGED, None, None, None) for i in range(40)])
+
+    assert rule.evaluate(copy_book, "copy:alice", NOW) == "normal"
+    assert last_reason(copy_book, "copy:alice") == (
+        "normal: 5 events, mean 2.00, upper90 2.00, 40 open positions without a stored bid left out"
+    )
+
+
+def test_lucky_match_before_the_event_limit_no_longer_counts(copy_book):
+    before_limit = (rule.COPY_JUDGED_FROM - timedelta(seconds=1)).isoformat()
+    add_copies(copy_book, [("one-game", before_limit, BEFORE, 2535.84 / 51, None) for _ in range(51)])
+    add_copies(copy_book, [(f"loss-{i}", JUDGED, BEFORE, -10.0, None) for i in range(30)])
+
+    assert rule.evaluate(copy_book, "copy:alice", NOW) == "cut"
+    assert last_reason(copy_book, "copy:alice") == "cut: 30 events, mean -10.00, upper90 -10.00"
+
+
+def test_cut_is_decided_only_when_events_cross_a_checkpoint(price_book):
+    add_price_events(price_book, [0.0] * 30)
+    assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "normal"
+
+    # At 31 events the statistics say cut, but 30 was already decided.
+    price_book.execute("UPDATE price_target_book_positions SET pnl = -4")
+    add_price_events(price_book, [-4.0])
+    assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "would_halve"
+
+    add_price_events(price_book, [-4.0] * 29)
+    assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "cut"
+    assert last_reason(price_book, PRICE_TARGET) == "cut: 60 events, mean -4.00, upper90 -4.00"

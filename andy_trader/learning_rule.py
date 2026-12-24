@@ -13,7 +13,12 @@ from typing import Iterator
 from andy_trader.env import REPO_ROOT
 from andy_trader.store import BUSY_TIMEOUT_SECONDS, default_database_path
 
-MIN_EVENTS_TO_CUT = 30
+# A decision turns to cut only when the event count crosses one of these, so checking
+# on every pass does not cut a good strategy by chance.
+CUT_CHECKPOINTS = (30, 60, 100, 200, 400)
+# The one-copy-per-event limit started with commit 96c042b at this time. Before it, 51 copies
+# of one game made 2,535.84 for dromedaryy, a single lucky match that would protect the wallet.
+COPY_JUDGED_FROM = datetime(2026, 11, 18, 2, 15, 56, tzinfo=UTC)
 APPLY = True
 NEVER_CUT: set[str] = set()
 
@@ -31,7 +36,17 @@ def _table_exists(connection: sqlite3.Connection, table: str) -> bool:
     ).fetchone() is not None
 
 
-def _positions(connection: sqlite3.Connection, key: str) -> Iterator[tuple[str, str | None, float | None]]:
+def _utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _judged(opened_at: str) -> bool:
+    return _utc(datetime.fromisoformat(opened_at)) >= COPY_JUDGED_FROM
+
+
+def _positions(connection: sqlite3.Connection,
+               key: str) -> Iterator[tuple[str, str | None, float | None, float | None]]:
+    """Yield event id, settled time, pnl and open value (at the stored best bid, copy book only)."""
     book, _, name = key.partition(":")
     if book not in ("bond", "price_target", "copy"):
         return
@@ -40,11 +55,13 @@ def _positions(connection: sqlite3.Connection, key: str) -> Iterator[tuple[str, 
         return
 
     if book == "copy":
-        for slug, condition_id, settled_at, pnl in connection.execute("""
-            SELECT event_slug, condition_id, settled_at, pnl
+        for slug, condition_id, opened_at, settled_at, pnl, open_value in connection.execute("""
+            SELECT event_slug, condition_id, opened_at, settled_at, pnl,
+                   shares * (best_bid - fill_price) - fee
             FROM copy_book_positions WHERE wallet_name = ?
         """, (name,)):
-            yield slug or condition_id, settled_at, pnl
+            if _judged(opened_at):
+                yield slug or condition_id, settled_at, pnl, open_value
     elif book == "bond":
         from andy_trader.bond_book import strategy_slice
 
@@ -52,30 +69,40 @@ def _positions(connection: sqlite3.Connection, key: str) -> Iterator[tuple[str, 
             SELECT event_id, market_id, title, side, settled_at, pnl FROM bond_book_positions
         """):
             if strategy_slice(title, side) == name:
-                yield event_id or market_id, settled_at, pnl
+                yield event_id or market_id, settled_at, pnl, None
     else:
         for event_id, market_id, settled_at, pnl in connection.execute("""
             SELECT event_id, market_id, settled_at, pnl FROM price_target_book_positions
         """):
-            yield event_id or market_id, settled_at, pnl
-
-
-def _utc(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+            yield event_id or market_id, settled_at, pnl, None
 
 
 def _event_results(connection: sqlite3.Connection, key: str, now: datetime) -> list[float]:
     totals: dict[str, float | None] = {}
-    for event_id, settled_at, pnl in _positions(connection, key):
+    for event_id, settled_at, pnl, open_value in _positions(connection, key):
         total = totals.get(event_id, 0.0)
         if total is None:
             continue
-        # One unsettled or too-recent position disqualifies the whole event.
-        if not settled_at or pnl is None or _utc(datetime.fromisoformat(settled_at)) >= now:
-            totals[event_id] = None
-        else:
+        if settled_at and pnl is not None and _utc(datetime.fromisoformat(settled_at)) < now:
             totals[event_id] = total + pnl
+        elif not settled_at and open_value is not None:
+            totals[event_id] = total + open_value
+        else:
+            # One position without a usable value disqualifies the whole event.
+            totals[event_id] = None
     return [total for total in totals.values() if total is not None]
+
+
+def _open_without_bid(connection: sqlite3.Connection, key: str) -> int:
+    """Open copy positions left out because no best bid is stored for them yet."""
+    book, _, name = key.partition(":")
+    if book != "copy" or not _table_exists(connection, "copy_book_positions"):
+        return 0
+    rows = connection.execute("""
+        SELECT opened_at FROM copy_book_positions
+        WHERE wallet_name = ? AND settled_at IS NULL AND best_bid IS NULL
+    """, (name,))
+    return sum(1 for (opened_at,) in rows if _judged(opened_at))
 
 
 def _decision(results: list[float]) -> tuple[str, int, float | None, float | None]:
@@ -84,7 +111,7 @@ def _decision(results: list[float]) -> tuple[str, int, float | None, float | Non
         return "normal", 0, None, None
     average = mean(results)
     upper90 = average + t90(events - 1) * stdev(results, xbar=average) / sqrt(events) if events > 1 else None
-    if events >= MIN_EVENTS_TO_CUT and upper90 is not None and upper90 < 0:
+    if events >= CUT_CHECKPOINTS[0] and upper90 is not None and upper90 < 0:
         decision = "cut"
     elif average < 0:
         decision = "would_halve"
@@ -97,8 +124,45 @@ def _applied(key: str, decision: str) -> bool:
     return APPLY and key not in NEVER_CUT and decision == "cut"
 
 
+def _checkpoint(events: int) -> int:
+    """The highest cut checkpoint the event count has reached, 0 before the first."""
+    return max((checkpoint for checkpoint in CUT_CHECKPOINTS if checkpoint <= events), default=0)
+
+
+def _last_checkpoint(connection: sqlite3.Connection, key: str) -> int:
+    if not _table_exists(connection, "learning_rule_checkpoints"):
+        return 0
+    row = connection.execute(
+        "SELECT checkpoint FROM learning_rule_checkpoints WHERE strategy_key = ?", (key,)
+    ).fetchone()
+    return 0 if row is None else row[0]
+
+
+def _save_checkpoint(connection: sqlite3.Connection, key: str, checkpoint: int) -> None:
+    with connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS learning_rule_checkpoints (
+                strategy_key TEXT PRIMARY KEY,
+                checkpoint INTEGER NOT NULL
+            )
+        """)
+        connection.execute("""
+            INSERT INTO learning_rule_checkpoints (strategy_key, checkpoint) VALUES (?, ?)
+            ON CONFLICT(strategy_key) DO UPDATE SET checkpoint = excluded.checkpoint
+        """, (key, checkpoint))
+
+
+def _last_decision(connection: sqlite3.Connection, key: str) -> str | None:
+    if not _table_exists(connection, "learning_rule_journal"):
+        return None
+    row = connection.execute("""
+        SELECT decision FROM learning_rule_journal WHERE strategy_key = ? ORDER BY id DESC LIMIT 1
+    """, (key,)).fetchone()
+    return None if row is None else row[0]
+
+
 def _journal(connection: sqlite3.Connection, key: str, now: datetime, decision: str,
-             events: int, average: float | None, upper90: float | None) -> None:
+             events: int, average: float | None, upper90: float | None, without_bid: int) -> None:
     connection.execute("""
         CREATE TABLE IF NOT EXISTS learning_rule_journal (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,17 +176,13 @@ def _journal(connection: sqlite3.Connection, key: str, now: datetime, decision: 
             reason TEXT NOT NULL
         )
     """)
-    previous = connection.execute("""
-        SELECT decision FROM learning_rule_journal WHERE strategy_key = ? ORDER BY id DESC LIMIT 1
-    """, (key,)).fetchone()
-    if previous is not None and previous[0] == decision:
-        return
-
     reason = f"{decision}: {events} events"
     if average is not None:
         reason += f", mean {average:.2f}"
     if upper90 is not None:
         reason += f", upper90 {upper90:.2f}"
+    if without_bid:
+        reason += f", {without_bid} open positions without a stored bid left out"
     with connection:
         connection.execute("""
             INSERT INTO learning_rule_journal (decided_at, strategy_key, decision, events,
@@ -140,10 +200,21 @@ def evaluate(connection: sqlite3.Connection, key: str, now: datetime | None = No
 
 def _evaluate(connection: sqlite3.Connection, key: str, now: datetime, *,
               write_journal: bool) -> tuple[str, int, float | None, float | None]:
-    stats = _decision(_event_results(connection, key, now))
+    decision, events, average, upper90 = _decision(_event_results(connection, key, now))
+    previous = _last_decision(connection, key)
+    checkpoint = _checkpoint(events)
+    crossed = checkpoint > _last_checkpoint(connection, key)
+    if previous == "cut":
+        decision = "cut"  # Only a person lifts a cut.
+    elif decision == "cut" and not crossed:
+        decision = "would_halve"
     if write_journal:
-        _journal(connection, key, now, *stats)
-    return stats
+        if crossed:
+            _save_checkpoint(connection, key, checkpoint)
+        if decision != previous:
+            _journal(connection, key, now, decision, events, average, upper90,
+                     _open_without_bid(connection, key))
+    return decision, events, average, upper90
 
 
 def is_cut(connection: sqlite3.Connection, key: str, now: datetime | None = None) -> bool:
@@ -186,7 +257,7 @@ def _report(connection: sqlite3.Connection, now: datetime, *, write_journal: boo
         "",
         f"Evaluated at {now.isoformat()}",
         "",
-        "| Key | Decision | Settled events | Mean | Upper90 | Applied |",
+        "| Key | Decision | Events | Mean | Upper90 | Applied |",
         "| --- | --- | ---: | ---: | ---: | ---: |",
     ]
     for key in _strategy_keys(connection):
@@ -196,7 +267,7 @@ def _report(connection: sqlite3.Connection, now: datetime, *, write_journal: boo
     lines.extend(("", "## Recent journal (newest first)", ""))
     if _table_exists(connection, "learning_rule_journal"):
         lines.extend((
-            "| ID | Decided at | Key | Decision | Settled events | Mean | Upper90 | Applied | Reason |",
+            "| ID | Decided at | Key | Decision | Events | Mean | Upper90 | Applied | Reason |",
             "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
         ))
         for row in connection.execute("""
