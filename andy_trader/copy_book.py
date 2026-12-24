@@ -15,7 +15,8 @@ from andy_trader.bond_book import (
     strategy_slice, walk_ask_book, worst_loss,
 )
 from andy_trader.complete_set import taker_fee
-from andy_trader.wallet_scout import PublicReader
+from andy_trader.copy_bids import best_bid, save_last_bids, valid_price
+from andy_trader.wallet_scout import API, PublicReader
 
 # PublicReader raises RuntimeError when a request fails after its retries;
 # one wallet's failure must not end the pass for the wallets after it.
@@ -53,6 +54,7 @@ SHARES = 100
 # 2026-12-24: 54 copies filled more than 5 cents above the wallet's price; the 37 settled
 # ones lost 595.64 and the 17 open ones were down 280.63.
 MAX_PRICE_MOVE = 0.05
+FLOAT_NOISE = 1e-9  # 0.55 - 0.50 is 0.050000000000000044 in floats, which is still five cents.
 MIN_FILL = 0.05
 MAX_FILL = 0.98
 MAX_OPEN = 60
@@ -67,8 +69,8 @@ POLL_SECONDS = 1800  # The copy book runs every 30 minutes.
 # One poll interval plus slack, so a trade made just after a pass is still fresh on the next.
 MAX_DELAY_SECONDS = POLL_SECONDS + 300
 VERDICT_THRESHOLD = 100
-SKIP_REASONS = ("thin_book", "fill_too_low", "fill_too_high", "price_moved", "max_open", "stale", "token_cap",
-                "event_cap")
+SKIP_REASONS = ("thin_book", "fill_too_low", "fill_too_high", "price_moved", "bad_price", "max_open", "stale",
+                "token_cap", "event_cap")
 WALLET_HEADER = (SLICE_HEADER.replace("Slice |", "Wallet |", 1)
                  + " | Events | Bootstrap 95 percent interval for average pnl per event")
 EVENTS_NOTE = ("Note: Events group positions that settled on the same market, "
@@ -108,17 +110,14 @@ def initialize_copy_book(connection: sqlite3.Connection) -> None:
             win INTEGER,
             pnl REAL,
             event_slug TEXT,
-            best_bid REAL,
-            best_bid_at TEXT,
             close_reason TEXT,
             UNIQUE (wallet, tx_hash, token_id)
         )
     """)
     columns = [row[1] for row in connection.execute("PRAGMA table_info(copy_book_positions)")]
-    for column, kind in (("event_slug", "TEXT"), ("best_bid", "REAL"), ("best_bid_at", "TEXT"),
-                         ("close_reason", "TEXT")):
+    for column in ("event_slug", "close_reason"):
         if column not in columns:
-            connection.execute(f"ALTER TABLE copy_book_positions ADD COLUMN {column} {kind}")
+            connection.execute(f"ALTER TABLE copy_book_positions ADD COLUMN {column} TEXT")
     connection.execute("""
         CREATE TABLE IF NOT EXISTS copy_book_skips (
             day TEXT NOT NULL,
@@ -228,28 +227,40 @@ def already_copied_event(connection: sqlite3.Connection, wallet_name: str, event
     return copies >= MAX_COPIES_PER_EVENT
 
 
-def best_bid(book: dict) -> float | None:
-    prices = [float(level["price"]) for level in book.get("bids") or []]
-    return max(prices) if prices else None
+def wallet_price(trade: dict) -> float | None:
+    """The price the wallet paid, or None when it is missing, not a number or outside 0 to 1."""
+    try:
+        price = float(trade["price"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return price if valid_price(price) else None
 
 
-def read_holdings(reader: PublicReader, address: str) -> dict[str, float]:
-    """Shares the wallet holds now in each token, read through every page."""
+def read_holdings(address: str) -> dict[str, float]:
+    """Shares the wallet holds now in each token. Raises ValueError unless every page was read.
+
+    PublicReader does not say whether it reached the last page, so the pages are read here.
+    Oldest trade first, because the default order (current value) moves holdings between pages.
+    """
     global REQUEST_COUNT
-    REQUEST_COUNT += 1
+    params = {"user": address, "status": "OPEN", "limit": 500, "sort_by": "TIMESTAMP", "sort_direction": "ASC"}
     holdings: dict[str, float] = {}
-    for row in reader.get("v2/positions", max_pages=None, user=address, status="OPEN", limit=500):
-        token_id = str(row["token_id"])
-        holdings[token_id] = holdings.get(token_id, 0.0) + float(row["current_size"])
-    return holdings
-
-
-def store_best_bid(connection: sqlite3.Connection, rowid: int, bid: float, now: datetime) -> None:
-    with connection:
-        connection.execute(
-            "UPDATE copy_book_positions SET best_bid = ?, best_bid_at = ? WHERE rowid = ?",
-            (bid, now.isoformat(), rowid),
-        )
+    cursors = set()
+    while True:
+        REQUEST_COUNT += 1
+        answer = _http_json(f"{API}/v2/positions?{urlencode(params)}", TIMEOUT_SECONDS)
+        cursor = answer["pagination"]["next_cursor"]
+        if answer["pagination"]["has_more"] != (cursor is not None) or cursor in cursors:
+            raise ValueError("Holdings pages are incomplete")
+        for row in answer["data"]:
+            token_id = str(row["token_id"])
+            if token_id in holdings:
+                raise ValueError("Holdings pages overlap")
+            holdings[token_id] = float(row["current_size"])
+        if cursor is None:
+            return holdings
+        cursors.add(cursor)
+        params["cursor"] = cursor
 
 
 def close_copy(connection: sqlite3.Connection, rowid: int, bid: float, now: datetime, reason: str) -> None:
@@ -269,9 +280,8 @@ def review_open_copies(
     connection: sqlite3.Connection,
     wallet_name: str,
     address: str,
-    now: datetime,
+    now: datetime | None,
     errors: list,
-    reader: PublicReader | None = None,
 ) -> None:
     """Store each open copy's best bid and close the copies the wallet no longer holds."""
     open_copies = connection.execute(
@@ -281,8 +291,8 @@ def review_open_copies(
     if not open_copies:
         return
     try:
-        holdings = read_holdings(reader or PublicReader(), address)
-    except WALLET_ERRORS as exc:
+        holdings = read_holdings(address)
+    except DATA_ERRORS as exc:
         errors.append({"wallet_name": wallet_name, "error": str(exc)})
         holdings = {}
     for rowid, token_id in open_copies:
@@ -293,10 +303,11 @@ def review_open_copies(
             continue
         if bid is None:
             continue
-        store_best_bid(connection, rowid, bid, now)
+        read_at = now or _utc_now()
+        save_last_bids(connection, {token_id: bid}, read_at.isoformat())
         # An empty or failed holdings read is not proof the wallet sold, so it closes nothing.
         if holdings and not holdings.get(token_id):
-            close_copy(connection, rowid, bid, now, "wallet_left")
+            close_copy(connection, rowid, bid, read_at, "wallet_left")
 
 
 def copy_wallet_trades(
@@ -388,6 +399,12 @@ def copy_wallet_trades(
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
 
+        their_price = wallet_price(trade)
+        if their_price is None:
+            record_skip(connection, now or _utc_now(), wallet_name, "bad_price")
+            mark_seen(connection, wallet_name, tx_hash, token_id)
+            continue
+
         try:
             book = fetch_book(token_id)
         except DATA_ERRORS as exc:
@@ -412,7 +429,7 @@ def copy_wallet_trades(
             record_skip(connection, fill_time, wallet_name, "fill_too_high")
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
-        if round(fill_price - float(trade["price"]), 6) > MAX_PRICE_MOVE:
+        if fill_price - their_price > MAX_PRICE_MOVE + FLOAT_NOISE:
             record_skip(connection, fill_time, wallet_name, "price_moved")
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
@@ -428,7 +445,7 @@ def copy_wallet_trades(
             """, (
                 wallet_name, address, tx_hash, token_id, str(trade.get("condition_id", "")),
                 str(trade.get("title", "")), str(trade.get("outcome", "")),
-                float(trade["price"]), their_timestamp, fill_price, fill.fee_cost, SHARES,
+                their_price, their_timestamp, fill_price, fill.fee_cost, SHARES,
                 fill_time.isoformat(), float(fill_time.timestamp() - their_timestamp),
                 event_slug,
             ))
@@ -454,7 +471,7 @@ def run_once(
     # and their fresh trades are marked seen so they are not copied when the wallet is resumed.
     for wallet_name, address in WALLETS.items():
         # Before copying, so copies the wallet has left free their slots.
-        review_open_copies(connection, wallet_name, address, pass_now, errors, reader)
+        review_open_copies(connection, wallet_name, address, pass_now if now else None, errors)
         try:
             copy_wallet_trades(
                 connection, wallet_name, address, now, errors,

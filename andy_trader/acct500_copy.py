@@ -11,7 +11,8 @@ from datetime import UTC, datetime
 import sqlite3
 from typing import Callable
 
-from andy_trader.copy_book import PAUSED_WALLETS, SHARES, best_bid, fetch_book
+from andy_trader.copy_bids import best_bid
+from andy_trader.copy_book import PAUSED_WALLETS, SHARES, fetch_book
 
 ACCOUNT_NAME = "acct500_copy_v2"
 # The first account (acct500_copy, 2026-11-17 15:45 to 2026-11-18 02:00 UTC, ended at 433.65) keeps its own table.

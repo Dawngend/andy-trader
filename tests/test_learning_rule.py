@@ -4,17 +4,18 @@ import sqlite3
 import pytest
 
 from andy_trader import learning_rule as rule
+from andy_trader.copy_bids import save_last_bids
 
 NOW = datetime(2026, 12, 24, 12, tzinfo=UTC)
 BEFORE = (NOW - timedelta(days=1)).isoformat()
 PRICE_TARGET = "price_target"
 JUDGED = rule.COPY_JUDGED_FROM.isoformat()
-# Copy positions open at 0.50 with no fee, so an open position is worth 100 * (best_bid - 0.50).
+# Copy positions open at 0.50 with no fee, so an open position is worth 100 * (stored bid - 0.50).
 COPY_TABLE = """
     CREATE TABLE copy_book_positions (
         condition_id TEXT, event_slug TEXT, wallet_name TEXT, settled_at TEXT, pnl REAL,
         opened_at TEXT DEFAULT '2026-12-01T00:00:00+00:00',
-        shares REAL DEFAULT 100, fill_price REAL DEFAULT 0.5, fee REAL DEFAULT 0, best_bid REAL
+        shares REAL DEFAULT 100, fill_price REAL DEFAULT 0.5, fee REAL DEFAULT 0, token_id TEXT
     );
 """
 COPY_INSERT = "INSERT INTO copy_book_positions (condition_id, event_slug, wallet_name, settled_at, pnl) VALUES"
@@ -41,6 +42,7 @@ def add_price_events(db, results):
     start = db.execute("SELECT COUNT(*) FROM price_target_book_positions").fetchone()[0]
     db.executemany("INSERT INTO price_target_book_positions VALUES ('', ?, ?, ?)",
                    ((f"event-{index}", BEFORE, pnl) for index, pnl in enumerate(results, start)))
+    db.commit()
 
 
 @pytest.fixture
@@ -50,11 +52,16 @@ def copy_book(db):
 
 
 def add_copies(db, rows):
-    """Rows of (event, opened_at, settled_at, pnl, best_bid) for wallet alice."""
-    db.executemany("""
-        INSERT INTO copy_book_positions (condition_id, wallet_name, opened_at, settled_at, pnl, best_bid)
-        VALUES (?, 'alice', ?, ?, ?, ?)
-    """, rows)
+    """Rows of (event, opened_at, settled_at, pnl, stored bid) for wallet alice, each with its own token."""
+    start = db.execute("SELECT COUNT(*) FROM copy_book_positions").fetchone()[0]
+    for token, (event, opened_at, settled_at, pnl, bid) in enumerate(rows, start):
+        db.execute("""
+            INSERT INTO copy_book_positions (condition_id, wallet_name, opened_at, settled_at, pnl, token_id)
+            VALUES (?, 'alice', ?, ?, ?, ?)
+        """, (event, opened_at, settled_at, pnl, str(token)))
+        if bid is not None:
+            save_last_bids(db, {str(token): bid}, BEFORE)
+    db.commit()
 
 
 def last_reason(db, key):
@@ -119,11 +126,13 @@ def test_events_group_within_each_key_and_require_every_position_settled(price_b
     db.executemany(f"{COPY_INSERT} (?, NULLIF(?, ''), 'alice', ?, ?)", positions)
     db.execute("INSERT INTO bond_book_positions VALUES ('m13', 'shared', 'Will BTC reach $100k?', 'Yes', NULL, NULL)")
     db.execute(f"{COPY_INSERT} ('m13', 'shared', 'bob', NULL, NULL)")
+    db.commit()
 
-    for key in (PRICE_TARGET, "bond:price_target_no", "copy:alice"):
+    # A copy without a stored bid is left out on its own, so the settled copy of "open" still counts.
+    for key, expected in ((PRICE_TARGET, (3, 2.0)), ("bond:price_target_no", (3, 2.0)), ("copy:alice", (4, 26.5))):
         assert rule.evaluate(db, key, NOW) == "normal"
         row = db.execute("SELECT events, mean FROM learning_rule_journal WHERE strategy_key = ?", (key,)).fetchone()
-        assert tuple(row) == (3, 2.0)
+        assert tuple(row) == expected
 
 
 def test_missing_tables_supply_no_events(db):
@@ -209,19 +218,19 @@ def test_report_discovers_keys_and_persists_current_decisions(price_book, report
     db.execute("UPDATE bond_book_positions SET settled_at = ?, pnl = 2 WHERE side = 'No'", (BEFORE,))
     db.executemany(f"{COPY_INSERT} (?, '', 'alice', ?, -4)",
                    ((f"c{i}", BEFORE) for i in range(1, 31)))
+    db.commit()
     for i in range(history_size):
         rule.evaluate(db, f"copy:former-{i}", NOW - timedelta(days=1))
-    db.commit()
 
     assert rule.main([]) == 0
     assert rule.main([]) == 0
     current, history = report_path.read_text(encoding="utf-8").split("## Recent journal")
     assert current.strip().splitlines()[-5:] == [
-        "| bond:price_target_no | normal | 1 | 2.00 | n/a | 0 |",
-        "| bond:price_target_yes | normal | 0 | n/a | n/a | 0 |",
-        "| copy:alice | cut | 30 | -4.00 | -4.00 | 1 |",
-        "| copy:bob | normal | 0 | n/a | n/a | 0 |",
-        "| price_target | normal | 0 | n/a | n/a | 0 |",
+        "| bond:price_target_no | normal | 1 | 2.00 | n/a | 0 | 0 |",
+        "| bond:price_target_yes | normal | 0 | n/a | n/a | 0 | 0 |",
+        "| copy:alice | cut | 30 | -4.00 | -4.00 | 1 | 0 |",
+        "| copy:bob | normal | 0 | n/a | n/a | 0 | 1 |",
+        "| price_target | normal | 0 | n/a | n/a | 0 | 0 |",
     ]
     journal = db.execute("""
         SELECT strategy_key, decision, applied, decided_at
@@ -250,14 +259,13 @@ def test_dry_run_reports_current_decisions_without_writing(price_book, report_pa
         report_path.write_text("previous report\n", encoding="utf-8")
         report_mtime = report_path.stat().st_mtime_ns
     add_price_events(db, [-4.0] * 30)
-    db.commit()
     database = report_path.parent.parent / "paper.db"
     before = database.read_bytes(), database.stat().st_mtime_ns
 
     assert rule.main(["--dry-run"]) == 0
 
     current, history = capsys.readouterr().out.split("## Recent journal")
-    assert current.splitlines()[-2] == "| price_target | cut | 30 | -4.00 | -4.00 | 1 |"
+    assert current.splitlines()[-2] == "| price_target | cut | 30 | -4.00 | -4.00 | 1 | 0 |"
     assert (database.read_bytes(), database.stat().st_mtime_ns) == before
     if existing_journal:
         assert "| price_target | normal | 0 | n/a | n/a | 0 | normal: 0 events |" in history
@@ -316,3 +324,86 @@ def test_cut_is_decided_only_when_events_cross_a_checkpoint(price_book):
     add_price_events(price_book, [-4.0] * 29)
     assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "cut"
     assert last_reason(price_book, PRICE_TARGET) == "cut: 60 events, mean -4.00, upper90 -4.00"
+
+
+def test_checkpoint_used_before_checkpoints_were_stored_is_not_used_again(price_book):
+    add_price_events(price_book, [-1.0] * 29 + [20.0])
+    assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "would_halve"
+    price_book.execute("DROP TABLE learning_rule_checkpoints")
+
+    price_book.execute("UPDATE price_target_book_positions SET pnl = -4")
+    add_price_events(price_book, [-4.0])
+    assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "would_halve"
+
+    add_price_events(price_book, [-4.0] * 29)
+    assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "cut"
+
+
+def test_failed_journal_write_does_not_use_up_the_checkpoint(price_book, monkeypatch):
+    add_price_events(price_book, [-4.0] * 30)
+
+    def failing_journal(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(rule, "_journal", failing_journal)
+        with pytest.raises(sqlite3.OperationalError):
+            rule.evaluate(price_book, PRICE_TARGET, NOW)
+
+    assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "cut"
+
+
+def test_overlapping_run_waits_and_keeps_the_cut(price_book, tmp_path, monkeypatch):
+    add_price_events(price_book, [-4.0] * 30)
+    other_run = sqlite3.connect(tmp_path / "paper.db", timeout=0)
+    save_journal = rule._journal
+
+    with monkeypatch.context() as overlap:
+        def journal_during_other_run(*args):
+            overlap.setattr(rule, "_journal", save_journal)
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                rule.evaluate(other_run, PRICE_TARGET, NOW)
+            save_journal(*args)
+
+        overlap.setattr(rule, "_journal", journal_during_other_run)
+        assert rule.evaluate(price_book, PRICE_TARGET, NOW) == "cut"
+
+    price_book.execute("UPDATE price_target_book_positions SET pnl = 4")
+    price_book.commit()
+    assert rule.evaluate(other_run, PRICE_TARGET, NOW) == "cut"
+    other_run.close()
+    assert price_book.execute("SELECT decision FROM learning_rule_journal").fetchall() == [("cut",)]
+
+
+def test_copy_without_a_bid_does_not_remove_its_event(copy_book):
+    add_copies(copy_book, [
+        ("game", JUDGED, BEFORE, -30.0, None),
+        ("game", JUDGED, None, None, 0.40),
+        ("game", JUDGED, None, None, None),
+    ])
+
+    assert rule.evaluate(copy_book, "copy:alice", NOW) == "would_halve"
+    assert last_reason(copy_book, "copy:alice") == (
+        "would_halve: 1 events, mean -40.00, 1 open positions without a stored bid left out"
+    )
+
+
+def test_report_shows_the_current_count_of_copies_without_a_bid(copy_book, report_path):
+    add_copies(copy_book, [("won", JUDGED, BEFORE, 2.0, None), ("open-1", JUDGED, None, None, None)])
+    assert rule.main([]) == 0
+    assert "| copy:alice | normal | 1 | 2.00 | n/a | 0 | 1 |" in report_path.read_text(encoding="utf-8")
+
+    add_copies(copy_book, [("open-2", JUDGED, None, None, None)])
+    assert rule.main([]) == 0
+    assert "| copy:alice | normal | 1 | 2.00 | n/a | 0 | 2 |" in report_path.read_text(encoding="utf-8")
+
+
+def test_dry_run_without_the_bid_table_treats_open_copies_as_unpriced(copy_book, report_path, capsys):
+    add_copies(copy_book, [("won", JUDGED, BEFORE, 2.0, None), ("open", JUDGED, None, None, None)])
+
+    assert rule.main(["--dry-run"]) == 0
+
+    assert "| copy:alice | normal | 1 | 2.00 | n/a | 0 | 1 |" in capsys.readouterr().out
+    assert copy_book.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall() == [
+        ("copy_book_positions",),
+    ]

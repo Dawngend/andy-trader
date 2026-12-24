@@ -15,9 +15,9 @@ import sqlite3
 from typing import Callable
 
 from andy_trader import acct500_copy
-from andy_trader.acct500_copy import best_bid
 from andy_trader.bond_book import DATA_ERRORS
 from andy_trader.complete_set import CLOB_BOOKS_URL, _http_json_post
+from andy_trader.copy_bids import best_bid, load_last_bids, save_last_bids
 from andy_trader.trend_book import ACCOUNT_BOOK, NO_DAILY_STOP_BOOK
 
 COPY_BOOK = "copy_book"
@@ -320,30 +320,6 @@ def read_best_bids(
     except DATA_ERRORS as exc:
         return {}, f"book read failed: {type(exc).__name__}"
     return {token_id: bid for token_id, bid in bids.items() if bid is not None}, ""
-
-
-def save_last_bids(connection: sqlite3.Connection, bids: dict[str, float], read_at: str) -> None:
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS copy_book_last_bids (
-            token_id TEXT PRIMARY KEY,
-            bid REAL NOT NULL,
-            read_at TEXT NOT NULL
-        )
-        """
-    )
-    connection.executemany(
-        "INSERT OR REPLACE INTO copy_book_last_bids VALUES (?, ?, ?)",
-        [(token_id, bid, read_at) for token_id, bid in bids.items()],
-    )
-    connection.commit()
-
-
-def load_last_bids(connection: sqlite3.Connection) -> dict[str, tuple[float, str]]:
-    if not _table_exists(connection, "copy_book_last_bids"):
-        return {}
-    rows = connection.execute("SELECT token_id, bid, read_at FROM copy_book_last_bids").fetchall()
-    return {row[0]: (float(row[1]), row[2]) for row in rows}
 
 
 def unpriced_note(open_count: int, last_known_times: list[str], at_cost: int) -> str:

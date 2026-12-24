@@ -9,6 +9,7 @@ import pytest
 from andy_trader import learning_rule
 from andy_trader import copy_book as copy
 from andy_trader.complete_set import taker_fee
+from andy_trader.copy_bids import load_last_bids, save_last_bids
 from andy_trader.store import connect
 import run_copy_book as runner
 
@@ -60,6 +61,8 @@ def network(monkeypatch):
     state = {
         "activity": {address: [] for address in copy.WALLETS.values()},
         "holdings": {},
+        # (tokens, has_more, next_cursor) answers, served one after the other instead of "holdings".
+        "holdings_pages": [],
         "books": {},
         "markets": {},
     }
@@ -73,6 +76,12 @@ def network(monkeypatch):
                 "pagination": {"limit": 500, "offset": 0, "has_more": False, "next_cursor": None},
             }
         if parsed.netloc == "data-api.polymarket.com" and parsed.path == "/v2/positions":
+            if state["holdings_pages"]:
+                tokens, has_more, next_cursor = state["holdings_pages"].pop(0)
+                return {
+                    "data": [holding(token, 10.0) for token in tokens],
+                    "pagination": {"has_more": has_more, "next_cursor": next_cursor},
+                }
             return {
                 "data": state["holdings"].get(params["user"][0], []),
                 "pagination": {"limit": 500, "offset": 0, "has_more": False, "next_cursor": None},
@@ -1035,12 +1044,17 @@ def holding(token_id, size):
     return {"token_id": token_id, "current_size": size}
 
 
-@pytest.mark.parametrize(("ask", "copied"), [(0.85, True), (0.86, False)])
-def test_fill_more_than_five_cents_above_wallet_price_is_skipped(db, network, ask, copied):
+@pytest.mark.parametrize(("price", "ask", "copied"), [
+    (0.80, 0.85, True),
+    (0.50, 0.55, True),  # exactly five cents, but slightly more in floats
+    (0.80, 0.8500001, False),
+    (0.80, 0.86, False),
+])
+def test_fill_more_than_five_cents_above_wallet_price_is_skipped(db, network, price, ask, copied):
     address = copy.WALLETS["dromedaryy"]
     network["activity"][address] = [make_trade(tx="tx_start", ts=1000)]
     copy.run_once(db, now=NOW)
-    network["activity"][address] = [make_trade(tx="tx_moved", asset="tok_moved", price=0.80, ts=1200)]
+    network["activity"][address] = [make_trade(tx="tx_moved", asset="tok_moved", price=price, ts=1200)]
     network["books"]["tok_moved"] = make_book(price=ask)
 
     assert copy.run_once(db, now=NOW) == []
@@ -1050,6 +1064,24 @@ def test_fill_more_than_five_cents_above_wallet_price_is_skipped(db, network, as
     assert {tuple(row) for row in db.execute("SELECT tx_hash, token_id FROM copy_book_seen")} == {
         ("tx_moved", "tok_moved"),
     }
+
+
+@pytest.mark.parametrize("price", ["missing", None, 0, "abc", float("nan"), 1.5])
+def test_trade_with_a_bad_wallet_price_does_not_stop_the_others(db, network, price):
+    address = copy.WALLETS["dromedaryy"]
+    network["activity"][address] = [make_trade(tx="tx_start", ts=1000)]
+    copy.run_once(db, now=NOW)
+    bad_trade = make_trade(tx="tx_bad", asset="tok_bad", price=price, ts=1200)
+    if price == "missing":
+        del bad_trade["price"]
+    network["activity"][address] = [bad_trade, make_trade(tx="tx_good", asset="tok_good", ts=1201)]
+
+    assert copy.run_once(db, now=NOW) == []
+    assert copy.run_once(db, now=NOW) == []
+
+    assert [row["tx_hash"] for row in positions(db)] == ["tx_good"]
+    assert dict(db.execute("SELECT reason, count FROM copy_book_skips")) == {"bad_price": 1}
+    assert "  bad_price: 1" in copy.format_report(db)
 
 
 def test_copy_the_wallet_no_longer_holds_is_closed_at_best_bid(db, network):
@@ -1063,7 +1095,8 @@ def test_copy_the_wallet_no_longer_holds_is_closed_at_best_bid(db, network):
 
     rows = {row["token_id"]: row for row in positions(db)}
     kept, left = rows["tok_kept"], rows["tok_left"]
-    assert (kept["settled_at"], kept["best_bid"], kept["best_bid_at"]) == (None, 0.70, NOW.isoformat())
+    assert kept["settled_at"] is None
+    assert load_last_bids(db) == {"tok_kept": (0.70, NOW.isoformat()), "tok_left": (0.40, NOW.isoformat())}
     assert (left["settled_at"], left["close_reason"], left["win"]) == (NOW.isoformat(), "wallet_left", 0)
     assert left["pnl"] == pytest.approx(100 * (0.40 - 0.50) - 1.0 - float(taker_fee(100, 0.40)))
 
@@ -1085,24 +1118,98 @@ def test_closing_a_copy_the_wallet_left_frees_its_slot(db, network, monkeypatch)
 
 
 @pytest.mark.parametrize("holdings_read", ["failed", "empty"])
-def test_failed_or_empty_holdings_read_closes_nothing(db, network, holdings_read):
+def test_failed_or_empty_holdings_read_closes_nothing(db, network, monkeypatch, holdings_read):
     insert_open(db, "dromedaryy", "tok_left")
     network["books"]["tok_left"] = bid_book(0.40)
+    original_http = copy._http_json
 
-    class FailingReader(copy.PublicReader):
-        def get(self, path, **params):
-            if path == "v2/positions":
-                raise RuntimeError("v2/positions: read timed out")
-            return super().get(path, **params)
+    def failing_http(url, timeout):
+        if "/v2/positions" in url:
+            raise OSError("read timed out")
+        return original_http(url, timeout)
 
-    errors = copy.run_once(db, now=NOW, reader=FailingReader() if holdings_read == "failed" else None)
+    if holdings_read == "failed":
+        monkeypatch.setattr(copy, "_http_json", failing_http)
+    errors = copy.run_once(db, now=NOW)
 
     row, = positions(db)
-    assert (row["settled_at"], row["pnl"], row["best_bid"]) == (None, None, 0.40)
+    assert (row["settled_at"], row["pnl"]) == (None, None)
+    assert load_last_bids(db)["tok_left"][0] == 0.40
     if holdings_read == "failed":
-        assert errors == [{"wallet_name": "dromedaryy", "error": "v2/positions: read timed out"}]
+        assert errors == [{"wallet_name": "dromedaryy", "error": "read timed out"}]
     else:
         assert errors == []
+
+
+@pytest.mark.parametrize("pages", [
+    [(["tok_a"], True, "c1"), (["tok_b"], True, "c1")],  # the cursor repeats
+    [(["tok_a"], True, None)],  # more pages, but no way to read them
+    [(["tok_a"], True, "c1"), (["tok_a"], False, None)],  # a holding moved between pages
+])
+def test_incomplete_holdings_pages_close_nothing(db, network, pages):
+    insert_open(db, "dromedaryy", "tok_held")
+    network["books"]["tok_held"] = bid_book(0.40)
+    network["holdings_pages"] = list(pages)
+
+    errors = copy.run_once(db, now=NOW)
+
+    row, = positions(db)
+    assert (row["settled_at"], row["pnl"]) == (None, None)
+    assert [error["wallet_name"] for error in errors] == ["dromedaryy"]
+
+
+def test_every_holdings_page_is_read_before_closing(db, network):
+    for token in ("tok_first", "tok_last", "tok_left"):
+        insert_open(db, "dromedaryy", token)
+        network["books"][token] = bid_book(0.40)
+    network["holdings_pages"] = [(["tok_first"], True, "c1"), ([], True, "c2"), (["tok_last"], False, None)]
+
+    assert copy.run_once(db, now=NOW) == []
+
+    assert [row["token_id"] for row in positions(db) if row["settled_at"]] == ["tok_left"]
+
+
+@pytest.mark.parametrize("level", [
+    {"price": "0", "size": "100"},
+    {"price": "0.40", "size": "0"},
+    {"price": "1.5", "size": "100"},
+    {"price": "NaN", "size": "100"},
+    {"price": "Infinity", "size": "100"},
+    {"price": None, "size": "100"},
+    {"price": "0.40"},
+    "not a level",
+])
+def test_damaged_bids_are_not_stored_and_close_nothing(db, network, level):
+    insert_open(db, "dromedaryy", "tok_left")
+    network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_other", 10.0)]
+    network["books"]["tok_left"] = {"bids": [level, {"price": "0.01", "size": "100"}], "asks": []}
+
+    assert copy.run_once(db, now=NOW) == []
+    row, = positions(db)
+    assert row["settled_at"] is None
+    assert load_last_bids(db) == {}
+
+    network["books"]["tok_left"] = bid_book(0.40)
+    later = NOW + timedelta(minutes=30)
+    assert copy.run_once(db, now=later) == []
+    row, = positions(db)
+    assert row["settled_at"] == later.isoformat()
+
+
+def test_newest_bid_read_wins(db):
+    save_last_bids(db, {"tok": 0.60}, NOW.isoformat())
+    save_last_bids(db, {"tok": 0.40}, (NOW - timedelta(seconds=1)).isoformat())
+    assert load_last_bids(db) == {"tok": (0.60, NOW.isoformat())}
+
+    later = (NOW + timedelta(microseconds=1)).isoformat()
+    save_last_bids(db, {"tok": 0.50}, later)
+    assert load_last_bids(db) == {"tok": (0.50, later)}
+
+
+def test_positions_hold_no_second_store_of_bids(db):
+    columns = {row[1] for row in db.execute("PRAGMA table_info(copy_book_positions)")}
+    assert "close_reason" in columns
+    assert not {"best_bid", "best_bid_at"} & columns
 
 
 @pytest.mark.parametrize("unreadable", ["no_bids", "read_fails"])
@@ -1110,6 +1217,9 @@ def test_copy_without_a_readable_bid_is_closed_on_a_later_pass(db, network, monk
     import urllib.error
 
     insert_open(db, "dromedaryy", "tok_left")
+    # An older stored bid must not be used to close.
+    earlier = (NOW - timedelta(minutes=30)).isoformat()
+    save_last_bids(db, {"tok_left": 0.90}, earlier)
     network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_other", 10.0)]
     network["books"]["tok_left"] = {"bids": [], "asks": []}
     original_http = copy._http_json
@@ -1124,7 +1234,8 @@ def test_copy_without_a_readable_bid_is_closed_on_a_later_pass(db, network, monk
     errors = copy.run_once(db, now=NOW)
 
     row, = positions(db)
-    assert (row["settled_at"], row["best_bid"]) == (None, None)
+    assert row["settled_at"] is None
+    assert load_last_bids(db) == {"tok_left": (0.90, earlier)}
     assert len(errors) == (1 if unreadable == "read_fails" else 0)
 
     monkeypatch.setattr(copy, "_http_json", original_http)
