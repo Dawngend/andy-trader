@@ -44,6 +44,11 @@ def _isolate_error_log(tmp_path, monkeypatch):
     monkeypatch.setattr(fx_loop, "ERROR_LOG", tmp_path / fx_loop.ERROR_LOG.name)
 
 
+@pytest.fixture(autouse=True)
+def _no_news_download(monkeypatch):
+    monkeypatch.setattr(fx_loop.fx_calendar, "collect", lambda connection, now: {"error": "offline"})
+
+
 class FakeMT5:
     ACCOUNT_TRADE_MODE_DEMO = 0
     ACCOUNT_TRADE_MODE_REAL = 2
@@ -910,6 +915,26 @@ def test_missing_news_calendar_is_named_in_the_intents_log_line(tmp_path):
     with closing(connect(db_path)) as conn:
         fx_loop._init_all_tables(conn)
         context = {"connection": conn, "config": cfg, "now": OPEN_NOW, "failed_pairs": []}
-        assert fx_loop._step_intents(context) == "created=0 would_send=0 rejected=0 news calendar missing"
+        assert fx_loop._step_intents(context) == (
+            "created=0 would_send=0 rejected=0 news calendar not updated: offline news calendar missing")
+
+
+def test_loop_fills_the_news_calendar_and_survives_a_broken_feed(tmp_path, monkeypatch):
+    _, _, db_path, cfg, _ = _write_configs_and_db(tmp_path)
+    event = {"title": "Rate Decision", "country": "USD", "impact": "High", "date": OPEN_NOW.isoformat()}
+    with closing(connect(db_path)) as conn:
+        fx_loop._init_all_tables(conn)
+        context = {"connection": conn, "config": cfg, "now": OPEN_NOW, "failed_pairs": []}
+        monkeypatch.setattr(fx_loop.fx_calendar, "collect", lambda connection, now: {
+            "inserted": fx_calendar.record_events(connection, fx_calendar.parse_events([event])[0], now)[0]})
+        assert fx_loop._step_intents(context) == "created=0 would_send=0 rejected=0"
+        assert fx_calendar.instrument_blackout(
+            conn, "EUR-USD", OPEN_NOW, minutes_before=30, minutes_after=15, min_impact="high")
+
+        def broken(connection, now):
+            raise ValueError("not JSON")
+
+        monkeypatch.setattr(fx_loop.fx_calendar, "collect", broken)
+        assert fx_loop._step_intents(context).endswith("news calendar not updated: ValueError")
         fx_calendar.record_events(conn, [], OPEN_NOW)
         assert fx_loop._step_intents(context) == "created=0 would_send=0 rejected=0"

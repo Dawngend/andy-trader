@@ -335,11 +335,21 @@ def _step_learner(context: dict[str, object]) -> str:
     )
 
 
+def _refresh_news(connection, now: datetime) -> str:
+    """Update the news calendar. A failed download is only reported, so it can never stop a close."""
+    try:
+        result = fx_calendar.collect(connection, now)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return f" news calendar not updated: {type(exc).__name__}"
+    return f" news calendar not updated: {result['error']}" if "error" in result else ""
+
+
 def _step_intents(context: dict[str, object]) -> str:
     connection = context["connection"]
     config = context["config"]
     now = context["now"]
     assert isinstance(config, Mapping)
+    news_problem = _refresh_news(connection, now)
     created = sum(
         fx_orders.create_intents(
             connection, book["id"], now, expiry_seconds=config["expiry_seconds"],
@@ -347,7 +357,7 @@ def _step_intents(context: dict[str, object]) -> str:
         for book in config["books"]  # type: ignore[union-attr]
     )
     counts = fx_orders.run_dry_run(connection, config, now, context["failed_pairs"])
-    detail = f"created={created} would_send={counts['would_send']} rejected={counts['rejected']}"
+    detail = f"created={created} would_send={counts['would_send']} rejected={counts['rejected']}{news_problem}"
     # Without the table the news pause can never trigger; say so instead of failing quietly.
     if not fx_calendar._calendar_exists(connection):
         detail += " news calendar missing"
