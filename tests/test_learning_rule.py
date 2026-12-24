@@ -146,3 +146,108 @@ def test_overrides_still_journal_cut(price_book, monkeypatch, switch, disabled):
     assert rule.is_cut(price_book, PRICE_TARGET, NOW)
 
     assert price_book.execute("SELECT decision, applied FROM learning_rule_journal").fetchall() == [("cut", 0)]
+
+
+@pytest.fixture
+def report_path(tmp_path, monkeypatch):
+    class ReportClock(datetime):
+        next_time = NOW
+
+        @classmethod
+        def now(cls, tz):
+            now = cls.next_time
+            cls.next_time += timedelta(seconds=1)
+            return now.astimezone(tz)
+
+    monkeypatch.setenv("CRYPTO_DB_PATH", str(tmp_path / "paper.db"))
+    output = tmp_path / "research" / "learning_rule.md"
+    monkeypatch.setattr(rule, "DEFAULT_OUTPUT_PATH", output)
+    monkeypatch.setattr(rule, "datetime", ReportClock)
+    return output
+
+
+@pytest.mark.parametrize("history_size", [0, 21])
+def test_report_discovers_keys_and_persists_current_decisions(price_book, report_path, history_size):
+    db = price_book
+    db.executescript("""
+        CREATE TABLE bond_book_positions (
+            market_id TEXT, event_id TEXT, title TEXT, side TEXT, settled_at TEXT, pnl REAL
+        );
+        CREATE TABLE copy_book_positions (
+            condition_id TEXT, event_slug TEXT, wallet_name TEXT, settled_at TEXT, pnl REAL
+        );
+        INSERT INTO bond_book_positions VALUES
+            ('b1', 'e1', 'Will BTC reach $100k?', 'No', NULL, NULL),
+            ('b2', 'e1', 'Will BTC reach $100k?', 'Yes', NULL, NULL);
+        INSERT INTO copy_book_positions VALUES ('c0', '', 'bob', NULL, NULL);
+        INSERT INTO price_target_book_positions VALUES ('p1', '', NULL, NULL);
+    """)
+    db.execute("UPDATE bond_book_positions SET settled_at = ?, pnl = 2 WHERE side = 'No'", (BEFORE,))
+    db.executemany("INSERT INTO copy_book_positions VALUES (?, '', 'alice', ?, -4)",
+                   ((f"c{i}", BEFORE) for i in range(1, 31)))
+    for i in range(history_size):
+        rule.evaluate(db, f"copy:former-{i}", NOW - timedelta(days=1))
+    db.commit()
+
+    assert rule.main([]) == 0
+    assert rule.main([]) == 0
+    current, history = report_path.read_text(encoding="utf-8").split("## Recent journal")
+    assert current.strip().splitlines()[-5:] == [
+        "| bond:price_target_no | normal | 1 | 2.00 | n/a | 0 |",
+        "| bond:price_target_yes | normal | 0 | n/a | n/a | 0 |",
+        "| copy:alice | cut | 30 | -4.00 | -4.00 | 1 |",
+        "| copy:bob | normal | 0 | n/a | n/a | 0 |",
+        "| price_target | normal | 0 | n/a | n/a | 0 |",
+    ]
+    journal = db.execute("""
+        SELECT strategy_key, decision, applied, decided_at
+        FROM learning_rule_journal WHERE id > ? ORDER BY id
+    """, (history_size,)).fetchall()
+    assert journal == [
+        ("bond:price_target_no", "normal", 0, NOW.isoformat()),
+        ("bond:price_target_yes", "normal", 0, NOW.isoformat()),
+        ("copy:alice", "cut", 1, NOW.isoformat()),
+        ("copy:bob", "normal", 0, NOW.isoformat()),
+        (PRICE_TARGET, "normal", 0, NOW.isoformat()),
+    ]
+    rows = history.splitlines()[4:]
+    newest_id = history_size + len(journal)
+    assert [int(row.split("|")[1]) for row in rows] == list(range(newest_id, max(0, newest_id - 20), -1))
+    assert rows[2].endswith("| copy:alice | cut | 30 | -4.00 | -4.00 | 1 |"
+                           " cut: 30 events, mean -4.00, upper90 -4.00 |")
+
+
+@pytest.mark.parametrize("existing_journal", [False, True])
+def test_dry_run_reports_current_decisions_without_writing(price_book, report_path, capsys, existing_journal):
+    db = price_book
+    if existing_journal:
+        rule.evaluate(db, PRICE_TARGET, NOW - timedelta(days=1))
+        report_path.parent.mkdir()
+        report_path.write_text("previous report\n", encoding="utf-8")
+        report_mtime = report_path.stat().st_mtime_ns
+    add_price_events(db, [-4.0] * 30)
+    db.commit()
+    database = report_path.parent.parent / "paper.db"
+    before = database.read_bytes(), database.stat().st_mtime_ns
+
+    assert rule.main(["--dry-run"]) == 0
+
+    current, history = capsys.readouterr().out.split("## Recent journal")
+    assert current.splitlines()[-2] == "| price_target | cut | 30 | -4.00 | -4.00 | 1 |"
+    assert (database.read_bytes(), database.stat().st_mtime_ns) == before
+    if existing_journal:
+        assert "| price_target | normal | 0 | n/a | n/a | 0 | normal: 0 events |" in history
+        assert db.execute("SELECT decision FROM learning_rule_journal").fetchall() == [("normal",)]
+        assert report_path.read_text(encoding="utf-8") == "previous report\n"
+        assert report_path.stat().st_mtime_ns == report_mtime
+    else:
+        assert "No journal entries." in history
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name = 'learning_rule_journal'").fetchone() is None
+        assert not report_path.parent.exists()
+
+
+def test_dry_run_does_not_create_missing_database(report_path, tmp_path, capsys):
+    assert rule.main(["--dry-run"]) == 1
+    assert "unable to open database file" in capsys.readouterr().err
+    assert not (tmp_path / "paper.db").exists()
+    assert not report_path.parent.exists()
