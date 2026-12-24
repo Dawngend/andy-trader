@@ -23,6 +23,8 @@ from pathlib import Path
 import sqlite3
 import statistics
 import sys
+import threading
+import time
 from typing import Sequence
 
 from andy_trader.env import REPO_ROOT, load_env_file
@@ -36,6 +38,7 @@ from andy_trader.store import (
 from andy_trader.total_pnl import _table_exists, collect_all_groups, format_money, get_baseline
 
 DEFAULT_PORT = 8787
+STATE_CACHE_SECONDS = 60  # one full read of the 2 GB database takes about 20 seconds
 RECENT_PREDICTIONS_LIMIT = 40
 RECENT_REGISTRY_LIMIT = 20
 
@@ -1544,8 +1547,11 @@ async function refresh() {
     err.style.display = "block";
   }
 }
-refresh();
-setInterval(refresh, 10000);
+async function keepFresh() {
+  await refresh();
+  setTimeout(keepFresh, 30000);
+}
+keepFresh();
 </script>
 </body>
 </html>
@@ -1554,9 +1560,26 @@ setInterval(refresh, 10000);
 
 class _Handler(BaseHTTPRequestHandler):
     database_path: Path = None  # set by run()
+    state_lock = threading.Lock()
+    state_body: bytes | None = None
+    state_time = 0.0
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         pass  # keep stdout quiet; this is a local monitor, not a service
+
+    def _state(self) -> bytes:
+        """The page data, rebuilt at most once a minute however many tabs are open."""
+        handler = type(self)
+        with self.state_lock:
+            if handler.state_body is None or time.monotonic() - handler.state_time > STATE_CACHE_SECONDS:
+                with closing(_read_only(self.database_path)) as connection:
+                    state = build_dashboard_state(connection)
+                state["forex_overview"] = _forex_overview(
+                    self.database_path.with_name("fx_demo.db"), datetime.now(UTC)
+                )
+                handler.state_body = json.dumps(_json_safe(state)).encode("utf-8")
+                handler.state_time = time.monotonic()
+            return handler.state_body
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/" or self.path == "":
@@ -1569,12 +1592,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/state":
             try:
-                with closing(_read_only(self.database_path)) as connection:
-                    state = build_dashboard_state(connection)
-                state["forex_overview"] = _forex_overview(
-                    self.database_path.with_name("fx_demo.db"), datetime.now(UTC)
-                )
-                body = json.dumps(_json_safe(state)).encode("utf-8")
+                body = self._state()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
