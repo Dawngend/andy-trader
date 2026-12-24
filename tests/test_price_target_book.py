@@ -171,6 +171,28 @@ def test_skip_reasons(db, network):
     assert skips.get("ask_too_low") == 1
 
 
+def test_learning_cut_skips_new_price_target_before_order_book_read(db, network):
+    opened_at = (NOW - timedelta(days=2)).isoformat()
+    settled_at = (NOW - timedelta(days=1)).isoformat()
+    with db:
+        db.executemany(f"""
+            INSERT INTO {pt.POSITIONS_TABLE}
+                (market_id, event_id, title, side, entry_band, fill_price, fee, shares,
+                 opened_at, ends_at, settled_at, win, pnl)
+            VALUES (?, ?, 'Will Bitcoin reach 150,000?', 'No', '0.90 to 0.96',
+                    0.90, 0.63, 100, ?, ?, ?, 0, -90.63)
+        """, (
+            (f"loss-{index}", f"event-{index}", opened_at, settled_at, settled_at)
+            for index in range(30)
+        ))
+    network["events"] = [event(markets=[market("loss-0"), market()])]
+
+    assert pt.run_once(db, now=NOW) == []
+    assert network["book_calls"] == []
+    assert len(positions(db)) == 30
+    assert dict(db.execute(f"SELECT reason, count FROM {pt.SKIPS_TABLE}")) == {"learning_cut": 1}
+
+
 def test_limits(db, network, monkeypatch):
     monkeypatch.setattr(bond, "PAGE_SIZE", 10)
     # Total limit: at most 30 open positions

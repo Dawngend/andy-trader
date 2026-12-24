@@ -7,7 +7,7 @@ import re
 import sqlite3
 from urllib.parse import urlencode
 
-from andy_trader import bond_book
+from andy_trader import bond_book, learning_rule
 from andy_trader.bond_book import (
     CLOB_BOOK_URL, CRYPTO_TAG_ID, CRYPTO_TAKER_FEE_RATE, DATA_ERRORS,
     PAGE_SIZE, TIMEOUT_SECONDS, active_events, average,
@@ -102,6 +102,9 @@ def consider_side(connection: sqlite3.Connection, event_id: str, market: dict,
         f"SELECT 1 FROM {POSITIONS_TABLE} WHERE market_id = ?",
         (str(market["id"]),),
     ).fetchone():
+        return
+    if learning_rule.is_cut(connection, "price_target", now):
+        record_skip(connection, now, "learning_cut")
         return
     gamma = gamma_price(market, side)
     if gamma is not None and gamma < PREFILTER_BELOW:
