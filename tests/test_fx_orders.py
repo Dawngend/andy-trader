@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from andy_trader import fx_book, fx_calendar, fx_forward, fx_gate, fx_orders
+from andy_trader import fx_book, fx_calendar, fx_forward, fx_gate, fx_orders, mt5_demo_sender
 from andy_trader.store import Candle, connect, record_observations
 
 
@@ -421,8 +421,9 @@ def test_hourly_limit_counts_new_trades_over_all_pairs_and_never_blocks_a_close(
     record_close(db, "EUR-USD", 1.10)
     record_close(db, "GBP-USD", 1.25)
     fx_orders.init_tables(db)
+    mt5_demo_sender.init_tables(db)
 
-    def seed_decided(slot: str, instrument: str, checked_at: datetime, decision: str, action: str = "open") -> None:
+    def seed_decided(slot: str, instrument: str, checked_at: datetime, decision: str, action: str = "open") -> int:
         created = checked_at.isoformat()
         expires = (checked_at + timedelta(seconds=300)).isoformat()
         with db:
@@ -442,15 +443,26 @@ def test_hourly_limit_counts_new_trades_over_all_pairs_and_never_blocks_a_close(
                 """,
                 (cur.lastrowid, checked_at.isoformat(), decision),
             )
+        return int(cur.lastrowid)
+
+    def seed_order_status(intent_id: int, status: str) -> None:
+        with db:
+            db.execute(
+                "INSERT INTO fx_demo_orders (intent_id, status, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (intent_id, status, OPEN_NOW.isoformat(), OPEN_NOW.isoformat()),
+            )
 
     # Counted: approved opens from the last hour, on two different pairs.
     seed_decided("a|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=4), "would_send")
     seed_decided("b|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=3), "would_send")
-    # Not counted: too old, rejected, a close, and an approval that expired without being sent.
+    # Not counted: too old, rejected, a close, an approval that expired without being sent,
+    # and an approval the sender refused.
     seed_decided("old|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(seconds=3600), "would_send")
     seed_decided("rej|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=2), "rejected")
     seed_decided("shut|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=2), "would_send", action="close")
-    seed_decided("stale|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=30), "would_send")
+    stale = seed_decided("stale|EUR-USD", "EUR-USD", OPEN_NOW - timedelta(minutes=30), "would_send")
+    refused = seed_decided("refused|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=1), "would_send")
+    seed_order_status(refused, "rejected_at_send")
 
     insert_position(db, slot="new|EUR-USD", instrument="EUR-USD", entry_price=1.10, entry_time=OPEN_NOW)
     insert_trade(db, slot="done|EUR-USD", exit_price=1.10, exit_time=OPEN_NOW)
@@ -461,7 +473,8 @@ def test_hourly_limit_counts_new_trades_over_all_pairs_and_never_blocks_a_close(
 
     assert fx_orders.evaluate_intent(db, new_open, cfg, OPEN_NOW).decision == "would_send"
 
-    seed_decided("c|GBP-USD", "GBP-USD", OPEN_NOW - timedelta(minutes=1), "would_send")
+    # A sent open still counts after its intent expired.
+    seed_order_status(stale, "filled")
     decision = fx_orders.evaluate_intent(db, new_open, cfg, OPEN_NOW)
     assert decision.decision == "rejected"
     assert decision.reasons == ("3 new trades in the last hour >= max_orders_per_hour 3",)

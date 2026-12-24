@@ -94,6 +94,7 @@ class FakeMT5:
     TRADE_RETCODE_DONE = 10009
     TRADE_RETCODE_DONE_PARTIAL = 10010
     TRADE_RETCODE_REJECT = 10006
+    TRADE_RETCODE_TIMEOUT = 10012
     TRADE_RETCODE_NO_MONEY = 10019
 
     def __init__(
@@ -1101,9 +1102,14 @@ def test_weekend_gap_loss_counts_against_the_new_day(db, tmp_path, monkeypatch):
     assert db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (new_open["id"],)).fetchone()[0] == "blocked"
 
 
-def test_lost_broker_reply_stays_sending_and_is_reconciled_without_resend(db, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "send_result",
+    [None, SimpleNamespace(retcode=FakeMT5.TRADE_RETCODE_TIMEOUT, comment="Request timeout")],
+    ids=["no_reply", "timeout"],
+)
+def test_lost_broker_reply_stays_sending_and_is_reconciled_without_resend(db, tmp_path, monkeypatch, send_result):
     cfg = make_config(tmp_path, reconcile_after_seconds=600)
-    fake = FakeMT5(send_result=None)
+    fake = FakeMT5(send_result=send_result)
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
     intent = add_intent(db)
 

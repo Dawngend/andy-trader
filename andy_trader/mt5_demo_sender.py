@@ -634,6 +634,9 @@ def _execute_order_send(
                 note=str(comment) if comment is not None else "filled",
             )
 
+    if retcode == mt5.TRADE_RETCODE_TIMEOUT:
+        return _keep_sending(connection, intent_id, now_iso, f"order_send timed out, reply lost: {comment}")
+
     with connection:
         return _finalize_sending_row(
             connection, intent_id, "failed", now_iso,

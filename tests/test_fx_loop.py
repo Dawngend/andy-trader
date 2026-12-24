@@ -10,7 +10,6 @@ import pytest
 
 from andy_trader import (
     fx_loop,
-    fx_orders,
     fx_strategies,
     mt5_collector,
     mt5_demo_sender,
@@ -416,6 +415,7 @@ def test_failed_download_blocks_only_new_trades_on_that_traded_pair(tmp_path, mo
     _, _, db_path, cfg, mt5_cfg = _write_configs_and_db(tmp_path)
     cfg["instruments"] = ["EUR-USD", "GBP-USD"]
     mt5_cfg["symbol_map"] = {"EUR-USD": "EURUSD", "GBP-USD": "GBPUSD", "EUR-JPY": "EURJPY"}
+    monkeypatch.setenv("FX_PRICE_VENUE", cfg["venue"])
     bar = {"time": (OPEN_NOW - timedelta(hours=2)).timestamp(), "open": 1.1, "high": 1.1, "low": 1.1,
            "close": 1.1, "tick_volume": 10, "spread": 1}
 
@@ -426,31 +426,56 @@ def test_failed_download_blocks_only_new_trades_on_that_traded_pair(tmp_path, mo
     fake_mt5 = PartlyFailingMT5()
     monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake_mt5)
     monkeypatch.setattr(mt5_collector.time, "sleep", lambda _: None)
-    seen = {}
+
+    def add_intents_then_run_real_step(ctx):
+        conn = ctx["connection"]
+        for instrument, action, price in (("GBP-USD", "open", 1.25), ("GBP-USD", "close", 1.25),
+                                          ("EUR-USD", "open", 1.1)):
+            conn.execute(
+                """
+                INSERT INTO fx_order_intents (
+                    source, book_id, slot, action, instrument, label, side, lots,
+                    leverage, stop_price, target_price, reference_price, created_at, expires_at
+                ) VALUES ('fx_learner', 'learner', ?, ?, ?, 'momentum(lookback=20)', 'long', 0.1,
+                          10.0, NULL, NULL, ?, ?, ?)
+                """,
+                (f"{action}|{instrument}", action, instrument, price, OPEN_NOW.isoformat(),
+                 (OPEN_NOW + timedelta(minutes=5)).isoformat()),
+            )
+        return fx_loop._step_intents(ctx)
+
     sender_calls = []
     steps = _recording_steps([], overrides={
-        "intents": lambda ctx: seen.setdefault("failed_pairs", ctx["failed_pairs"]),
+        "intents": add_intents_then_run_real_step,
         "sender": lambda ctx: sender_calls.append(True),
     })
     del steps["collect"]
 
     with closing(connect(db_path)) as conn:
+        fx_loop._init_all_tables(conn)
+        prior_day = (OPEN_NOW - timedelta(days=1)).replace(hour=0).isoformat()
+        record_observations(conn, [
+            Candle("EUR-USD", "mt5_demo", "1d", prior_day, 1.1, 1.1, 1.1, 1.1, 1.0),
+            Candle("GBP-USD", "mt5_demo", "1d", prior_day, 1.25, 1.25, 1.25, 1.25, 1.0),
+        ], observed_at=OPEN_NOW.isoformat())
         results = fx_loop.run_loop(conn, cfg, mt5_cfg, OPEN_NOW, steps=steps)
-        intent = {
-            "id": 1, "source": "fx_learner", "book_id": "learner", "slot": "GBP-USD", "instrument": "GBP-USD",
-            "label": "momentum(lookback=20)", "side": "long", "lots": 0.1, "leverage": 10.0, "reference_price": 1.25,
-            "created_at": OPEN_NOW.isoformat(), "expires_at": (OPEN_NOW + timedelta(minutes=5)).isoformat(),
+        decisions = {
+            slot: (decision, reasons)
+            for slot, decision, reasons in conn.execute(
+                """SELECT i.slot, d.decision, d.reasons FROM fx_order_decisions d
+                   JOIN fx_order_intents i ON i.id = d.intent_id"""
+            )
         }
-        opening = fx_orders.evaluate_intent(conn, dict(intent, action="open"), cfg, OPEN_NOW, seen["failed_pairs"])
-        closing_ = fx_orders.evaluate_intent(conn, dict(intent, action="close"), cfg, OPEN_NOW, seen["failed_pairs"])
 
     # EUR-JPY is collected but not traded, so its failure does not count.
-    assert seen["failed_pairs"] == ["GBP-USD"]
     assert results[0].step == "collect" and results[0].ok
     assert results[0].detail.endswith("new_trades_blocked=GBP-USD")
     assert sender_calls == [True]
-    assert "price download failed for GBP-USD" in opening.reasons
-    assert not any("download" in reason for reason in closing_.reasons)
+    assert decisions == {
+        "open|GBP-USD": ("rejected", "price download failed for GBP-USD"),
+        "close|GBP-USD": ("would_send", ""),
+        "open|EUR-USD": ("would_send", ""),
+    }
 
 
 def test_non_demo_account_at_collect_stops_run_and_exits_nonzero(tmp_path, monkeypatch):
