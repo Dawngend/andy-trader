@@ -3,6 +3,7 @@
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -396,13 +397,31 @@ def test_the_book_can_run_while_the_question_is_asked(program, crypto, monkeypat
     assert crypto.execute(marks).fetchone()[0] == 24
 
 
-def test_a_book_pass_waits_for_the_one_before_it(program, crypto, monkeypatch):
+def test_a_book_pass_waits_for_the_one_before_it_however_long_it_takes(program, crypto, monkeypatch):
     quote(crypto, 100, NOW)
-    run_opus_trader.BOOK_LOCK.write_text("another pass")
-    monkeypatch.setattr(run_opus_trader.time, "sleep", lambda _: run_opus_trader.BOOK_LOCK.unlink())
+    other = run_opus_trader.lock(run_opus_trader.BOOK_LOCK)
+    assert other.__enter__()
+    os.utime(run_opus_trader.BOOK_LOCK, (0, 0))  # it looks very old
+    waits = []
+
+    def sleep(_):
+        waits.append(1)
+        if len(waits) == 2:
+            other.__exit__(None, None, None)
+
+    monkeypatch.setattr(run_opus_trader.time, "sleep", sleep)
     assert program.run(NOW, None, "--book-only") == 0
+    assert len(waits) == 2
     assert crypto.execute("SELECT COUNT(*) FROM paper_equity_curve").fetchone()[0] == 8
-    assert not run_opus_trader.BOOK_LOCK.exists()
+
+
+def test_a_run_that_dies_leaves_no_lock_behind(tmp_path):
+    path = tmp_path / "book.lock"
+    program = (f"import os, pathlib, run_opus_trader\n"
+               f"with run_opus_trader.lock(pathlib.Path({str(path)!r})) as free: os._exit(7 if free else 8)")
+    assert subprocess.run([sys.executable, "-c", program], cwd=run_opus_trader.REPO_ROOT).returncode == 7
+    with run_opus_trader.lock(path) as free:
+        assert free
 
 
 def test_a_journal_that_cannot_be_written_stops_nothing(program, crypto, monkeypatch, tmp_path):

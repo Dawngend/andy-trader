@@ -7,21 +7,19 @@ import argparse
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 import json
+import msvcrt
 from pathlib import Path
 import sys
 import time
-import uuid
 
 from andy_trader.env import REPO_ROOT, load_env_file
-from andy_trader.opus_trader import TIMEOUT_SECONDS, decide, run_book
+from andy_trader.opus_trader import decide, run_book
 from andy_trader.store import connect, default_database_path
 
 JOURNAL_PATH = REPO_ROOT / ".opus-book.jsonl"
 # Two locks, so that --book-only can run while Claude is thinking.
 QUESTION_LOCK = REPO_ROOT / ".opus-question.lock"
 BOOK_LOCK = REPO_ROOT / ".opus-book.lock"
-QUESTION_LOCK_SECONDS = TIMEOUT_SECONDS + 600
-BOOK_LOCK_SECONDS = 300
 
 
 def journal(event, **details):
@@ -33,25 +31,20 @@ def journal(event, **details):
 
 
 @contextmanager
-def lock(path, seconds):
-    """Tell if this run got the lock. One older than `seconds` was left behind by a run that died."""
-    token = uuid.uuid4().hex
-    try:
-        if time.time() - path.stat().st_mtime > seconds:
-            path.unlink()
-    except FileNotFoundError:
-        pass
-    try:
-        with path.open("x") as handle:
-            handle.write(token)
-    except FileExistsError:
-        yield False
-        return
-    try:
-        yield True
-    finally:
-        if path.exists() and path.read_text() == token:
-            path.unlink()
+def lock(path):
+    """Tell if this run got the lock. Windows frees it when the run ends, however it ends."""
+    with path.open("a") as handle:
+        try:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def succeeds(step):
@@ -64,7 +57,7 @@ def succeeds(step):
 
 
 def ask(database, forex_database):
-    with lock(QUESTION_LOCK, QUESTION_LOCK_SECONDS) as free:
+    with lock(QUESTION_LOCK) as free:
         if free:
             decide(database, forex_database, journal)
 
@@ -72,7 +65,7 @@ def ask(database, forex_database):
 def trade_book(database):
     unpriced = None
     while unpriced is None:
-        with lock(BOOK_LOCK, BOOK_LOCK_SECONDS) as free:
+        with lock(BOOK_LOCK) as free:
             if free:
                 with closing(connect(database)) as connection:
                     unpriced = run_book(connection, datetime.now(UTC))
