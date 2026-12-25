@@ -793,6 +793,16 @@ both books, and holds their waiting bets at cost. Cheap ask results count only w
 Polymarket. New copies and early exits use Polymarket's market fee (7% if unavailable). Stored trades
 and past snapshots are unchanged.
 
+## Long-term mix
+
+The `mix` rule and its test were fixed before anyone saw the results. Each month, the rule gave
+SPY, EFA, IEF and GLD weights inversely proportional to the standard deviation of their last 60
+daily returns. It used the last close of the month and traded at the next trading day's close.
+From October 2005 to December 2026, with dividends included and 0.10% charged on purchases and
+sales, the mix earned 6.9% a year against 1.8% for cash. Its worst fall from a peak was 19%.
+It finished ahead in 86% of rolling one-year periods and every rolling five-year period.
+These are historical test results, not a promise about the paper account.
+
 ## Daily Opus decisions
 
 The hourly forex learner showed no edge (a one-year replay lost 13%) and no direction rule for coins was

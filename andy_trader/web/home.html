@@ -22,7 +22,7 @@
 
 * { box-sizing: border-box; }
 body {
-  margin: 0 auto; max-width: 84rem; padding: 2rem clamp(1.25rem, 4vw, 3.5rem) 4rem;
+  margin: 0 auto; max-width: 99rem; padding: 2rem clamp(1.25rem, 4vw, 3.5rem) 4rem;
   background: var(--bg); color: var(--ink);
   font: 400 1rem/1.5 Figtree, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums;
 }
@@ -35,10 +35,10 @@ header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .2
 h1 { font-size: 1rem; font-weight: 600; }
 header p, footer { color: var(--muted); font-size: .9375rem; }
 
-main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: 4rem clamp(3rem, 7vw, 7rem); }
+main { display: grid; gap: 4rem min(3vw, 3rem); }
 section { min-width: 0; }
 
-.top { display: flex; justify-content: space-between; align-items: center; min-height: 2rem; }
+.top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; min-height: 2rem; }
 h2 { font-size: 1.25rem; font-weight: 600; }
 .amount { font-size: 4rem; font-weight: 600; line-height: 1.1; letter-spacing: -.03em; margin: .25rem 0 .25rem -.04em; }
 .sentence { color: var(--muted); min-height: 1.5rem; }
@@ -69,8 +69,11 @@ h2 { font-size: 1.25rem; font-weight: 600; }
 .mark { position: absolute; bottom: 0; padding-right: .5rem; border-right: 1px solid var(--muted); font-size: .8125rem; color: var(--muted); transform: translateX(-100%); white-space: nowrap; }
 .ends { display: flex; justify-content: space-between; gap: 1rem; margin-top: .5rem; font-size: .875rem; color: var(--muted); }
 .ends span { white-space: nowrap; }
+.ends span:nth-child(2) { white-space: normal; text-align: center; }
 
 h3 { font-size: 1rem; font-weight: 600; margin-top: 2.25rem; margin-bottom: .5rem; }
+.parts h4 { display: flex; justify-content: space-between; margin: 0 0 .25rem; font-size: .9375rem; font-weight: 600; }
+.parts ul + h4 { margin-top: 1.25rem; }
 .parts li { display: grid; grid-template-columns: 11.5rem 1fr 4.5rem; align-items: center; column-gap: 1rem; height: 2.125rem; }
 .parts .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .parts small { font-size: .875rem; color: var(--muted); margin-left: .375rem; }
@@ -100,9 +103,15 @@ footer { margin-top: 4rem; }
 a { color: inherit; text-underline-offset: .2em; }
 a:hover { color: var(--ink); }
 
+@media (min-width: 75rem) {
+  main { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .sentence { min-height: 3rem; }
+}
+#grow .sentence { min-height: 3rem; }
 @media (max-width: 32rem) {
   header { margin-bottom: 2rem; }
   .amount { font-size: 3.25rem; }
+  .ranges button { padding-inline: .5rem; }
   .parts li { grid-template-columns: 10.25rem 1fr 4rem; column-gap: .5rem; }
   .parts small { display: none; }
 }
@@ -117,6 +126,7 @@ a:hover { color: var(--ink); }
 <main>
   <section id="forex" aria-labelledby="forex-title"><div class="top"><h2 id="forex-title">Forex</h2></div><p class="sentence">Reading the account.</p></section>
   <section id="crypto" aria-labelledby="crypto-title"><div class="top"><h2 id="crypto-title">Crypto</h2></div><p class="sentence">Reading the account.</p></section>
+  <section id="grow" aria-labelledby="grow-title"><div class="top"><h2 id="grow-title">Long-term mix</h2></div><p class="sentence">Reading the account.</p></section>
 </main>
 <footer><a href="/details">All technical details</a></footer>
 
@@ -125,6 +135,7 @@ a:hover { color: var(--ink); }
 const HOUR = 3600, DAY = 24 * HOUR;
 const manila = options => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Manila", ...options });
 const dayFormat = manila({ day: "numeric", month: "short" });
+const dateFormat = manila({ day: "numeric", month: "short", year: "numeric" });
 const timeFormat = manila({ day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const clockFormat = manila({ hour: "2-digit", minute: "2-digit" });
 const opensFormat = manila({ weekday: "long", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
@@ -146,11 +157,12 @@ function el(tag, className, ...children) {
 
 // One account: the amount, its line over time, and the parts that add up to it.
 class Account {
-  constructor(id, describe, extras) {
+  constructor(id, describe, extras, daily = false) {
     this.section = document.getElementById(id);
     this.title = this.section.querySelector("h2").textContent;
     this.describe = describe;
     this.extras = extras;
+    this.daily = daily;
     this.range = Infinity;
     this.open = new Set();
   }
@@ -239,7 +251,9 @@ class Account {
       this.chart.append(mark);
     }
     this.hint = el("span", "", "Slide to see what moved it");
-    this.section.append(this.chart, el("div", "ends", el("span", "", at(times.at(-1) - times[0] < 2 * DAY ? timeFormat : dayFormat, times[0])), this.hint, el("span", "", "Now")));
+    const startFormat = !this.daily && times.at(-1) - times[0] < 2 * DAY ? timeFormat : dayFormat;
+    const endLabel = this.daily ? at(dayFormat, times.at(-1)) : "Now";
+    this.section.append(this.chart, el("div", "ends", el("span", "", at(startFormat, times[0])), this.hint, el("span", "", endLabel)));
     this.listen();
   }
 
@@ -286,16 +300,34 @@ class Account {
     const low = Math.min(0, ...all), high = Math.max(0, ...all), span = high - low || 1;
     this.scale = { low, span };
     this.partsTitle = el("h3");
-    this.list = el("ul", "parts");
+    this.list = el("div", "parts");
     this.list.style.setProperty("--axis", `${-low / span * 100}%`);
-    this.rows = [...data.parts].sort((a, b) => b.values[last] - a.values[last]).map(part => {
+    this.rows = [];
+    this.subtotals = [];
+    if (data.subtotals) {
+      for (const [group, values] of Object.entries(data.subtotals)) {
+        const value = el("span");
+        this.list.append(el("h4", "", group, value));
+        this.subtotals.push({ values, value });
+        this.addParts(data.parts.filter(part => part.group === group));
+      }
+    } else {
+      this.addParts([...data.parts]);
+    }
+    this.section.append(this.partsTitle, this.list);
+  }
+
+  addParts(parts) {
+    const { data, last } = this;
+    const list = el("ul");
+    for (const part of parts.sort((a, b) => b.values[last] - a.values[last])) {
       const bar = el("i"), value = el("span", "value"), note = data.notes[part.name];
       const name = el("span", "name", part.name, ...(note ? [el("small", "", note)] : []));
       name.title = part.name;
-      this.list.append(el("li", "", name, el("span", "bar", bar), value));
-      return { part, bar, value };
-    });
-    this.section.append(this.partsTitle, this.list);
+      list.append(el("li", "", name, el("span", "bar", bar), value));
+      this.rows.push({ part, bar, value });
+    }
+    this.list.append(list);
   }
 
   // Show one moment: the newest one at rest, any other while sliding.
@@ -304,9 +336,14 @@ class Account {
     const { data } = this, total = data.total[i], now = i === this.last && !this.scrubbing;
     this.amount.textContent = money(total);
     this.amount.className = `amount ${tone(total)}`;
-    this.sentence.textContent = now ? this.describe(data) : at(timeFormat, data.times[i]);
+    const when = at(this.daily ? dateFormat : timeFormat, data.times[i]);
+    this.sentence.textContent = now ? this.describe(data) : when;
     this.partsTitle.textContent = `Where the ${money(total)} comes from`;
     this.list.classList.toggle("settled", now);
+    for (const { values, value } of this.subtotals) {
+      value.textContent = money(values[i]);
+      value.className = tone(values[i]);
+    }
     for (const { part, bar, value } of this.rows) {
       const amount = part.values[i];
       bar.style.left = `${(Math.min(0, amount) - this.scale.low) / this.scale.span * 100}%`;
@@ -323,7 +360,7 @@ class Account {
     this.dot.className = `dot ${tone(total)}`;
     this.hint.style.visibility = now ? "" : "hidden";
     this.chart.setAttribute("aria-valuenow", i);
-    this.chart.setAttribute("aria-valuetext", `${at(timeFormat, data.times[i])}: ${money(total)}`);
+    this.chart.setAttribute("aria-valuetext", `${when}: ${money(total)}`);
   }
 
   // A part that opens on click. It stays open when the page refreshes itself.
@@ -384,6 +421,12 @@ const crypto = new Account("crypto",
     return nodes;
   });
 
+const grow = new Account("grow",
+  () => "Practice account of $10,000. It holds a mix and adjusts it once a month.",
+  (data, account) => [account.more("About this line", el("p", "plain",
+    "The line shows how much the mix has made or lost after costs. It holds US stocks, stocks from other countries, US government bonds and gold. In a test covering the last 21 years, the mix grew by about 7% a year. It made money in 86 out of 100 one-year stretches. Its worst fall was 19%. The past is no promise of future gains."))],
+  true);
+
 async function refresh() {
   const updated = document.getElementById("updated");
   try {
@@ -392,6 +435,7 @@ async function refresh() {
     const state = await response.json();
     forex.load(state.forex);
     crypto.load(state.crypto);
+    grow.load(state.grow);
     updated.textContent = `Practice money only. Updated ${at(clockFormat, state.now)}.`;
     updated.className = "";
   } catch (error) {

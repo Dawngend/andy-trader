@@ -1,22 +1,28 @@
 """The data behind the dashboard's first page: what each account made or lost, and what moved it.
 
-Both accounts have the same shape: a list of times, the total at each time, and the parts that add up to it.
+Each account has a list of times, the total at each time, and the parts that add up to it.
 """
 
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import sqlite3
 
-from andy_trader import dashboard, market_calendar
+from andy_trader import dashboard, grow_book, market_calendar
 from andy_trader.total_pnl import COPY_BOOK, SEPARATE_ACCOUNTS, _table_exists, get_baseline
 
 _RECENT = timedelta(days=7)
 _BLOCK_SECONDS = 6 * 3600
+_GROW_NAMES = {"SPY": "US stocks", "EFA": "World stocks", "IEF": "Government bonds", "GLD": "Gold"}
 
 
 def home_state(crypto_path, forex_path, now):
-    return {"now": now.timestamp(), "forex": _read(forex_path, _forex, now), "crypto": _read(crypto_path, _crypto, now)}
+    return {
+        "now": now.timestamp(),
+        "forex": _read(forex_path, _forex, now),
+        "crypto": _read(crypto_path, _crypto, now),
+        "grow": _read(crypto_path, _grow, now),
+    }
 
 
 def _read(path, build, now):
@@ -145,6 +151,29 @@ def _market_opens(now):
     return when.timestamp()
 
 
+def _crypto_history(stamps, totals, parts, start):
+    since_zero = {}
+    stopped = {}
+    for book, values in parts.items():
+        zero = values.get(start, 0.0)
+        since_zero[book] = {stamp: values.get(stamp, 0.0) - zero for stamp in totals}
+        if book in dashboard.STOPPED_STRATEGIES:
+            stopped[book] = since_zero[book]
+
+    history = _history(stamps, totals, since_zero)
+    for part in history["parts"]:
+        book = part["name"]
+        part["group"] = "Stopped" if book in stopped else "Still running"
+        part["name"] = dashboard._book_name(book)
+    # Round the stopped books together and keep the remaining cents in the running subtotal.
+    stopped_total = [round(sum(values[stamp] for values in stopped.values()), 2) for stamp in stamps]
+    history["subtotals"] = {
+        "Still running": [round(total - amount, 2) for total, amount in zip(history["total"], stopped_total)],
+        "Stopped": stopped_total,
+    }
+    return history
+
+
 def _crypto(connection, now):
     baseline = get_baseline(connection) if _table_exists(connection, "total_pnl_baseline") else None
     rows = connection.execute("""
@@ -164,15 +193,11 @@ def _crypto(connection, now):
             parts[group][stamp] = pnl
         if group == COPY_BOOK and value is None and (open_cost or 0) > 0:
             at_cost = stamp
-    # Every part counts from the zero point too, so the parts add up to the total.
-    zero = {group: values.get(baseline[0], 0.0) for group, values in parts.items()}
-    since_zero = {dashboard._book_name(group): {stamp: values.get(stamp, 0.0) - zero[group] for stamp in totals}
-                  for group, values in parts.items()}
 
     overview = dashboard._crypto_overview(connection)
     every = list(totals)
     return {
-        **_history(_thin(every, now), totals, since_zero),
+        **_crypto_history(_thin(every, now), totals, parts, baseline[0]),
         "notes": {book["name"]: f"{book['positions']} open" for book in overview["books"] if book["positions"]},
         "separate": [{"name": dashboard._book_name(group), "result": pnl} for group, pnl in separate.items()],
         "stopped": [{"name": item["name"].replace(" — ", ", "), "decision": item["decision"]}
@@ -188,3 +213,34 @@ def _counting_fixed(stamps, copied, at_cost):
         return None
     after = stamps[stamps.index(at_cost) + 1]
     return {"time": _seconds(after), "change": copied[after] - copied[at_cost]}
+
+
+def _grow(connection, now):
+    rows = connection.execute("""
+        SELECT day, worth, spy, efa, ief, gld FROM grow_book_days ORDER BY day
+    """).fetchall() if _table_exists(connection, "grow_book_days") else []
+    if not rows:
+        return {"message": "Nothing is saved yet. The first result appears after the next daily run."}
+
+    # A rebalance moves money between holdings. Only price changes and fees affect the result.
+    trades = defaultdict(list)
+    for day, name, dollars, cost in connection.execute("SELECT day, name, dollars, cost FROM grow_book_trades"):
+        trades[day].append((name, dollars + cost))
+
+    invested = defaultdict(float)
+    values = {symbol: [] for symbol in _GROW_NAMES}
+    times, totals = [], []
+    for row in rows:
+        day = row["day"]
+        for symbol, amount in trades.get(day, ()):
+            invested[symbol] += amount
+        for symbol in _GROW_NAMES:
+            values[symbol].append(round(row[symbol] - invested[symbol], 2))
+        times.append(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp())
+        totals.append(round(row["worth"] - grow_book.STARTING_CASH, 2))
+    return {
+        "times": times,
+        "total": totals,
+        "parts": [{"name": name, "values": values[symbol]} for symbol, name in _GROW_NAMES.items()],
+        "notes": {},
+    }
