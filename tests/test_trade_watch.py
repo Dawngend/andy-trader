@@ -67,6 +67,14 @@ def test_clean_trade(watch):
     assert line["problems"] == []
 
 
+def test_a_trade_is_compared_with_the_price_of_its_own_time(watch):
+    later = NOW + timedelta(minutes=30)
+    watch[0].execute("INSERT INTO crypto_observations VALUES ('BTC-USD', '1m', ?, 110, 0, ?)",
+                     ((later - timedelta(minutes=1)).isoformat(), later.isoformat()))
+    add_trade(watch[0], price=100)
+    assert run(watch, later)["problems"] == []
+
+
 @pytest.mark.parametrize("changes, expected", [
     ({"price": 105}, "price"),
     ({"fee": 0}, "fee"),

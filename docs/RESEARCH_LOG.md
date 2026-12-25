@@ -806,7 +806,8 @@ answer and every failure are in `.opus-book.jsonl`. After a failure the old posi
 
 **The paper book.** Each coin has its own $1,000. The size is 2% divided by the coin's normal daily move, at
 most 80%, times the conviction, so all eight coins together stay below 1x. A trade closes at a loss of 2 or a gain
-of 4 normal daily moves, fixed when it opens, and the coin then waits for the next decision. A decision is traded
+of 4 normal daily moves, fixed when it opens, and the coin then waits for the next decision. The exit counts from the
+minute that touched the level, or at that minute's open if the price jumped over it. A decision is traded
 once, on its own day. Only a missed close is still done later. A position of the same direction is left alone
 unless its size is off by more than half, because a resize pays to close and to open. Trades pay the usual fee
 and slippage, and every 8-hour Bybit funding is paid or received (`trend40` leaves funding out). Only prices of
