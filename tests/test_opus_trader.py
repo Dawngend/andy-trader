@@ -550,6 +550,20 @@ def test_the_stop_and_target_close_at_2_and_4_daily_moves_and_wait_for_a_new_dec
     assert [side for side, _ in book_trades(crypto)] == [target, "flat", target]
 
 
+def test_a_position_is_never_saved_with_another_stop_than_its_own(crypto, paths):
+    seed_history(crypto, BTC)
+    crypto.execute("CREATE TABLE seen (stop REAL, target REAL)")
+    crypto.execute("""CREATE TRIGGER watch AFTER UPDATE ON paper_portfolio_state WHEN NEW.position_qty != 0
+                      BEGIN INSERT INTO seen VALUES (NEW.stop_price, NEW.target_price); END""")
+    for day, (target, conviction) in enumerate((("long", 1), ("short", 1), ("short", 0.3))):
+        now = NOW + day * DAY
+        save(crypto, paths, answer(target, conviction), now)
+        quote(crypto, 100, now, [BTC])
+        opus_trader.run_book(crypto, now)
+    stops = [(round(stop), round(target)) for stop, target in crypto.execute("SELECT stop, target FROM seen")]
+    assert set(stops) == {(92, 116), (108, 84)}  # never the 98 and 104 of the other books
+
+
 def test_an_overnight_loss_counts_for_the_daily_limit(crypto, paths, monkeypatch):
     monkeypatch.setattr(opus_trader, "check_bracket", lambda *_: None, raising=False)  # the stop missed the fall
     seed_history(crypto, BTC)

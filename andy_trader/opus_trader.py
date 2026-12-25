@@ -514,26 +514,20 @@ def _follow_decision(connection, coin, decision, quantity, equity, price, now):
         held_size = abs(quantity) * price / equity
         if side != held_side or abs(held_size - size) > RESIZE_GAP * held_size:
             _trade(connection, coin, "flat", price, now.isoformat(), reason)
-            _trade(connection, coin, side, price, now.isoformat(), reason, size)
-            _set_stop_and_target(connection, coin, side, price, volatility)
+            _trade(connection, coin, side, price, now.isoformat(), reason, size, stop_and_target(side, price, volatility))
     with connection:
         connection.execute("UPDATE opus_decisions SET traded_at = ? WHERE decided_at = ? AND instrument = ?",
                            (now.isoformat(), decision.decided_at.isoformat(), coin))
 
 
-def _trade(connection, coin, side, price, now_iso, reason, size=1.0):
-    execute_paper_trade(connection, predictor=BOOK, instrument=coin, target_side=side, price=price, now_iso=now_iso,
-                        reason=reason, size_fraction=size)
-
-
-def _set_stop_and_target(connection, coin, side, price, volatility):
-    """Replace the fixed 2% and 4% of the other books with this coin's own daily moves."""
+def stop_and_target(side, price, volatility):
     direction = 1 if side == "long" else -1
-    with connection:
-        connection.execute("UPDATE paper_portfolio_state SET stop_price = ?, target_price = ? "
-                           "WHERE predictor = ? AND instrument = ?",
-                           (price * (1 - direction * STOP_MOVES * volatility),
-                            price * (1 + direction * TARGET_MOVES * volatility), BOOK, coin))
+    return price * (1 - direction * STOP_MOVES * volatility), price * (1 + direction * TARGET_MOVES * volatility)
+
+
+def _trade(connection, coin, side, price, now_iso, reason, size=1.0, bracket=None):
+    execute_paper_trade(connection, predictor=BOOK, instrument=coin, target_side=side, price=price, now_iso=now_iso,
+                        reason=reason, size_fraction=size, bracket=bracket)
 
 
 def charge_funding(connection, coin, now):
