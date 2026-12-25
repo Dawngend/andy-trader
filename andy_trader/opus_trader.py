@@ -29,9 +29,7 @@ import tempfile
 
 from andy_trader import instruments, market_calendar
 from andy_trader.learning_rule import _table_exists
-from andy_trader.portfolio import (
-    check_bracket, execute_paper_trade, get_or_create_state, initialize_portfolio, mark_to_market,
-)
+from andy_trader.portfolio import execute_paper_trade, get_or_create_state, initialize_portfolio, mark_to_market
 from andy_trader.risk import check_and_enforce
 from andy_trader.signals import FUNDING_RATE, initialize_signals
 from andy_trader.store import connect, default_database_path
@@ -164,24 +162,28 @@ def _venue(instrument, interval="1h"):
     return "bybit" if instrument in COINS else "mt5_demo"
 
 
-def finished_closes(connection, instrument, interval, now):
-    """Closes by bar end, oldest first. Unfinished bars are stored too, so each must be seen after its end."""
-    length, history = BARS[interval]
+def finished_bars(connection, instrument, interval, since, now):
+    """(open, high, low, close) by bar end, oldest first. Unfinished bars are stored too, so each must be seen after its end."""
     rows = connection.execute("""
-        SELECT open_time, close,
+        SELECT open_time, open, high, low, close,
                CASE WHEN last_seen_at <= :now THEN last_seen_at ELSE first_seen_at END AS seen_at
         FROM crypto_observations
         WHERE instrument = :instrument AND venue = :venue AND interval = :interval AND degraded = 0
-          AND close > 0 AND open_time BETWEEN :oldest AND :now AND first_seen_at <= :now
+          AND close > 0 AND open_time BETWEEN :since AND :now AND first_seen_at <= :now
         ORDER BY open_time, seen_at
     """, {"instrument": instrument, "venue": _venue(instrument, interval), "interval": interval,
-          "oldest": (now - history).isoformat(), "now": now.isoformat()})
-    closes = {}
-    for open_time, close, seen_at in rows:
-        end = datetime.fromisoformat(open_time) + length
+          "since": since.isoformat(), "now": now.isoformat()})
+    bars = {}
+    for open_time, *prices, seen_at in rows:
+        end = datetime.fromisoformat(open_time) + BARS[interval][0]
         if end <= datetime.fromisoformat(seen_at):
-            closes[end] = close
-    return closes
+            bars[end] = prices
+    return bars
+
+
+def finished_closes(connection, instrument, interval, now):
+    return {end: close for end, (_, _, _, close) in
+            finished_bars(connection, instrument, interval, now - BARS[interval][1], now).items()}
 
 
 def fresh_price(connection, coin, now):
@@ -464,7 +466,7 @@ def run_book(connection, now):
         get_or_create_state(connection, predictor=BOOK, instrument=coin, starting_cash=STARTING_CASH, leverage=1.0,
                             now_iso=now_iso)
         charge_funding(connection, coin, now)
-        check_bracket(connection, BOOK, coin, now_iso)
+        close_at_stop(connection, coin, now)
         price = fresh_price(connection, coin, now)
         if price is None:
             unpriced.append(coin)
@@ -484,6 +486,25 @@ def run_book(connection, now):
         mark_to_market(connection, predictor=BOOK, instrument=coin, price=price, now_iso=now_iso,
                        starting_cash=STARTING_CASH)
     return unpriced
+
+
+def close_at_stop(connection, coin, now):
+    """Close at the first finished minute that reached the stop or the target. After a jump over it, at the open."""
+    state = get_or_create_state(connection, predictor=BOOK, instrument=coin, now_iso=now.isoformat())
+    if state.position_qty == 0:
+        return
+    lowest, highest = sorted((state.stop_price, state.target_price))
+    for opened, high, low, _ in finished_bars(connection, coin, "1m", datetime.fromisoformat(state.entry_at), now).values():
+        if lowest < low and high < highest:
+            continue
+        if not lowest < opened < highest:
+            price = opened
+        elif low <= state.stop_price <= high:
+            price = state.stop_price
+        else:
+            price = state.target_price
+        _trade(connection, coin, "flat", price, now.isoformat(), "stop or target reached")
+        return
 
 
 def _equity_yesterday(connection, coin, now):

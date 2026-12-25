@@ -64,6 +64,11 @@ def store(connection, instrument, interval, opened, price, seen, venue=None):
                                             1.0, spread_bps=1.0)], observed_at=seen.isoformat())
 
 
+def minute(connection, opened, bar, seen, venue="binance"):
+    """One BTC minute bar given as (open, high, low, close)."""
+    record_observations(connection, [Candle(BTC, venue, "1m", opened.isoformat(), *bar, 1.0)], observed_at=seen.isoformat())
+
+
 def seed_history(connection, instrument, swing=0.04, now=NOW):
     """70 finished days that go up and down by `swing`, and the last two finished hours."""
     midnight = now.replace(hour=0, minute=0) - (timedelta(0) if instrument in COINS else 2 * HOUR)
@@ -521,33 +526,60 @@ def test_the_book_goes_flat_after_three_days_without_a_decision(crypto, paths):
 MOVE = 0.03922  # one normal daily move of seed_history
 
 
-@pytest.mark.parametrize("target, touched, exit_price", [
-    ("long", 100 * (1 - 2.1 * MOVE), 100 * (1 - 2 * MOVE)), ("long", 100 * (1 + 4.1 * MOVE), 100 * (1 + 4 * MOVE)),
-    ("short", 100 * (1 + 2.1 * MOVE), 100 * (1 + 2 * MOVE)), ("short", 100 * (1 - 4.1 * MOVE), 100 * (1 - 4 * MOVE)),
+@pytest.mark.parametrize("target, bar, exit_price", [
+    ("long", (100, 101, 91, 99), 100 * (1 - 2 * MOVE)), ("long", (100, 117, 99, 100), 100 * (1 + 4 * MOVE)),
+    ("short", (100, 109, 99, 100), 100 * (1 + 2 * MOVE)), ("short", (100, 101, 84, 100), 100 * (1 - 4 * MOVE)),
+    ("long", (100, 117, 91, 100), 100 * (1 - 2 * MOVE)),  # both in one minute: the stop counts
+    ("long", (90, 91, 89, 90), 90), ("short", (112, 113, 111, 112), 112),  # the price jumped over the stop
+    ("long", (120, 121, 119, 120), 120),  # or over the target
 ])
 def test_the_stop_and_target_close_at_2_and_4_daily_moves_and_wait_for_a_new_decision(
-        crypto, paths, target, touched, exit_price):
+        crypto, paths, target, bar, exit_price):
     seed_history(crypto, BTC)
     save(crypto, paths, answer(target, 1))
     quote(crypto, 100, NOW, [BTC])
     opus_trader.run_book(crypto, NOW)
-    quote(crypto, 100 + (touched - 100) * 0.9, NOW + HOUR, [BTC])  # close to it, but not there
-    opus_trader.run_book(crypto, NOW + HOUR)
+    minute(crypto, NOW + HOUR, (100, 107, 93, 100), NOW + HOUR + MINUTE)  # close to both, but not there
+    opus_trader.run_book(crypto, NOW + HOUR + MINUTE)
     assert [side for side, _ in book_trades(crypto)] == [target]
 
-    quote(crypto, touched, NOW + 2 * HOUR, [BTC])  # touched between two passes, and back
+    minute(crypto, NOW + 2 * HOUR, bar, NOW + 2 * HOUR + MINUTE)  # between two passes, and back
     for hours in (3, 4):
         quote(crypto, 100, NOW + hours * HOUR, [BTC])
         opus_trader.run_book(crypto, NOW + hours * HOUR)
         assert [side for side, _ in book_trades(crypto)] == [target, "flat"]
-    exit_row = crypto.execute("SELECT price, reason FROM paper_trades ORDER BY id DESC LIMIT 1").fetchone()
-    assert exit_row["price"] == pytest.approx(exit_price, rel=1e-4) and exit_row["reason"].startswith("bracket")
-    assert not crypto.execute("SELECT 1 FROM risk_kill_switch WHERE tripped").fetchone()  # a stop is not a loss limit
+    assert crypto.execute("SELECT price FROM paper_trades ORDER BY id DESC").fetchone()[0] == pytest.approx(exit_price, rel=1e-4)
 
     save(crypto, paths, answer(target, 1), NOW + DAY)
     quote(crypto, 100, NOW + DAY, [BTC])
     opus_trader.run_book(crypto, NOW + DAY)
     assert [side for side, _ in book_trades(crypto)] == [target, "flat", target]
+
+
+def test_a_stop_at_full_conviction_does_not_reach_the_daily_loss_limit(crypto, paths):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("long", 1))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    minute(crypto, NOW + HOUR, (100, 100, 92, 92), NOW + HOUR + MINUTE)
+    opus_trader.run_book(crypto, NOW + HOUR + MINUTE)
+    assert [side for side, _ in book_trades(crypto)] == ["long", "flat"]
+    assert not crypto.execute("SELECT 1 FROM risk_kill_switch WHERE tripped").fetchone()
+
+
+def test_a_stop_needs_a_finished_minute_of_the_right_venue_that_was_stored_by_now(crypto, paths):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("long"))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    opened, fall = NOW + HOUR, (100, 100, 90, 95)
+    minute(crypto, opened, fall, opened + 30 * timedelta(seconds=1))  # not finished
+    minute(crypto, opened, fall, opened + MINUTE, venue="tradingview")
+    minute(crypto, opened + MINUTE, fall, opened + 30 * MINUTE)  # stored later
+    opus_trader.run_book(crypto, opened + 5 * MINUTE)
+    assert [side for side, _ in book_trades(crypto)] == ["long"]
+    opus_trader.run_book(crypto, opened + 30 * MINUTE)
+    assert [side for side, _ in book_trades(crypto)] == ["long", "flat"]
 
 
 def test_a_position_is_never_saved_with_another_stop_than_its_own(crypto, paths):
@@ -565,7 +597,7 @@ def test_a_position_is_never_saved_with_another_stop_than_its_own(crypto, paths)
 
 
 def test_an_overnight_loss_counts_for_the_daily_limit(crypto, paths, monkeypatch):
-    monkeypatch.setattr(opus_trader, "check_bracket", lambda *_: None, raising=False)  # the stop missed the fall
+    monkeypatch.setattr(opus_trader, "close_at_stop", lambda *_: None)  # the stop missed the fall
     seed_history(crypto, BTC)
     save(crypto, paths, answer("long", 1))
     for now, price in ((NOW, 100), (NOW + DAY, 89)):
