@@ -28,7 +28,9 @@ import tempfile
 
 from andy_trader import instruments, market_calendar
 from andy_trader.learning_rule import _table_exists
-from andy_trader.portfolio import execute_paper_trade, get_or_create_state, initialize_portfolio, mark_to_market
+from andy_trader.portfolio import (
+    check_bracket, execute_paper_trade, get_or_create_state, initialize_portfolio, mark_to_market,
+)
 from andy_trader.risk import check_and_enforce
 from andy_trader.signals import FUNDING_RATE, initialize_signals
 from andy_trader.store import connect, default_database_path
@@ -54,6 +56,8 @@ MAX_PRICE_GAP_MINUTES = 180
 STARTING_CASH = 1000.0  # per coin
 DAILY_RISK = 0.02  # at full conviction, a normal day moves a coin's own money by 2%
 COIN_CAP = 0.8  # of the coin's own money: 10% of the book per coin, so 80% of it for all 8
+STOP_MOVES = 2  # normal daily moves from the entry price, the same rule as the forex learner
+TARGET_MOVES = 4
 RESIZE_GAP = 0.5  # a resize closes and opens again, so small differences are left alone
 NO_DECISION_DAYS = 3  # counted in days, because the hour of the decision changes a little every day
 
@@ -99,6 +103,8 @@ What to keep in mind:
 - Costs matter and changing often is expensive. A coin costs about 0.15% to open and 0.15% to close, plus
   funding. A forex trade pays the spread and a holding cost each night. Keep a position unless something
   that matters has changed.
+- A trade closes by itself at a loss of 2 normal daily moves or a gain of 4, counted from its entry price and
+  fixed when it opens. A coin then stays closed until your next decision.
 - The coins move almost as one, and most of the forex instruments are bets on the dollar. The same idea in
   several of them is one bet.
 - Other code sets the sizes, stops and limits. Nothing you write can change them.
@@ -446,16 +452,19 @@ def run_book(connection, now):
     now_iso = now.isoformat()
     unpriced = []
     for coin in COINS:
+        get_or_create_state(connection, predictor=BOOK, instrument=coin, starting_cash=STARTING_CASH, leverage=1.0,
+                            now_iso=now_iso)
         charge_funding(connection, coin, now)
+        check_bracket(connection, BOOK, coin, now_iso)
         price = fresh_price(connection, coin, now)
         if price is None:
             unpriced.append(coin)
             continue
-        state = get_or_create_state(connection, predictor=BOOK, instrument=coin, starting_cash=STARTING_CASH,
-                                    leverage=1.0, now_iso=now_iso)
+        state = get_or_create_state(connection, predictor=BOOK, instrument=coin, now_iso=now_iso)
         equity = state.cash + state.position_qty * price
         risk = check_and_enforce(connection, predictor=BOOK, instrument=coin, starting_cash=STARTING_CASH,
-                                 now_iso=now_iso, current_equity=max(0.0, equity))
+                                 now_iso=now_iso, current_equity=max(0.0, equity),
+                                 day_open_equity=_equity_yesterday(connection, coin, now))
         decision = newest_decision(connection, coin, now)
         if not risk.allowed:
             _trade(connection, coin, "flat", price, now_iso, f"risk limit: {risk.reason}")
@@ -468,28 +477,33 @@ def run_book(connection, now):
     return unpriced
 
 
-def _follow_decision(connection, coin, decision, quantity, equity, price, now):
-    """Trade a decision once, on its own day, and cut back a position that grew above 1x on any day.
+def _equity_yesterday(connection, coin, now):
+    """The last saved worth before today, or None for a new book."""
+    row = connection.execute("SELECT equity FROM paper_equity_curve WHERE predictor = ? AND instrument = ? "
+                             "AND recorded_at < ? ORDER BY recorded_at DESC LIMIT 1",
+                             (BOOK, coin, now.date().isoformat())).fetchone()
+    return row[0] if row else None
 
-    A position closed by a risk limit stays closed until the next decision.
-    """
+
+def _follow_decision(connection, coin, decision, quantity, equity, price, now):
+    """Trade a decision once, on its own day. A position closed by a stop or a limit waits for the next decision."""
     day = now.date().isoformat()
     waiting = connection.execute("SELECT 1 FROM opus_decisions WHERE day = ? AND instrument = ? AND traded_at IS NULL",
                                  (day, coin)).fetchone()
     volatility = daily_volatility(list(finished_closes(connection, coin, "1d", now).values()))
-    held_size = abs(quantity) * price / equity
-    over_limit = held_size > 1  # a short that loses grows against its own money
-    if not volatility or not (waiting or over_limit):
+    if not volatility or not waiting:
         return
+    held_size = abs(quantity) * price / equity
     size = position_size(volatility, decision.conviction)
     side = decision.target if size > 0 else "flat"
     held_side = "long" if quantity > 0 else "short" if quantity < 0 else "flat"
-    resize = over_limit or abs(held_size - size) > RESIZE_GAP * held_size
+    resize = abs(held_size - size) > RESIZE_GAP * held_size
     if side != held_side or (side != "flat" and resize):
         reason = f"Opus: {side}, conviction {decision.conviction:.2f}"
         _trade(connection, coin, "flat", price, now.isoformat(), reason)
         if side != "flat":
             _trade(connection, coin, side, price, now.isoformat(), reason, size)
+            _set_stop_and_target(connection, coin, side, price, volatility)
     with connection:
         connection.execute("UPDATE opus_decisions SET traded_at = ? WHERE day = ? AND instrument = ?",
                            (now.isoformat(), day, coin))
@@ -498,6 +512,16 @@ def _follow_decision(connection, coin, decision, quantity, equity, price, now):
 def _trade(connection, coin, side, price, now_iso, reason, size=1.0):
     execute_paper_trade(connection, predictor=BOOK, instrument=coin, target_side=side, price=price, now_iso=now_iso,
                         reason=reason, size_fraction=size)
+
+
+def _set_stop_and_target(connection, coin, side, price, volatility):
+    """Replace the fixed 2% and 4% of the other books with this coin's own daily moves."""
+    direction = 1 if side == "long" else -1
+    with connection:
+        connection.execute("UPDATE paper_portfolio_state SET stop_price = ?, target_price = ? "
+                           "WHERE predictor = ? AND instrument = ?",
+                           (price * (1 - direction * STOP_MOVES * volatility),
+                            price * (1 + direction * TARGET_MOVES * volatility), BOOK, coin))
 
 
 def charge_funding(connection, coin, now):

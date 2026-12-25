@@ -224,6 +224,7 @@ def check_and_enforce(
     starting_cash: float,
     now_iso: str,
     current_equity: float | None = None,
+    day_open_equity: float | None = None,
     limits: RiskLimits = RiskLimits(),
 ) -> RiskDecision:
     """The gate a trade must pass before it is allowed to execute.
@@ -239,6 +240,9 @@ def check_and_enforce(
     be made against -- a sudden collapse within a single cycle would stay
     invisible until the cycle after it happened. Passing the live number is
     what lets the interlock react to the same price it is about to trade at.
+
+    `day_open_equity` is what the daily loss is measured from. Without it that
+    is the first equity recorded today, so an overnight loss is not seen.
     """
 
     initialize_risk(connection)
@@ -284,7 +288,8 @@ def check_and_enforce(
     historical_peak = max((float(row["equity"]) for row in curve), default=latest_equity)
     peak_equity = max(historical_peak, latest_equity)
     todays_points = [row for row in curve if row["recorded_at"] >= day_start]
-    day_open_equity = float(todays_points[0]["equity"]) if todays_points else latest_equity
+    if day_open_equity is None:
+        day_open_equity = float(todays_points[0]["equity"]) if todays_points else latest_equity
 
     daily_loss_pct = max(0.0, (1.0 - latest_equity / day_open_equity) * 100.0) if day_open_equity > 0 else 0.0
     drawdown_pct = max(0.0, (1.0 - latest_equity / peak_equity) * 100.0) if peak_equity > 0 else 0.0

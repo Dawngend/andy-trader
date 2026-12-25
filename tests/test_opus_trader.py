@@ -370,22 +370,6 @@ def test_the_whole_book_stays_under_one_times_its_money(crypto, paths, target):
     assert sum(sizes) < 8 * STARTING_CASH
 
 
-def test_a_losing_short_above_its_own_money_is_cut_back_without_a_new_decision(crypto, paths, monkeypatch):
-    seed_history(crypto, BTC, swing=0.0001)
-    monkeypatch.setattr(opus_trader, "check_and_enforce", lambda *_, **__: SimpleNamespace(allowed=True))
-    save(crypto, paths, answer("short", 1))
-    quote(crypto, 100, NOW, [BTC])
-    opus_trader.run_book(crypto, NOW)
-    for price, trades in ((110, 1), (130, 3)):  # at 110 it is 0.96x, at 130 it is 1.4x
-        later = NOW + DAY + price * MINUTE
-        quote(crypto, price, later, [BTC])
-        opus_trader.run_book(crypto, later)
-        assert len(book_trades(crypto)) == trades
-    state = held(crypto)
-    assert state.position_qty < 0
-    assert abs(state.position_qty) * 130 / (state.cash + state.position_qty * 130) == pytest.approx(0.8, rel=0.01)
-
-
 def test_a_text_in_the_reason_changes_no_size_and_no_limit(crypto, paths):
     seed_history(crypto, BTC)
     seed_history(crypto, "ETH-USD")
@@ -424,18 +408,47 @@ def test_the_book_goes_flat_after_three_days_without_a_decision(crypto, paths):
         assert [side for side, _ in book_trades(crypto)] == sides
 
 
-def test_a_position_closed_by_the_loss_limit_waits_for_the_next_decision(crypto, paths):
-    seed_history(crypto, BTC, swing=0.0001)
+MOVE = 0.03922  # one normal daily move of seed_history
+
+
+@pytest.mark.parametrize("target, touched, exit_price", [
+    ("long", 100 * (1 - 2.1 * MOVE), 100 * (1 - 2 * MOVE)), ("long", 100 * (1 + 4.1 * MOVE), 100 * (1 + 4 * MOVE)),
+    ("short", 100 * (1 + 2.1 * MOVE), 100 * (1 + 2 * MOVE)), ("short", 100 * (1 - 4.1 * MOVE), 100 * (1 - 4 * MOVE)),
+])
+def test_the_stop_and_target_close_at_2_and_4_daily_moves_and_wait_for_a_new_decision(
+        crypto, paths, target, touched, exit_price):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer(target, 1))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    quote(crypto, 100 + (touched - 100) * 0.9, NOW + HOUR, [BTC])  # close to it, but not there
+    opus_trader.run_book(crypto, NOW + HOUR)
+    assert [side for side, _ in book_trades(crypto)] == [target]
+
+    quote(crypto, touched, NOW + 2 * HOUR, [BTC])  # touched between two passes, and back
+    for hours in (3, 4):
+        quote(crypto, 100, NOW + hours * HOUR, [BTC])
+        opus_trader.run_book(crypto, NOW + hours * HOUR)
+        assert [side for side, _ in book_trades(crypto)] == [target, "flat"]
+    exit_row = crypto.execute("SELECT price, reason FROM paper_trades ORDER BY id DESC LIMIT 1").fetchone()
+    assert exit_row["price"] == pytest.approx(exit_price, rel=1e-4) and exit_row["reason"].startswith("bracket")
+    assert not crypto.execute("SELECT 1 FROM risk_kill_switch WHERE tripped").fetchone()  # a stop is not a loss limit
+
+    save(crypto, paths, answer(target, 1), NOW + DAY)
+    quote(crypto, 100, NOW + DAY, [BTC])
+    opus_trader.run_book(crypto, NOW + DAY)
+    assert [side for side, _ in book_trades(crypto)] == [target, "flat", target]
+
+
+def test_an_overnight_loss_counts_for_the_daily_limit(crypto, paths, monkeypatch):
+    monkeypatch.setattr(opus_trader, "check_bracket", lambda *_: None, raising=False)  # the stop missed the fall
+    seed_history(crypto, BTC)
     save(crypto, paths, answer("long", 1))
-    for hours, price, sides in ((0, 100, ["long"]), (1, 90, ["long", "flat"]), (2, 90, ["long", "flat"]),
-                                (24, 90, ["long", "flat"])):
-        now = NOW + hours * HOUR
+    for now, price in ((NOW, 100), (NOW + DAY, 89)):
         quote(crypto, price, now, [BTC])
         opus_trader.run_book(crypto, now)
-        assert [side for side, _ in book_trades(crypto)] == sides
-    save(crypto, paths, answer("long", 1), NOW + DAY)
-    opus_trader.run_book(crypto, NOW + DAY)
-    assert [side for side, _ in book_trades(crypto)] == ["long", "flat", "long"]
+    assert [side for side, _ in book_trades(crypto)] == ["long", "flat"]
+    assert "daily loss" in crypto.execute("SELECT reason FROM paper_trades ORDER BY id DESC LIMIT 1").fetchone()[0]
 
 
 @pytest.mark.parametrize("target, rate, direction", [
