@@ -18,6 +18,7 @@ from andy_trader import acct500_copy
 from andy_trader.bond_book import DATA_ERRORS
 from andy_trader.complete_set import CLOB_BOOKS_URL, _http_json_post
 from andy_trader.copy_bids import best_bid, load_last_bids, save_last_bids
+from andy_trader.opus_trader import BOOK as OPUS_BOOK
 from andy_trader.trend_book import ACCOUNT_BOOK, NO_DAILY_STOP_BOOK
 
 COPY_BOOK = "copy_book"
@@ -203,6 +204,8 @@ def collect_crypto_portfolios(connection: sqlite3.Connection) -> list[GroupResul
                 "SELECT claimed_at FROM trend_rebalance_claims WHERE day = ?", (NO_DAILY_STOP_BOOK,)
             ).fetchone()[0]
             note = f"separate paper test; started {started_at[:10]} UTC" + (f"; {note}" if note else "")
+        elif predictor == OPUS_BOOK:
+            note = "Opus decisions, funding included" + (f"; {note}" if note else "")
 
         results.append(
             GroupResult(

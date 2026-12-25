@@ -238,6 +238,110 @@ def test_score_charges_half_mean_spread_per_unit_of_turnover(db, config, broker)
     assert pick["score"] == pytest.approx((gross - cost) / total_weight)
 
 
+def opus_decides(db, target, at=NOW - 11 * HOUR, *, conviction=0.6, instrument=EUR):
+    db.execute("""
+        INSERT INTO opus_decisions (day, instrument, decided_at, model, effort, evidence_hash, target, conviction,
+                                    probability_up, reason, proves_wrong)
+        VALUES (?, ?, ?, 'claude-opus-5-6', 'max', '', ?, ?, 0.4, 'why', 'when')
+    """, (at.date().isoformat(), instrument, at.isoformat(), target, conviction))
+    db.commit()
+
+
+def shadows(db):
+    return [tuple(row) for row in db.execute("SELECT instrument, label, target FROM fx_learner_shadow")]
+
+
+def test_opus_sets_only_the_target_and_the_strategy_pick_is_kept_as_a_shadow(db, config, broker):
+    prices = seed(db)
+    run(db, config)
+    strategy_order, = intents(db)
+    assert strategy_order["side"] == "long" and strategy_order["label"] != "opus"
+    assert not shadows(db)
+
+    db.execute("DELETE FROM fx_order_intents")
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "long", NOW - 30 * HOUR)
+    opus_decides(db, "short")
+    run(db, config, NOW + timedelta(minutes=1))
+    order, = intents(db)
+    assert (order["side"], order["label"], order["source"]) == ("short", "opus", "fx_learner")
+    for same in ("lots", "leverage", "reference_price"):
+        assert order[same] == strategy_order[same]
+    assert order["stop_price"] - prices[-1] == pytest.approx(prices[-1] - strategy_order["stop_price"])
+    assert (decision(db)["label"], decision(db)["target"], decision(db)["action"]) == ("opus", -1, "open")
+    assert shadows(db) == [(EUR, strategy_order["label"], 1)]
+
+
+def test_without_the_key_opus_decisions_change_nothing(db, config, broker):
+    seed(db)
+    opus_decides(db, "short")
+    run(db, config)
+    assert intents(db)[0]["side"] == "long"
+    assert not shadows(db)
+
+
+@pytest.mark.parametrize("target, conviction, action", [
+    ("long", 0.6, "hold"), ("short", 0.6, "close"), ("flat", 0.6, "close"), ("long", 0, "close"),
+])
+def test_opus_manages_a_trade_that_a_strategy_opened(db, config, broker, target, conviction, action):
+    seed(db)
+    run(db, config)
+    broker.positions = (position(intents(db)[0]),)
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, target, conviction=conviction)
+    run(db, config, NOW + timedelta(minutes=1))
+    assert decision(db)["action"] == action
+    assert [order["action"] for order in intents(db)] == ["open"] + ["close"] * (action == "close")
+
+
+@pytest.mark.parametrize("open_trade", [True, False])
+def test_an_old_opus_decision_keeps_trades_and_opens_nothing(db, config, broker, open_trade):
+    seed(db)
+    run(db, config)
+    if open_trade:
+        broker.positions = (position(intents(db)[0]),)
+    db.execute("DELETE FROM fx_order_intents WHERE ?", (not open_trade,))
+    before = intents(db)
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "short", NOW - 31 * HOUR)
+    run(db, config, NOW + timedelta(minutes=1))
+    assert (decision(db)["action"], decision(db)["reason"]) == ("skip", "no Opus decision in the last 30 market hours")
+    assert [order["id"] for order in intents(db)] == [order["id"] for order in before]
+
+
+def test_the_weekend_does_not_age_an_opus_decision(db, config, broker):
+    monday = datetime(2026, 6, 8, 12, tzinfo=UTC)
+    friday = datetime(2026, 6, 5, 12, tzinfo=UTC)  # 72 hours earlier, but 24 market hours
+    for start, stop in ((friday - 280 * HOUR, friday + 9 * HOUR), (monday - 15 * HOUR, monday)):
+        hours = int((stop - start) / HOUR)
+        record_observations(db, [candle(EUR, start + i * HOUR, 1 + 0.0002 * i) for i in range(hours)],
+                            observed_at=monday.isoformat())
+    seed_spec(db, now=monday)
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "short", friday)
+    run(db, config, monday)
+    assert [order["side"] for order in intents(db)] == ["short"]
+
+
+def test_the_exposure_cap_still_limits_opus_and_takes_the_highest_conviction(db, config, broker):
+    config.update(instruments=[EUR, GBP], exposure_cap_units=1)
+    config["learner"]["decided_by"] = "opus"
+    for instrument, conviction in ((EUR, 0.3), (GBP, 0.7)):
+        seed(db, instrument)
+        opus_decides(db, "short", instrument=instrument, conviction=conviction)
+    run(db, config)
+    assert [order["instrument"] for order in intents(db)] == [GBP]
+    assert "exposure cap" in decision(db, EUR)["reason"]
+
+
+def test_only_opus_can_be_named_as_the_decider(config):
+    config["learner"]["decided_by"] = "opus"
+    fx_learner.validate_config(config)
+    config["learner"]["decided_by"] = "strategy"
+    with pytest.raises(ValueError):
+        fx_learner.validate_config(config)
+
+
 @pytest.mark.parametrize("bad_data", ["stale", "too few", "no spread"])
 def test_unusable_history_skips_instrument(db, config, broker, bad_data):
     seed(db, count=299 if bad_data == "too few" else 300,

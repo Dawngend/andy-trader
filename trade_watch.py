@@ -31,6 +31,7 @@ MIN_FREE_BYTES = 5_000_000_000
 ERROR_LOGS = {
     "Copy book": ".copy-book.jsonl",
     "Trend book": ".trend-book.jsonl",
+    "Opus decisions": ".opus-book.jsonl",
     "Profit report": ".total-pnl-errors.jsonl",
     "Forex loop": ".fx-loop-errors.jsonl",
 }

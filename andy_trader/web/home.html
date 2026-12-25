@@ -349,6 +349,13 @@ function status(lastCheck, limit, problem, extra = "") {
 
 const price = value => value === null ? "" : Number(value.toPrecision(6)).toString();
 
+// Opus's newest decision for each pair or coin, in its own words.
+const opusDecisions = (data, account, head) => !data.opus.length ? [] : [account.more("What Opus decided and why",
+  el("p", "plain", `Decided ${at(timeFormat, data.opus[0].time)}.`),
+  table([[head], ["Decision"], ["Why"]], data.opus.map(d => [[d.name],
+    [[d.action, ...(d.action === "Stay out" ? [] : [el("small", "", `conviction ${Math.round(d.conviction * 100)}%`)])]],
+    [[d.reason, el("small", "", `Wrong if: ${d.proves_wrong}`)]]])))];
+
 const forex = new Account("forex",
   data => `The demo account is at ${money(data.account, false)}. It started with ${money(data.start, false)}.`,
   (data, account) => {
@@ -358,6 +365,7 @@ const forex = new Account("forex",
       [["Pair"], ["Trade"], ["Stops at", "n"], ["Last decision"]],
       data.trades.map(t => [[t.pair], [[t.trade, el("small", "", t.strategy)]], [t.stop === null ? "" : [price(t.stop), el("small", "", `profit at ${price(t.target)}`)], "n"],
         [[t.action, ...(t.action === "Keep open" ? [] : [el("small", "", t.reason)])]]]))));
+    nodes.push(...opusDecisions(data, account, "Pair"));
     if (data.estimated_until) nodes.push(account.more("About this line", el("p", "plain",
       `Up to ${at(timeFormat, data.estimated_until)} the line is worked out from the broker's prices. After that it is the real account value, saved every hour.`)));
     return nodes;
@@ -367,6 +375,7 @@ const crypto = new Account("crypto",
   data => `Made or lost on paper since ${at(dayFormat, data.times[0])}.`,
   (data, account) => {
     const nodes = [status(data.times.at(-1), 2 * HOUR, "")];
+    nodes.push(...opusDecisions(data, account, "Coin"));
     if (data.stopped.length) nodes.push(account.more("Strategies it stopped", table([["Strategy"], ["Why"]], data.stopped.map(s => [[s.name], [s.decision]]))));
     if (data.separate.length) nodes.push(account.more("Separate tests, not counted above", table([["Test"], ["Result", "n"]],
       data.separate.map(s => [[s.name], [el("span", tone(s.result), money(s.result)), "n"]]))));

@@ -140,6 +140,7 @@ columns filled in. Any other update to that table is a bug.
 | Trend book `trend40` | paper; profit is one market move, no edge shown |
 | Copy book | paper; one copy per wallet per token, no edge shown per event |
 | Wallet scout | built; rebate label rule removed, `bigggggggg` and `lpgb` paused |
+| Daily Opus decisions | paper coins and forex demo; judged forward, too early to say |
 
 ## Walk-forward result
 
@@ -786,6 +787,42 @@ rebate count follows how long the activity window is, not market making. That ru
 **What this means.** No strategy here has proven an edge in paper trading yet. The useful part is
 the tooling that measures how many independent bets a result rests on.
 
+## Daily Opus decisions
+
+The hourly forex learner showed no edge (a one-year replay lost 13%) and no direction rule for coins was
+proven. Since December 2026 Claude Opus 5.6 makes one decision a day instead, and it is judged only on what
+happens after each decision is saved.
+
+**The question.** The evidence text holds, for each of the 16 instruments, the last finished daily closes,
+returns, volatility, distance to the 60-day high and low, trend, funding or holding cost, the open position
+and the last five decisions with the price since. Bars that had not finished are left out. Claude may only
+search and read the web: no files, no shell, no MCP servers. `OPUS_CLAUDE_PATH` in `.env` points to the
+`claude.exe` to use.
+
+**The answer.** One JSON object with 16 decisions, or nothing is saved that day. A missing or repeated
+instrument, a number outside 0 to 1, or an answer from another model refuses everything. Accepted decisions go
+into `opus_decisions`: the coins in the crypto database, the forex pairs in `fx_demo.db`. The question, the raw
+answer and every failure are in `.opus-book.jsonl`. After a failure the old positions stay.
+
+**The paper book.** Each coin has its own $1,000. The size is 2% divided by the coin's normal daily move, at
+most 80%, times the conviction, so all eight coins together stay below 1x. A decision is traded once. A
+position of the same direction is left alone unless its size is off by more than half, because a resize pays
+to close and to open. Trades pay the usual fee and slippage, and every 8-hour Bybit funding is paid or
+received (`trend40` leaves funding out). After three days without a decision the book goes flat.
+`python run_opus_trader.py --book-only` asks nothing. It charges funding, checks the loss limits, trades today's
+decision if there was no fresh price before, and saves what the book is worth. Run it every hour if the limits
+should act between two decisions.
+
+**Forex.** With `"decided_by": "opus"` the learner takes its target from the newest decision, for at most 30
+market hours. After that it keeps open trades with their stops and opens nothing. Sizes, stops, the exposure
+cap and the sender are the same as before. The trades are labelled `opus`, and the strategy pick of the same
+hour is saved in `fx_learner_shadow` so both can be compared.
+
+**The report.** A probability is scored from the first hourly price after the decision to the first one 5 days
+later. The Brier score is set against always saying 50% and against the share that went up. The paper book is set
+against 1,000 random books with the same trades, where a coin flip decides for each day if that day's trades
+are reversed. Whole days are flipped because the coins move almost as one.
+
 ## Honest expectations
 
 CT-05 did **not** beat the base rate net of costs, and neither did anything else. That is a real
@@ -816,7 +853,7 @@ Hourly trade-limit `throttled` risk events are recorded once per book and instru
 
 Run `python trade_watch.py` every two minutes. It reads the database without changing it and never places trades. It checks new paper trades for price, fee, size, and open-position brackets, then checks the latest 1m BTC bar, new AI decision statuses, and new risk events. Results go to `.trade-watch.jsonl`; new problems also appear in `research/watch_alert.md`. To launch a repair command for new problems, use `python trade_watch.py --fixer "your command"`. The command is limited to one launch per ten minutes.
 
-The watch also alerts on logged failures from the copy book, trend book, profit report, and
+The watch also alerts on logged failures from the copy book, trend book, Opus decisions, profit report, and
 forex loop (at most once per source per six hours). A missed pass is not a failure.
 Free space below 5 GB on `C:` or the database drive triggers one alert per six hours.
 

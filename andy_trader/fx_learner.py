@@ -8,7 +8,7 @@ import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from itertools import pairwise
 from math import fsum, isclose, isfinite, sqrt
@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import fmean, pstdev
 
 from andy_trader import fx_book, fx_demo_config, fx_gate, fx_orders, fx_sizing, fx_strategies, market_calendar
-from andy_trader import mt5_collector, mt5_demo_sender
+from andy_trader import mt5_collector, mt5_demo_sender, opus_trader
 from andy_trader.instruments import get_instrument
 from andy_trader.mt5_demo_sender import _field
 
@@ -29,6 +29,12 @@ _MAX_HOLE_MINUTES = 3 * 60
 # Intents 12 to 19 were closed by hand on 24 Dec 2026 to remove duplicate positions, so their
 # results say nothing about the strategies.
 _FORCED_CLOSES = (12, 19)
+_OPUS_MAX_AGE_MINUTES = 30 * 60
+_OPUS_REASONS = {
+    "open": "Opus decided on this trade.",
+    "close": "Opus changed its decision; wait until the trade closes.",
+    "flat": "Opus decided to stay out.",
+}
 
 
 class _Skip(ValueError):
@@ -65,6 +71,8 @@ def validate_config(config):
         fx_book._require_number(settings, key, positive=True, prefix="learner.")
     if settings["risk_fraction"] > 1:
         raise ValueError("learner.risk_fraction must not exceed 1")
+    if settings.get("decided_by", "opus") != "opus":
+        raise ValueError('learner.decided_by must be "opus" or left out')
 
 
 def init_tables(connection):
@@ -96,6 +104,14 @@ def init_tables(connection):
             volume REAL NOT NULL, profit REAL NOT NULL, PRIMARY KEY (recorded_at, ticket)
         )
     """)
+    # The strategy pick on every run where Opus decided instead, so both can be compared later.
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS fx_learner_shadow (
+            decided_at TEXT NOT NULL, instrument TEXT NOT NULL, label TEXT NOT NULL, score REAL NOT NULL,
+            target INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (decided_at, instrument)
+        )
+    """)
+    opus_trader.create_decisions_table(connection)
 
 
 def _add_counts_column(connection):
@@ -200,6 +216,17 @@ def _pick(connection, instrument, config, now):
     score, label, count, position = best
     return _Pick(label, score, count, position if score > 0 else 0, closes[-1],
                  pstdev(returns[-240:]) * sqrt(24) * closes[-1])
+
+
+def _opus_pick(connection, instrument, pick, now):
+    """Opus's newest target, at the prices of the strategy pick. An old decision opens and closes nothing."""
+    decision = opus_trader.newest_decision(connection, instrument, now)
+    calendar_id = get_instrument(instrument).calendar_id
+    if decision is None or market_calendar.trading_age_minutes(
+            calendar_id, decision.decided_at, now) > _OPUS_MAX_AGE_MINUTES:
+        raise _Skip("no Opus decision in the last 30 market hours")
+    target = {"long": 1, "short": -1, "flat": 0}[decision.target] if decision.conviction > 0 else 0
+    return replace(pick, label=opus_trader.BOOK, score=decision.conviction, trade_count=0, target=target)
 
 
 def _position_owner(connection, position):
@@ -439,16 +466,24 @@ def run_once(connection, config, now, server_utc_offset_hours):
     mt5_collector.initialize_spec_table(connection)
     account, positions, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours)
     units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
+    opus_decides = "decided_by" in config["learner"]
     picks = {}
+    shadows = {}
     skips = {}
     for name in config["instruments"]:
         try:
-            picks[name] = _pick(connection, name, config, now)
+            pick = _pick(connection, name, config, now)
+            if opus_decides:
+                shadows[name] = pick
+                pick = _opus_pick(connection, name, pick, now)
+            picks[name] = pick
         except _Skip as exc:
             skips[name] = str(exc)
 
     counts = Counter()
     with connection:
+        connection.executemany("INSERT OR IGNORE INTO fx_learner_shadow VALUES (?, ?, ?, ?, ?, ?)", [
+            (now.isoformat(), name, pick.label, pick.score, pick.target, pick.close) for name, pick in shadows.items()])
         for name, reason in skips.items():
             _log(connection, now, name, None, "skip", reason)
             counts["skip"] += 1
@@ -457,6 +492,8 @@ def run_once(connection, config, now, server_utc_offset_hours):
                 action, reason = _plan(connection, config, now, account, name, pick, held[name],
                                        config["symbol_map"][name] in blocked, units,
                                        allow_opens=server_utc_offset_hours is not None)
+                if opus_decides:
+                    reason = _OPUS_REASONS.get(action, reason)
             except _Skip as exc:
                 action, reason = "skip", str(exc)
             _log(connection, now, name, pick, action, reason)
