@@ -56,6 +56,17 @@ def test_forex_parts_add_up_to_the_total_at_every_moment(paths):
     assert forex["market_opens"] == datetime(2026, 12, 27, 22, 0, tzinfo=UTC).timestamp()
 
 
+def test_trades_made_by_hand_get_their_own_row_and_only_open_trades_have_a_direction(paths):
+    with closing(sqlite3.connect(paths[1])) as connection:
+        _forex_run(connection, NOW - timedelta(hours=1), 100, 105, [("EUR-USD", "short", 5)])
+        _forex_run(connection, NOW, 100, 93, [("USD-JPY", "long", 3)])
+        connection.commit()
+    forex = home_state(*paths, NOW)["forex"]
+    assert {part["name"]: part["values"] for part in forex["parts"]} == {
+        "EUR/USD": [5, 0], "USD/JPY": [0, 3], "Other trades": [0, -10]}
+    assert forex["notes"] == {"USD/JPY": "buy"}
+
+
 def test_market_opens_is_empty_while_the_market_is_open(paths):
     with closing(sqlite3.connect(paths[1])) as connection:
         _forex_run(connection, NOW, 100, 100, [])
@@ -77,14 +88,14 @@ def test_crypto_counts_from_the_zero_point_and_explains_the_correction(paths):
         _snapshot(connection, zero - timedelta(hours=1), trend40=999, TOTAL=999)
         _snapshot(connection, zero, trend40=-40, copy_book=0, probe=0, acct500=0, TOTAL=-40)
         _snapshot(connection, middle, trend40=10, copy_book=90, probe=0, acct500=5, TOTAL=100)
-        _snapshot(connection, last, trend40=10, copy_book=30, probe=0, acct500=7, TOTAL=40)
+        _snapshot(connection, last, trend40=60, copy_book=30, probe=0, acct500=7, TOTAL=90)
         connection.commit()
 
     crypto = home_state(*paths, NOW)["crypto"]
 
-    assert crypto["total"] == [0, 140, 80]
+    assert crypto["total"] == [0, 140, 130]
     assert {part["name"]: part["values"] for part in crypto["parts"]} == {
-        "40-day trend": [0, 50, 50], "Copied bets": [0, 90, 30]}
+        "40-day trend": [0, 50, 100], "Copied bets": [0, 90, 30]}
     assert crypto["separate"] == [{"name": "Separate $500 test book", "result": 7}]
     assert crypto["counting_fixed"] == {"time": last.timestamp(), "change": -60}
 

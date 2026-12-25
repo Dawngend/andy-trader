@@ -34,11 +34,11 @@ def _seconds(stamp):
 
 
 def _thin(stamps, now):
-    """Keep every moment of the last 7 days and one per 6 hours before that, so the page stays light."""
+    """Keep every moment of the last 7 days, one per 6 hours before that, and always the newest."""
     kept, blocks = [], set()
     for stamp in stamps:
         block = _seconds(stamp) // _BLOCK_SECONDS
-        if block not in blocks or _seconds(stamp) > (now - _RECENT).timestamp():
+        if block not in blocks or _seconds(stamp) > (now - _RECENT).timestamp() or stamp == stamps[-1]:
             kept.append(stamp)
             blocks.add(block)
     return kept
@@ -67,12 +67,16 @@ def _forex(connection, now):
 
     parts = defaultdict(lambda: defaultdict(float))
     sides = {}
+    others = {row["recorded_at"]: row["equity"] - row["balance"] for row in rows}
     for stamp, instrument, side, profit in connection.execute("""
         SELECT recorded_at, instrument, side, profit FROM fx_position_history ORDER BY recorded_at
     """):
         parts[instrument.replace("-", "/")][stamp] += profit
-        sides[instrument.replace("-", "/")] = side
+        others[stamp] -= profit
+        if stamp == rows[-1]["recorded_at"]:
+            sides[instrument.replace("-", "/")] = side
     parts["Closed trades"] = {row["recorded_at"]: row["balance"] - start for row in rows}
+    parts["Other trades"] = others  # opened by hand, not by the bot
 
     stamps = _thin([row["recorded_at"] for row in rows], now)
     estimated = [_seconds(row["recorded_at"]) for row in rows if row["estimated"]]
@@ -146,7 +150,7 @@ def _crypto(connection, now):
             at_cost = stamp
     # Every part counts from the zero point too, so the parts add up to the total.
     zero = {group: values.get(baseline[0], 0.0) for group, values in parts.items()}
-    since_zero = {dashboard._book_name(group): {stamp: pnl - zero[group] for stamp, pnl in values.items()}
+    since_zero = {dashboard._book_name(group): {stamp: values.get(stamp, 0.0) - zero[group] for stamp in totals}
                   for group, values in parts.items()}
 
     overview = dashboard._crypto_overview(connection)
@@ -157,13 +161,13 @@ def _crypto(connection, now):
         "separate": [{"name": dashboard._book_name(group), "result": pnl} for group, pnl in separate.items()],
         "stopped": [{"name": item["name"].replace(" — ", ", "), "decision": item["decision"]}
                     for item in overview["decisions"]],
-        "counting_fixed": _counting_fixed(every, totals, at_cost),
+        "counting_fixed": _counting_fixed(every, parts[COPY_BOOK], at_cost),
     }
 
 
-def _counting_fixed(stamps, totals, at_cost):
+def _counting_fixed(stamps, copied, at_cost):
     """The first snapshot that counted copied bets still open at what they could sell for, not at cost."""
     if at_cost is None or at_cost == stamps[-1]:
         return None
     after = stamps[stamps.index(at_cost) + 1]
-    return {"time": _seconds(after), "change": totals[after] - totals[at_cost]}
+    return {"time": _seconds(after), "change": copied[after] - copied[at_cost]}
