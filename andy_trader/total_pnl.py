@@ -472,14 +472,16 @@ def _collect_cheap_asks(connection: sqlite3.Connection) -> GroupResult:
         SELECT ask, win, result_source, decided_at, settled_at
         FROM cheap_ask_decisions WHERE decision = 'bet'
     """):
-        if source == "polymarket":
+        if source == "polymarket" and win is not None:
             pnl += bet_profit(win, ask)
             settled_count += 1
             stamp = settled_at
-        else:
+        elif settled_at is None and win is None:
             open_cost -= bet_profit(0, ask)
             open_count += 1
             stamp = decided_at
+        else:
+            continue
         if stamp is not None and (newest_time is None or stamp > newest_time):
             newest_time = stamp
     return GroupResult(

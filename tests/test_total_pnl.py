@@ -797,6 +797,8 @@ def test_total_includes_cheap_asks_and_weather_with_waiting_bets_at_cost(tmp_pat
             (3, stamp, 0.30, "bet", None, None, None),
             (4, stamp, 0.50, "bet", 1, stamp, "local"),
             (5, stamp, 0.20, "thin_book", 1, stamp, "polymarket"),
+            (6, stamp, 0.70, "bet", None, stamp, "polymarket"),
+            (7, stamp, 0.80, "bet", 1, None, "local"),
         ])
         conn.executemany("""
             INSERT INTO weather_paper_trades (market_slug, city, side, token_id, opened_at,
@@ -808,16 +810,16 @@ def test_total_includes_cheap_asks_and_weather_with_waiting_bets_at_cost(tmp_pat
 
     cheap = groups["cheap_ask_book"]
     assert cheap.pnl == pytest.approx(-0.4)
-    assert cheap.value == cheap.open_cost == pytest.approx(8.4)
-    assert (cheap.settled_count, cheap.open_count) == (2, 2)
+    assert cheap.value == cheap.open_cost == pytest.approx(3.2)
+    assert (cheap.settled_count, cheap.open_count) == (2, 1)
     weather_bets = groups["weather_book"]
     assert weather_bets.pnl == pytest.approx(3.8)
     assert weather_bets.value == weather_bets.open_cost == pytest.approx(6.2)
     assert (weather_bets.settled_count, weather_bets.open_count) == (1, 1)
     total = groups["TOTAL"]
     assert total.pnl == pytest.approx(73.4)
-    assert total.open_cost == pytest.approx(54.6)
-    assert (total.settled_count, total.open_count) == (6, 5)
+    assert total.open_cost == pytest.approx(49.4)
+    assert (total.settled_count, total.open_count) == (6, 4)
 
 
 def test_unreadable_price_keeps_last_known_bid_and_is_counted(tmp_path):

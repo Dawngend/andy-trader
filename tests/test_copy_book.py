@@ -1114,6 +1114,22 @@ def test_copy_the_wallet_no_longer_holds_is_closed_at_best_bid(db, network):
     assert left["pnl"] == pytest.approx(100 * (0.40 - 0.50) - 1.0 - float(taker_fee(100, 0.40)))
 
 
+def test_copy_exit_uses_seven_percent_when_market_rate_was_not_cached(db, network):
+    wallet = "dromedaryy"
+    address = copy.WALLETS[wallet]
+    insert_open(db, wallet, "tok_left")
+    network["holdings"][address] = [holding("tok_kept", 50.0)]
+    network["books"]["tok_left"] = bid_book(0.40)
+    errors = []
+
+    copy.review_open_copies(db, wallet, address, NOW, errors, fee_rates={})
+
+    row, = positions(db)
+    assert errors == []
+    assert row["close_reason"] == "wallet_left"
+    assert row["pnl"] == pytest.approx(-12.68)
+
+
 def test_copy_exit_uses_three_bid_levels_and_fees(db, network):
     insert_open(db, "dromedaryy", "tok_left")
     network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_kept", 50.0)]

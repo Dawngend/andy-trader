@@ -353,7 +353,8 @@ def review_open_copies(
             # An empty or failed holdings read is not proof the wallet sold, so it closes nothing.
             if token_id in bids and holdings and not holdings.get(token_id):
                 _, read_at, levels = snapshots[token_id]
-                fill = walk_bid_book(levels, shares, fee_rate=fee_rates[condition_id])
+                fee_rate = fee_rates.get(condition_id, CRYPTO_TAKER_FEE_RATE)
+                fill = walk_bid_book(levels, shares, fee_rate=fee_rate)
                 if fill is not None:
                     exit_price, exit_fee = fill
                     pnl = shares * (exit_price - entry_price) - entry_fee - exit_fee

@@ -789,8 +789,9 @@ the tooling that measures how many independent bets a result rests on.
 
 The December 25 audit found that repeat copies overstated paper profit and that the total left out
 Cheap asks and Weather bets. The total now counts only the first copy per wallet and token, includes
-both books, and holds their waiting bets at cost. New copies and early exits use Polymarket's market
-fee (7% if unavailable). Stored trades and past snapshots are unchanged.
+both books, and holds their waiting bets at cost. Cheap ask results count only when confirmed by
+Polymarket. New copies and early exits use Polymarket's market fee (7% if unavailable). Stored trades
+and past snapshots are unchanged.
 
 ## Daily Opus decisions
 
