@@ -15,8 +15,7 @@ from andy_trader.bond_book import (
     compute_bootstrap_interval, report_row, settled_winner,
     strategy_slice, walk_ask_book, worst_loss,
 )
-from andy_trader.complete_set import taker_fee
-from andy_trader.copy_bids import best_bid, read_price, save_last_bids
+from andy_trader.copy_bids import BidLevels, read_bid_levels, read_price, save_last_bids, walk_bid_book
 from andy_trader.wallet_scout import API, PublicReader
 
 # PublicReader raises RuntimeError when a request fails after its retries;
@@ -80,6 +79,8 @@ GAMMA_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
 
 BOOK_READS = 0
 REQUEST_COUNT = 0
+
+BidSnapshot = tuple[float, datetime, BidLevels]
 
 
 def _utc_now() -> datetime:
@@ -263,12 +264,8 @@ def read_holdings(address: str) -> dict[str, float]:
         params["cursor"] = cursor
 
 
-def close_copy(connection: sqlite3.Connection, rowid: int, bid: float, now: datetime, reason: str) -> None:
-    """Sell an open copy at the best bid, paying the taker fee on the sale. The caller commits."""
-    shares, fill_price, fee = connection.execute(
-        "SELECT shares, fill_price, fee FROM copy_book_positions WHERE rowid = ?", (rowid,),
-    ).fetchone()
-    pnl = shares * (bid - fill_price) - fee - float(taker_fee(shares, bid, CRYPTO_TAKER_FEE_RATE))
+def close_copy(connection: sqlite3.Connection, rowid: int, pnl: float, now: datetime, reason: str) -> None:
+    """Record a filled exit. The caller commits."""
     connection.execute("""
         UPDATE copy_book_positions SET settled_at = ?, win = ?, pnl = ?, close_reason = ?
         WHERE rowid = ? AND settled_at IS NULL
@@ -281,10 +278,16 @@ def review_open_copies(
     address: str,
     now: datetime | None,
     errors: list,
+    *,
+    snapshots: dict[str, BidSnapshot] | None = None,
 ) -> None:
     """Store each open copy's best bid and close the copies the wallet no longer holds."""
     open_copies = connection.execute(
-        "SELECT rowid, token_id FROM copy_book_positions WHERE wallet_name = ? AND settled_at IS NULL",
+        """
+        SELECT rowid, token_id, shares, fill_price, fee
+        FROM copy_book_positions WHERE wallet_name = ? AND settled_at IS NULL
+        ORDER BY rowid
+        """,
         (wallet_name,),
     ).fetchall()
     if not open_copies:
@@ -294,23 +297,35 @@ def review_open_copies(
     except DATA_ERRORS as exc:
         errors.append({"wallet_name": wallet_name, "error": str(exc)})
         holdings = {}
-    bids: dict[str, tuple[float, datetime]] = {}
-    for token_id in dict.fromkeys(token_id for _, token_id in open_copies):
-        try:
-            bid = best_bid(fetch_book(token_id))
-        except DATA_ERRORS as exc:
-            errors.append({"wallet_name": wallet_name, "token_id": token_id, "error": str(exc)})
-            continue
-        if bid is not None:
-            bids[token_id] = bid, now or _utc_now()
+    if snapshots is None:
+        snapshots = {}
+    bids: dict[str, tuple[float, str]] = {}
+    for token_id in dict.fromkeys(row[1] for row in open_copies):
+        if token_id not in snapshots:
+            try:
+                levels = read_bid_levels(fetch_book(token_id))
+            except DATA_ERRORS as exc:
+                errors.append({"wallet_name": wallet_name, "token_id": token_id, "error": str(exc)})
+                continue
+            if not levels:
+                continue
+            levels.sort()
+            snapshots[token_id] = levels[-1][0], now or _utc_now(), levels
+        bid, read_at, _ = snapshots[token_id]
+        bids[token_id] = bid, read_at.isoformat()
     # Saved together, so the learning rule never decides on half of a wallet's new bids.
     with connection:
         connection.execute("BEGIN IMMEDIATE")
-        save_last_bids(connection, {token_id: (bid, read_at.isoformat()) for token_id, (bid, read_at) in bids.items()})
-        for rowid, token_id in open_copies:
+        save_last_bids(connection, bids)
+        for rowid, token_id, shares, entry_price, entry_fee in open_copies:
             # An empty or failed holdings read is not proof the wallet sold, so it closes nothing.
             if token_id in bids and holdings and not holdings.get(token_id):
-                close_copy(connection, rowid, *bids[token_id], "wallet_left")
+                _, read_at, levels = snapshots[token_id]
+                fill = walk_bid_book(levels, shares)
+                if fill is not None:
+                    exit_price, exit_fee = fill
+                    pnl = shares * (exit_price - entry_price) - entry_fee - exit_fee
+                    close_copy(connection, rowid, pnl, read_at, "wallet_left")
 
 
 def copy_wallet_trades(
@@ -476,11 +491,13 @@ def run_once(
     pass_now = pass_now.replace(tzinfo=UTC) if pass_now.tzinfo is None else pass_now.astimezone(UTC)
     errors: list[dict] = []
     settle_positions(connection, pass_now, errors)
+    # All wallets draw from the same remaining bid depth for a token in this pass.
+    snapshots: dict[str, BidSnapshot] = {}
     # Paused wallets are still fetched: their stale trades are counted as skips in the report,
     # and their fresh trades are marked seen so they are not copied when the wallet is resumed.
     for wallet_name, address in WALLETS.items():
         # Before copying, so copies the wallet has left free their slots.
-        review_open_copies(connection, wallet_name, address, pass_now if now else None, errors)
+        review_open_copies(connection, wallet_name, address, pass_now if now else None, errors, snapshots=snapshots)
         try:
             copy_wallet_trades(
                 connection, wallet_name, address, now, errors,

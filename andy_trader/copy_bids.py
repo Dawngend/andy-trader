@@ -1,9 +1,26 @@
 """Best bids of open copy positions, shared by the copy book, the learning rule and the profit report."""
 from __future__ import annotations
 
-from math import inf
+from decimal import Decimal, InvalidOperation
 import sqlite3
 
+from andy_trader.complete_set import taker_fee
+
+BidLevels = list[tuple[float, Decimal]]
+
+
+def read_bid_levels(book: dict) -> BidLevels:
+    levels = []
+    try:
+        for level in book.get("bids") or []:
+            price = read_price(level["price"])
+            size = Decimal(str(level["size"]))
+            if price is None or not size.is_finite() or size <= 0:
+                return []
+            levels.append((price, size))
+    except (AttributeError, KeyError, InvalidOperation, TypeError):
+        return []
+    return levels
 
 def read_price(value: object) -> float | None:
     """The price as a number, or None when it is not a number above 0 and at most 1."""
@@ -21,13 +38,28 @@ def best_bid(book: dict) -> float | None:
 
     One damaged level rejects the whole book, because the levels left could be far below the real bid.
     """
-    try:
-        levels = [(read_price(level["price"]), float(level["size"])) for level in book.get("bids") or []]
-    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
-        return None
-    if any(price is None or not 0 < size < inf for price, size in levels):
-        return None
-    return max((price for price, _ in levels), default=None)
+    return max((price for price, _ in read_bid_levels(book)), default=None)
+
+
+def walk_bid_book(levels: BidLevels, shares: float) -> tuple[float, float] | None:
+    """Sell into bids sorted low to high. Consume depth only when all shares sell."""
+    target = remaining = Decimal(str(shares))
+    proceeds = fee = Decimal(0)
+    for index in range(len(levels) - 1, -1, -1):
+        price, size = levels[index]
+        take = min(size, remaining)
+        level_price = Decimal(str(price))
+        proceeds += take * level_price
+        fee += taker_fee(take, level_price)
+        remaining -= take
+        if remaining == 0:
+            del levels[index + 1:]
+            if take == size:
+                levels.pop()
+            else:
+                levels[index] = price, size - take
+            return float(proceeds / target), float(fee)
+    return None
 
 
 def save_last_bids(connection: sqlite3.Connection, bids: dict[str, tuple[float, str]]) -> None:
