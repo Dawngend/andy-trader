@@ -200,8 +200,8 @@ def price_after(connection, instrument, when, now):
     row = connection.execute("""
         SELECT open_time, open FROM crypto_observations
         WHERE instrument = ? AND venue = ? AND interval = '1h' AND degraded = 0 AND open > 0
-          AND open_time >= ? AND first_seen_at <= ? ORDER BY open_time, first_seen_at LIMIT 1
-    """, (instrument, _venue(instrument), when.isoformat(), now.isoformat())).fetchone()
+          AND open_time BETWEEN ? AND ? AND first_seen_at <= ? ORDER BY open_time, first_seen_at LIMIT 1
+    """, (instrument, _venue(instrument), when.isoformat(), now.isoformat(), now.isoformat())).fetchone()
     if row is None:
         return None
     calendar_id = instruments.get_instrument(instrument).calendar_id

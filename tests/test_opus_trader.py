@@ -162,6 +162,8 @@ def test_a_price_that_arrives_late_is_not_known_before(crypto):
     store(crypto, BTC, "1h", NOW.replace(minute=0) + HOUR, 20, NOW + 5 * DAY)
     assert opus_trader.price_after(crypto, BTC, NOW, NOW + DAY) is None
     assert opus_trader.price_after(crypto, BTC, NOW, NOW + 5 * DAY) == 20
+    store(crypto, "ETH-USD", "1h", NOW.replace(minute=0) + HOUR, 777, NOW)  # a bar from the future
+    assert opus_trader.price_after(crypto, "ETH-USD", NOW, NOW) is None
 
 
 def test_evidence_shows_open_positions_and_how_the_last_decisions_did(crypto, forex, paths):
