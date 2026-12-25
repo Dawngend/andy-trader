@@ -12,6 +12,13 @@ import json
 import random
 import sqlite3
 from typing import Sequence
+from urllib.parse import urlencode
+
+from andy_trader import complete_set
+
+# Paused on 25 Dec 2026: Polymarket's real results put 710 bets at -$328.
+PAUSED = True
+MAX_RESULT_REQUESTS = 40
 
 MAX_ASK: float = 0.70
 SHARES: int = 10
@@ -35,10 +42,14 @@ def initialize_cheap_ask_book(connection: sqlite3.Connection) -> None:
             depth REAL,
             decision TEXT,
             win INTEGER,
-            settled_at TEXT
+            settled_at TEXT,
+            result_source TEXT
         )
         """
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(cheap_ask_decisions)")}
+    if "result_source" not in columns:
+        connection.execute("ALTER TABLE cheap_ask_decisions ADD COLUMN result_source TEXT")
     connection.commit()
 
 
@@ -140,19 +151,39 @@ def _find_matching_observation(
 
 
 def settle_decisions(connection: sqlite3.Connection, now_iso: str) -> None:
-    rows = connection.execute(
+    rounds = connection.execute(
         """
-        SELECT cad.prediction_id, cad.side, cp.outcome_up
-        FROM cheap_ask_decisions cad
-        JOIN crypto_predictions cp ON cad.prediction_id = cp.id
-        WHERE cad.settled_at IS NULL AND cad.side IS NOT NULL AND cp.outcome_up IS NOT NULL
-        """
+        SELECT round_id
+        FROM cheap_ask_decisions
+        WHERE result_source IS NOT 'polymarket' AND round_id IS NOT NULL
+          AND side IN ('up', 'down')
+        GROUP BY round_id
+        ORDER BY MAX(decision IS 'bet') DESC,
+                 COALESCE(MAX(CASE WHEN decision = 'bet' THEN decided_at END), MAX(decided_at)) DESC,
+                 round_id DESC
+        LIMIT ?
+        """,
+        (MAX_RESULT_REQUESTS,),
     ).fetchall()
-    for row in rows:
-        win = 1 if (row["outcome_up"] == 1) == (row["side"] == "up") else 0
-        connection.execute(
-            "UPDATE cheap_ask_decisions SET win = ?, settled_at = ? WHERE prediction_id = ?",
-            (win, now_iso, row["prediction_id"]),
+    results = []
+    for (round_id,) in rounds:
+        params = urlencode({"slug": round_id, "closed": "true"})
+        try:
+            payload = complete_set._http_json(f"{complete_set.GAMMA_EVENTS_URL}?{params}", 8.0)
+            outcome = complete_set.resolve_round_outcome(payload)
+        except (complete_set.CompleteSetError, OSError, UnicodeDecodeError):
+            continue
+        if outcome is not None:
+            results.append((outcome, now_iso, round_id))
+
+    if results:
+        connection.executemany(
+            """
+            UPDATE cheap_ask_decisions
+            SET win = (side = ?), settled_at = ?, result_source = 'polymarket'
+            WHERE round_id = ? AND side IN ('up', 'down') AND result_source IS NOT 'polymarket'
+            """,
+            results,
         )
 
 
@@ -161,6 +192,14 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
     moment = now or datetime.now(UTC)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
+    if not PAUSED:
+        _record_decisions(connection, moment)
+        connection.commit()
+    settle_decisions(connection, moment.isoformat())
+    connection.commit()
+
+
+def _record_decisions(connection: sqlite3.Connection, moment: datetime) -> None:
     moment_iso = moment.isoformat()
     cutoff = moment - timedelta(minutes=LOOKBACK_MINUTES)
     cutoff_floor = min(cutoff.isoformat(), cutoff.isoformat().replace("T", " "))
@@ -251,21 +290,29 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
             ),
         )
 
-    settle_decisions(connection, moment_iso)
-    connection.commit()
-
 
 def format_report(connection: sqlite3.Connection) -> str:
     counts_rows = connection.execute(
-        "SELECT decision, COUNT(*) AS count FROM cheap_ask_decisions GROUP BY decision ORDER BY decision"
+        """
+        SELECT decision, COUNT(*) AS count
+        FROM cheap_ask_decisions
+        WHERE result_source = 'polymarket'
+        GROUP BY decision ORDER BY decision
+        """
     ).fetchall()
     counts = {row["decision"]: row["count"] for row in counts_rows}
+    (waiting_bets,) = connection.execute(
+        """
+        SELECT COUNT(*) FROM cheap_ask_decisions
+        WHERE decision = 'bet' AND result_source IS NOT 'polymarket'
+        """
+    ).fetchone()
 
     bet_rows = connection.execute(
         """
         SELECT ask, win
         FROM cheap_ask_decisions
-        WHERE decision = 'bet' AND settled_at IS NOT NULL AND win IS NOT NULL
+        WHERE decision = 'bet' AND result_source = 'polymarket'
         ORDER BY decided_at ASC, prediction_id ASC
         """
     ).fetchall()
@@ -274,7 +321,7 @@ def format_report(connection: sqlite3.Connection) -> str:
         """
         SELECT ask, win
         FROM cheap_ask_decisions
-        WHERE decision = 'ask_too_high' AND ask IS NOT NULL AND settled_at IS NOT NULL AND win IS NOT NULL
+        WHERE decision = 'ask_too_high' AND ask IS NOT NULL AND result_source = 'polymarket'
         ORDER BY decided_at ASC, prediction_id ASC
         """
     ).fetchall()
@@ -283,11 +330,13 @@ def format_report(connection: sqlite3.Connection) -> str:
         "Cheap Ask Paper Book Report",
         "===========================",
         "",
-        "Counts by decision:",
+        "Counts by decision (Polymarket results only):",
     ]
     for d in ("bet", "ask_too_high", "thin_book", "no_book"):
         lines.append(f"  {d}: {counts.get(d, 0)}")
 
+    lines.append("")
+    lines.append(f"Old bets waiting for a Polymarket result: {waiting_bets}")
     lines.append("")
     lines.append("Settled bets:")
     n_bets = len(bet_rows)

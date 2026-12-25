@@ -1,6 +1,6 @@
 """One paper-only cheap ask book pass.
 
-Runs the cheap ask book rule against recent fast:continuation predictions.
+Scores old decisions against Polymarket; new decisions are paused.
 """
 from __future__ import annotations
 

@@ -1036,8 +1036,8 @@ def insert_open(db, wallet_name, token_id, fill_price=0.50, fee=1.0):
         ))
 
 
-def bid_book(bid):
-    return {"bids": [{"price": str(bid), "size": "100"}], "asks": []}
+def bid_book(bid, size=100):
+    return {"bids": [{"price": str(bid), "size": str(size)}], "asks": []}
 
 
 def holding(token_id, size):
@@ -1101,6 +1101,68 @@ def test_copy_the_wallet_no_longer_holds_is_closed_at_best_bid(db, network):
     assert load_last_bids(db) == {"tok_kept": (0.70, NOW.isoformat()), "tok_left": (0.40, NOW.isoformat())}
     assert (left["settled_at"], left["close_reason"], left["win"]) == (NOW.isoformat(), "wallet_left", 0)
     assert left["pnl"] == pytest.approx(100 * (0.40 - 0.50) - 1.0 - float(taker_fee(100, 0.40)))
+
+
+def test_copy_exit_uses_three_bid_levels_and_fees(db, network):
+    insert_open(db, "dromedaryy", "tok_left")
+    network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_kept", 50.0)]
+    network["books"]["tok_left"] = {"bids": [
+        {"price": "0.30", "size": "70"},
+        {"price": "0.80", "size": "20.1"},
+        {"price": "0.55", "size": "30.2"},
+    ]}
+
+    assert copy.run_once(db, now=NOW) == []
+
+    row, = positions(db)
+    fills = [(20.1, 0.80), (30.2, 0.55), (49.7, 0.30)]
+    proceeds = sum(size * price for size, price in fills)
+    exit_fee = sum(float(taker_fee(size, price)) for size, price in fills)
+    assert row["pnl"] == pytest.approx(proceeds - 50.0 - 1.0 - exit_fee)
+    assert row["close_reason"] == "wallet_left"
+    assert load_last_bids(db) == {"tok_left": (0.80, NOW.isoformat())}
+
+
+def test_copy_exit_with_thin_bids_stays_open_until_the_next_pass(db, network):
+    insert_open(db, "dromedaryy", "tok_left")
+    network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_kept", 50.0)]
+    network["books"]["tok_left"] = bid_book(0.60, size=99.9)
+
+    assert copy.run_once(db, now=NOW) == []
+    row, = positions(db)
+    assert (row["settled_at"], row["pnl"], row["close_reason"]) == (None, None, None)
+    assert load_last_bids(db) == {"tok_left": (0.60, NOW.isoformat())}
+
+    later = NOW + timedelta(minutes=30)
+    network["books"]["tok_left"] = bid_book(0.50)
+    assert copy.run_once(db, now=later) == []
+    row, = positions(db)
+    assert (row["settled_at"], row["close_reason"]) == (later.isoformat(), "wallet_left")
+    assert row["pnl"] == pytest.approx(-1.0 - float(taker_fee(100, 0.50)))
+
+
+@pytest.mark.parametrize("lower_size", [60, 70])
+def test_copy_exits_for_two_wallets_cannot_share_bid_depth(db, network, lower_size):
+    wallets = ("sharky6999", "dromedaryy")
+    for wallet in wallets:
+        insert_open(db, wallet, "tok_left")
+        network["holdings"][copy.WALLETS[wallet]] = [holding("tok_kept", 50.0)]
+    network["books"]["tok_left"] = {"bids": [
+        {"price": "0.40", "size": str(lower_size)},
+        {"price": "0.80", "size": "130"},
+    ]}
+
+    assert copy.run_once(db, now=NOW) == []
+
+    rows = {row["wallet_name"]: row for row in positions(db)}
+    first, second = (rows[wallet] for wallet in wallets)
+    assert first["pnl"] == pytest.approx(80.0 - 50.0 - 1.0 - float(taker_fee(100, 0.80)))
+    if lower_size == 60:
+        assert (second["settled_at"], second["pnl"]) == (None, None)
+    else:
+        exit_fee = float(taker_fee(30, 0.80) + taker_fee(70, 0.40))
+        assert second["pnl"] == pytest.approx(30 * 0.80 + 70 * 0.40 - 50.0 - 1.0 - exit_fee)
+    assert load_last_bids(db) == {"tok_left": (0.80, NOW.isoformat())}
 
 
 def test_closing_a_copy_the_wallet_left_frees_its_slot(db, network, monkeypatch):

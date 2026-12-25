@@ -790,9 +790,9 @@ average ask 0.878, average profit -0.027 per contract. Its edge only exists when
 cheap. Where the ask was under 0.70 there were 137 bets, 59.1% won, +0.129 per contract (95%
 bootstrap interval +0.039 to +0.213, positive in both halves, median 264 shares at the ask). The 0.70
 cut was chosen after looking at that data, so it is a hypothesis, not a result.
-`andy_trader/cheap_ask_book.py` is the forward test: it records, for every new fast call, whether
-the book would have allowed a bet, and settles the outcome later. It places no orders. It reports
-"Bets so far: N of 100 needed for a first verdict" and gives no verdict before 100.
+`andy_trader/cheap_ask_book.py` was the paper forward test. New bets are paused after the
+Polymarket results showed a $328 loss across 710 bets. The book still scores old decisions
+using Polymarket's published outcomes and reports how many bets are waiting for a result.
 
 **A time-series foundation model.** Kronos (a published pretrained candlestick model) was replayed
 on 488 past windows over eight coins (`research/kronos_backtest.ipynb`). Direction hit rate was 0.51
@@ -860,8 +860,9 @@ rule did turn the book short in time, but that is one correct call on one move, 
 ([note](research/trend_concentration_check.md)).
 
 **The copy book profit is a few large positions.** The copy book copies buys made by a chosen
-Polymarket wallet and holds them to settlement. It previously opened 100 paper shares for each
-buy. `dromedaryy` showed +$3,193
+Polymarket wallet. If the wallet exits before settlement, the paper copy sells only when the
+bids cover all its shares, paying the fee at each price. It previously opened 100 paper shares
+for each buy. `dromedaryy` showed +$3,193
 on 104 settled copies, but those are 13 tokens, and 51 of the copies (+$2,536) are on one esports
 game. Counted per event, the bootstrap interval includes zero, and the first copy on each token
 adds up to -$71. All of the profit is in later copies on two events, which fits a wallet that adds

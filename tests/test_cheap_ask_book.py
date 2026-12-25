@@ -5,9 +5,11 @@ from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from andy_trader import cheap_ask_book, complete_set
 from andy_trader.cheap_ask_book import (
     FEE_PER_CONTRACT,
     MAX_ASK,
@@ -36,6 +38,33 @@ def db() -> sqlite3.Connection:
     initialize_cheap_ask_book(connection)
     yield connection
     connection.close()
+
+
+@pytest.fixture(autouse=True)
+def no_gamma_result(monkeypatch):
+    monkeypatch.setattr(complete_set, "_http_json", lambda url, timeout: [])
+
+
+@pytest.fixture
+def unpaused(monkeypatch):
+    monkeypatch.setattr(cheap_ask_book, "PAUSED", False)
+
+
+def gamma_result(up, down):
+    return [{"markets": [{"closed": True, "outcomes": ["Up", "Down"], "outcomePrices": [up, down]}]}]
+
+
+def insert_decision(connection, prediction_id, *, round_id=ROUND_ID, decision="bet", side="up",
+                    decided_at=NOW, ask=0.40, win=None, source=None):
+    connection.execute(
+        """
+        INSERT INTO cheap_ask_decisions
+            (prediction_id, round_id, decided_at, side, ask, decision, win, settled_at, result_source)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (prediction_id, round_id, decided_at.isoformat(), side, ask, decision, win,
+         NOW.isoformat() if win is not None else None, source),
+    )
 
 
 def insert_prediction(
@@ -98,6 +127,7 @@ def insert_observation(
     )
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_qualifying_ask_and_depth_gives_bet(db: sqlite3.Connection) -> None:
     """(a) An ask of 0.40 with 50 shares of depth gives bet."""
     insert_prediction(db, prediction_id=1, probability_up=0.8)
@@ -114,6 +144,7 @@ def test_qualifying_ask_and_depth_gives_bet(db: sqlite3.Connection) -> None:
     assert row["round_id"] == ROUND_ID
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_ask_too_high(db: sqlite3.Connection) -> None:
     """(b) An ask of 0.75 gives ask_too_high."""
     insert_prediction(db, prediction_id=1, probability_up=0.8)
@@ -128,6 +159,7 @@ def test_ask_too_high(db: sqlite3.Connection) -> None:
     assert row["depth"] == 50.0
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_thin_book(db: sqlite3.Connection) -> None:
     """(c) An ask of 0.40 with 5 shares gives thin_book."""
     insert_prediction(db, prediction_id=1, probability_up=0.8)
@@ -142,6 +174,7 @@ def test_thin_book(db: sqlite3.Connection) -> None:
     assert row["depth"] == 5.0
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_no_order_book_within_20_seconds_gives_no_book(db: sqlite3.Connection) -> None:
     """(d) A prediction with no order book within 20 seconds gives no_book."""
     insert_prediction(db, prediction_id=1, probability_up=0.8)
@@ -159,6 +192,7 @@ def test_no_order_book_within_20_seconds_gives_no_book(db: sqlite3.Connection) -
     assert row["side"] == "up"
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_down_side_uses_down_ask_and_depth(db: sqlite3.Connection) -> None:
     """(e) The down side uses the down ask and down depth."""
     insert_prediction(db, prediction_id=1, probability_up=0.2)
@@ -180,6 +214,7 @@ def test_down_side_uses_down_ask_and_depth(db: sqlite3.Connection) -> None:
     assert row["decision"] == "bet"
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_prediction_already_decided_is_not_decided_twice(db: sqlite3.Connection) -> None:
     """(f) A prediction already decided is not decided twice."""
     insert_prediction(db, prediction_id=1, probability_up=0.8)
@@ -204,63 +239,103 @@ def test_prediction_already_decided_is_not_decided_twice(db: sqlite3.Connection)
     assert first_row == second_row
 
 
-def test_settlement(db: sqlite3.Connection) -> None:
-    """(g) Settlement sets win correctly for an up win, an up loss and a down win,
+def test_settlement_uses_polymarket_and_rescores_an_old_row(db, monkeypatch):
+    db.execute("ALTER TABLE cheap_ask_decisions DROP COLUMN result_source")
+    insert_prediction(db, prediction_id=1, outcome_up=1)
+    db.executemany(
+        """
+        INSERT INTO cheap_ask_decisions
+            (prediction_id, round_id, decided_at, side, decision, win, settled_at)
+        VALUES (?, ?, ?, ?, 'bet', ?, ?)
+        """,
+        [
+            (1, ROUND_ID, PRED_CREATED.isoformat(), "up", None, None),
+            (2, ROUND_ID, PRED_CREATED.isoformat(), "down", 0, PRED_CREATED.isoformat()),
+        ],
+    )
+    calls = []
 
-    and leaves unsettled predictions alone.
-    """
-    # 1. Up win: probability_up > 0.5 (side='up'), outcome_up=1 -> win=1
-    insert_prediction(
-        db,
-        prediction_id=1,
-        probability_up=0.8,
-        created_at=(PRED_CREATED - timedelta(minutes=5)).isoformat(),
-        outcome_up=1,
-    )
-    # 2. Up loss: probability_up > 0.5 (side='up'), outcome_up=0 -> win=0
-    insert_prediction(
-        db,
-        prediction_id=2,
-        probability_up=0.9,
-        created_at=(PRED_CREATED - timedelta(minutes=4)).isoformat(),
-        outcome_up=0,
-    )
-    # 3. Down win: probability_up <= 0.5 (side='down'), outcome_up=0 -> win=1
-    insert_prediction(
-        db,
-        prediction_id=3,
-        probability_up=0.1,
-        created_at=(PRED_CREATED - timedelta(minutes=3)).isoformat(),
-        outcome_up=0,
-    )
-    # 4. Unsettled: outcome_up is None -> win is None, settled_at is None
-    insert_prediction(
-        db,
-        prediction_id=4,
-        probability_up=0.85,
-        created_at=(PRED_CREATED - timedelta(minutes=2)).isoformat(),
-        outcome_up=None,
-    )
+    def fetch(url, timeout):
+        assert not db.in_transaction
+        parsed = urlparse(url)
+        assert parsed.netloc == "gamma-api.polymarket.com"
+        assert parsed.path == "/events"
+        assert parse_qs(parsed.query) == {"slug": [ROUND_ID], "closed": ["true"]}
+        calls.append(url)
+        return gamma_result("0", "1")
 
-    insert_observation(db, up_best_ask=0.40, down_best_ask=0.40, up_depth=50.0, down_depth=50.0)
+    monkeypatch.setattr(complete_set, "_http_json", fetch)
+    run_once(db, now=NOW)
+    run_once(db, now=NOW + timedelta(minutes=1))
+
+    assert len(calls) == 1
+    assert list(map(tuple, db.execute(
+        "SELECT win, settled_at, result_source FROM cheap_ask_decisions ORDER BY prediction_id"
+    ))) == [(0, NOW.isoformat(), "polymarket"), (1, NOW.isoformat(), "polymarket")]
+
+
+def test_failed_and_unresolved_rounds_stay_open_and_are_retried(db, monkeypatch):
+    unresolved, failed, resolved = [
+        round_id_from_round_start(ROUND_START - timedelta(minutes=minutes)) for minutes in (0, 5, 10)
+    ]
+    for row_id, slug in enumerate((unresolved, failed, resolved), 1):
+        insert_decision(db, row_id, round_id=slug, decided_at=NOW - timedelta(minutes=row_id))
+
+    def fetch(url, timeout):
+        assert not db.in_transaction
+        slug = parse_qs(urlparse(url).query)["slug"][0]
+        if slug == failed:
+            raise complete_set.CompleteSetError("request timed out")
+        if slug == unresolved:
+            return gamma_result("0.5", "0.5")
+        return gamma_result("1", "0")
+
+    monkeypatch.setattr(complete_set, "_http_json", fetch)
+    run_once(db, now=NOW)
+
+    assert list(map(tuple, db.execute(
+        "SELECT win, settled_at, result_source FROM cheap_ask_decisions ORDER BY prediction_id"
+    ))) == [(None, None, None), (None, None, None), (1, NOW.isoformat(), "polymarket")]
+
+    monkeypatch.setattr(complete_set, "_http_json", lambda url, timeout: gamma_result("0", "1"))
+    run_once(db, now=NOW + timedelta(minutes=1))
+    assert [row[0] for row in db.execute("SELECT win FROM cheap_ask_decisions ORDER BY prediction_id")] == [0, 0, 1]
+
+
+@pytest.mark.parametrize("bet_count", [38, 41])
+def test_result_request_limit_prioritizes_bets_then_newest_rounds(db, monkeypatch, bet_count):
+    slugs = [round_id_from_round_start(ROUND_START + timedelta(minutes=5 * i))
+             for i in range(bet_count + 3)]
+    for i, slug in enumerate(slugs):
+        insert_decision(db, i + 1, round_id=slug, decided_at=NOW + timedelta(minutes=i),
+                        decision="bet" if i < bet_count else "thin_book")
+    insert_decision(db, len(slugs) + 1, round_id=slugs[bet_count - 1], decision="thin_book")
+    calls = []
+
+    def fetch(url, timeout):
+        calls.append(parse_qs(urlparse(url).query)["slug"][0])
+        return gamma_result("1", "0")
+
+    monkeypatch.setattr(complete_set, "_http_json", fetch)
+    run_once(db, now=NOW)
+
+    assert calls == (slugs[:bet_count][::-1] + slugs[bet_count:][::-1])[:40]
+    assert db.execute(
+        "SELECT COUNT(*) FROM cheap_ask_decisions WHERE result_source = 'polymarket'"
+    ).fetchone()[0] == 41
+
+
+def test_paused_pass_scores_old_bets_without_recording_new_decisions(db, monkeypatch):
+    insert_prediction(db, prediction_id=1)
+    insert_observation(db)
+    insert_decision(db, 2)
+    monkeypatch.setattr(complete_set, "_http_json", lambda url, timeout: gamma_result("1", "0"))
 
     run_once(db, now=NOW)
 
-    row1 = db.execute("SELECT win, settled_at FROM cheap_ask_decisions WHERE prediction_id = 1").fetchone()
-    assert row1["win"] == 1
-    assert row1["settled_at"] is not None
-
-    row2 = db.execute("SELECT win, settled_at FROM cheap_ask_decisions WHERE prediction_id = 2").fetchone()
-    assert row2["win"] == 0
-    assert row2["settled_at"] is not None
-
-    row3 = db.execute("SELECT win, settled_at FROM cheap_ask_decisions WHERE prediction_id = 3").fetchone()
-    assert row3["win"] == 1
-    assert row3["settled_at"] is not None
-
-    row4 = db.execute("SELECT win, settled_at FROM cheap_ask_decisions WHERE prediction_id = 4").fetchone()
-    assert row4["win"] is None
-    assert row4["settled_at"] is None
+    assert list(map(tuple, db.execute("SELECT prediction_id, win, result_source FROM cheap_ask_decisions"))) == [
+        (2, 1, "polymarket"),
+    ]
 
 
 def test_report_profit_calculation(db: sqlite3.Connection) -> None:
@@ -270,20 +345,24 @@ def test_report_profit_calculation(db: sqlite3.Connection) -> None:
     assert calculated == pytest.approx(expected_profit)
     assert contract_profit(win=1, ask=0.40) == pytest.approx(0.60 - 0.02)
 
-    insert_prediction(db, prediction_id=1, probability_up=0.8, outcome_up=1)
-    insert_observation(db, up_best_ask=0.40, up_depth=50.0)
-    run_once(db, now=NOW)
+    insert_decision(db, 1, win=1, source="polymarket")
+    insert_decision(db, 2, win=0)
+    insert_decision(db, 3)
+    insert_decision(db, 4, decision="ask_too_high", ask=0.80, win=1, source="polymarket")
+    insert_decision(db, 5, decision="ask_too_high", ask=0.90, win=0)
 
     report_text = format_report(db)
+    assert "  bet: 1\n" in report_text
+    assert "  ask_too_high: 1\n" in report_text
+    assert "Old bets waiting for a Polymarket result: 2" in report_text
     assert "Average profit per contract: +0.5800" in report_text
     assert "Bets so far: 1 of 100 needed for a first verdict" in report_text
+    assert "Number of rows: 1\n  Hit rate: 1.000\n  Average ask: 0.800" in report_text
 
 
 def test_report_ignores_settled_rows_with_no_ask(db: sqlite3.Connection) -> None:
     """A settled ask_too_high row whose ask is missing must not crash the report."""
-    insert_prediction(db, prediction_id=1, probability_up=0.8, outcome_up=1)
-    insert_observation(db, up_best_ask=None, up_depth=None)
-    run_once(db, now=NOW)
+    insert_decision(db, 1, decision="ask_too_high", ask=None, win=1, source="polymarket")
 
     report_text = format_report(db)
     assert "ask_too_high: 1" in report_text
@@ -298,8 +377,8 @@ def test_report_single_bet_has_no_half_averages(
     db.execute(
         """
         INSERT INTO cheap_ask_decisions
-            (prediction_id, decided_at, ask, decision, win, settled_at)
-        VALUES (1, ?, 0.40, 'bet', ?, ?)
+            (prediction_id, decided_at, ask, decision, win, settled_at, result_source)
+        VALUES (1, ?, 0.40, 'bet', ?, ?, 'polymarket')
         """,
         (PRED_CREATED.isoformat(), win, NOW.isoformat()),
     )
@@ -324,8 +403,8 @@ def test_report_half_averages_use_separate_ordered_bets(
     db.executemany(
         """
         INSERT INTO cheap_ask_decisions
-            (prediction_id, decided_at, ask, decision, win, settled_at)
-        VALUES (?, ?, ?, 'bet', ?, ?)
+            (prediction_id, decided_at, ask, decision, win, settled_at, result_source)
+        VALUES (?, ?, ?, 'bet', ?, ?, 'polymarket')
         """,
         list(reversed(rows[:n_bets])),
     )
@@ -354,6 +433,7 @@ def test_report_empty_book_shows_not_available(db: sqlite3.Connection) -> None:
     assert "Second half average profit: n/a" in report_text
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_running_twice_in_a_row_changes_nothing(db: sqlite3.Connection) -> None:
     """(i) Running twice in a row changes nothing."""
     insert_prediction(db, prediction_id=1, probability_up=0.8, created_at=PRED_CREATED.isoformat(), outcome_up=1)
@@ -384,18 +464,8 @@ def test_cli_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pyt
     with sqlite3.connect(db_file) as connection:
         connection.row_factory = sqlite3.Row
         initialize_database(connection)
-        # main() uses the real clock with a short lookback, so the data must be recent
-        created = datetime.now(UTC) - timedelta(minutes=2)
-        round_start = created - timedelta(minutes=3)
-        insert_prediction(
-            connection, prediction_id=1, probability_up=0.8, outcome_up=1,
-            created_at=created.isoformat(), round_start=round_start.isoformat(),
-            resolves_at=(round_start + timedelta(minutes=5)).isoformat(),
-        )
-        insert_observation(
-            connection, round_id=round_id_from_round_start(round_start),
-            observed_at=(created + timedelta(seconds=2)).isoformat(), up_best_ask=0.40, up_depth=50.0,
-        )
+        initialize_cheap_ask_book(connection)
+        insert_decision(connection, 1, win=1, source="polymarket")
         connection.commit()
 
     monkeypatch.setattr(run_cheap_ask_book, "LOCK_PATH", tmp_path / ".test.lock")
@@ -408,6 +478,7 @@ def test_cli_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pyt
     assert "Bets so far: 1 of 100 needed for a first verdict" in captured.out
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_candidate_skipped_while_within_book_window_then_decided(db: sqlite3.Connection) -> None:
     """A prediction created recently is not prematurely marked no_book while its 20s window is open."""
     insert_prediction(db, prediction_id=1, probability_up=0.8, created_at=PRED_CREATED.isoformat())
@@ -431,6 +502,7 @@ def test_candidate_skipped_while_within_book_window_then_decided(db: sqlite3.Con
     assert row["decision"] == "bet"
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_candidate_marked_no_book_after_window_closes(db: sqlite3.Connection) -> None:
     """A prediction with no book is marked no_book once the 20s window has expired."""
     insert_prediction(db, prediction_id=1, probability_up=0.8, created_at=PRED_CREATED.isoformat())
@@ -442,6 +514,7 @@ def test_candidate_marked_no_book_after_window_closes(db: sqlite3.Connection) ->
     assert row["decision"] == "no_book"
 
 
+@pytest.mark.usefixtures("unpaused")
 def test_bad_prediction_rows_handled_gracefully(db: sqlite3.Connection) -> None:
     """Corrupted round_start, numeric string round_start, and null probability_up do not crash run_once."""
     # Recreate crypto_predictions with nullable probability_up to test missing probability_up
