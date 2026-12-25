@@ -808,7 +808,7 @@ answer and every failure are in `.opus-book.jsonl`. After a failure the old posi
 most 80%, times the conviction, so all eight coins together stay below 1x. A decision is traded once. A
 position of the same direction is left alone unless its size is off by more than half, because a resize pays
 to close and to open. Trades pay the usual fee and slippage, and every 8-hour Bybit funding is paid or
-received (`trend40` leaves funding out). After three days without a decision the book goes flat.
+received (`trend40` leaves funding out). On the third day in a row without a decision the book goes flat.
 `python run_opus_trader.py --book-only` asks nothing. It charges funding, checks the loss limits, trades today's
 decision if there was no fresh price before, and saves what the book is worth. Run it every hour if the limits
 should act between two decisions.

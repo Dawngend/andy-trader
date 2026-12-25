@@ -401,7 +401,7 @@ def test_the_book_trades_only_what_a_new_decision_changes(crypto, paths, next_ta
 def test_the_book_goes_flat_after_three_days_without_a_decision(crypto, paths):
     seed_history(crypto, BTC)
     save(crypto, paths, answer("short"))
-    for age, sides in ((timedelta(0), ["short"]), (3 * DAY, ["short"]), (3 * DAY + HOUR, ["short", "flat"])):
+    for age, sides in ((timedelta(0), ["short"]), (2 * DAY, ["short"]), (3 * DAY - 10 * MINUTE, ["short", "flat"])):
         quote(crypto, 100, NOW + age, [BTC])
         opus_trader.run_book(crypto, NOW + age)
         assert [side for side, _ in book_trades(crypto)] == sides

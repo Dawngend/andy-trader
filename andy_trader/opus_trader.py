@@ -54,7 +54,7 @@ STARTING_CASH = 1000.0  # per coin
 DAILY_RISK = 0.02  # at full conviction, a normal day moves a coin's own money by 2%
 COIN_CAP = 0.8  # of the coin's own money: 10% of the book per coin, so 80% of it for all 8
 RESIZE_GAP = 0.5  # a resize closes and opens again, so small differences are left alone
-NO_DECISION_LIMIT = timedelta(days=3)
+NO_DECISION_DAYS = 3  # counted in days, because the hour of the decision changes a little every day
 
 SCORED_DAYS_NEEDED = 60
 RANDOM_BOOKS = 1000
@@ -451,7 +451,7 @@ def run_book(connection, now):
         decision = newest_decision(connection, coin, now)
         if not risk.allowed:
             _trade(connection, coin, "flat", price, now_iso, f"risk limit: {risk.reason}")
-        elif decision is None or now - decision.decided_at > NO_DECISION_LIMIT:
+        elif decision is None or (now.date() - decision.decided_at.date()).days >= NO_DECISION_DAYS:
             _trade(connection, coin, "flat", price, now_iso, "no decision for 3 days")
         else:
             _follow_decision(connection, coin, decision, state.position_qty, equity, price, now)
