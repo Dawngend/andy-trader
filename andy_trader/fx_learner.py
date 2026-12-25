@@ -457,8 +457,8 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
     lots, stop, target = _order_size(connection, instrument, pick, _field(account, "equity"), config)
     _intent(connection, config, now, leverage, instrument, pick.label, "open", pick.target, lots, stop, target,
             pick.close)
-    for units in exposures:
-        units[instrument] += pick.target
+    # This order can be rejected too, so later ones must fit with it and without it.
+    exposures += [Counter({**units, instrument: units[instrument] + pick.target}) for units in exposures]
     return "open", "positive score and no learner position"
 
 

@@ -365,6 +365,20 @@ def test_an_open_must_fit_the_cap_whichever_planned_closes_succeed(db, config, b
     assert {row["action"] for row in intents(db)[len(held):]} == {"close"}
 
 
+def test_an_open_must_fit_the_cap_even_if_an_earlier_open_is_rejected(db, config, broker):
+    config.update(instruments=[EUR, GBP, "AUD-USD"], exposure_cap_units=1)
+    config["symbol_map"]["AUD-USD"] = "AUDUSD"
+    config["quote_to_account_rate"]["AUD-USD"] = 1
+    config["learner"]["decided_by"] = "opus"
+    # The first two balance each other. The third fits only as long as the first one is really opened.
+    for instrument, target, conviction in ((EUR, "long", 0.9), (GBP, "short", 0.8), ("AUD-USD", "short", 0.7)):
+        seed(db, instrument)
+        opus_decides(db, target, instrument=instrument, conviction=conviction)
+    run(db, config)
+    assert [row["instrument"] for row in intents(db)] == [EUR, GBP]
+    assert decision(db, "AUD-USD")["reason"].startswith("exposure cap exceeded for")
+
+
 def test_monday_morning_closes_at_the_open_and_opens_with_the_first_finished_bar(db, config, broker):
     """28 December in Manila: the market opens at 06:00, and the newest stored bar is from before Christmas."""
     six_ten, seven_ten = (datetime(2026, 12, 27, hour, 10, tzinfo=UTC) for hour in (22, 23))
