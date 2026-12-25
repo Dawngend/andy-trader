@@ -401,6 +401,9 @@ def _check_decision(item):
 
 def save_decisions(connection, forex_path, decisions, decided_at, evidence):
     """Save all 16 or nothing. The key (day, instrument) refuses a second set on one day."""
+    newest = connection.execute("SELECT MAX(decided_at) FROM opus_decisions").fetchone()[0]
+    if newest and decided_at.isoformat() < newest:
+        raise ValueError(f"the clock says {decided_at.isoformat()}, which is earlier than the newest decision at {newest}")
     connection.execute("ATTACH DATABASE ? AS forex", (str(forex_path),))
     evidence_hash = hashlib.sha256(evidence.encode("utf-8")).hexdigest()
     try:

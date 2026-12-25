@@ -310,6 +310,13 @@ def test_a_second_set_on_one_day_is_refused_in_both_databases(crypto, forex, pat
     assert all_rows(forex) == []
 
 
+def test_a_decision_from_before_the_newest_one_is_refused(crypto, forex, paths):
+    save(crypto, paths, answer("long"))
+    with pytest.raises(ValueError, match="earlier than the newest"):
+        save(crypto, paths, answer("short"), NOW - DAY)
+    assert len(all_rows(crypto)) == len(all_rows(forex)) == 8
+
+
 @pytest.mark.parametrize("failure, told", [
     (TimeoutError("too slow"), "too slow"), (OSError("no network"), "no network"),
     (raw(answer(), is_error=True, result="usage limit reached"), "usage limit reached"),
