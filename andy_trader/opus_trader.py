@@ -119,6 +119,7 @@ class Decision:
     decided_at: datetime
     target: str
     conviction: float
+    traded_at: str | None
 
 
 def create_decisions_table(connection):
@@ -148,10 +149,10 @@ def init_book_tables(connection):
 
 def newest_decision(connection, instrument, now):
     row = connection.execute("""
-        SELECT decided_at, target, conviction FROM opus_decisions
+        SELECT decided_at, target, conviction, traded_at FROM opus_decisions
         WHERE instrument = ? AND decided_at <= ? ORDER BY decided_at DESC LIMIT 1
     """, (instrument, now.isoformat())).fetchone()
-    return Decision(datetime.fromisoformat(row[0]), row[1], row[2]) if row else None
+    return Decision(datetime.fromisoformat(row[0]), *row[1:]) if row else None
 
 
 # Prices: only bars that had finished, and were stored, at the moment asked about.
@@ -486,27 +487,30 @@ def _equity_yesterday(connection, coin, now):
 
 
 def _follow_decision(connection, coin, decision, quantity, equity, price, now):
-    """Trade a decision once, on its own day. A position closed by a stop or a limit waits for the next decision."""
-    day = now.date().isoformat()
-    waiting = connection.execute("SELECT 1 FROM opus_decisions WHERE day = ? AND instrument = ? AND traded_at IS NULL",
-                                 (day, coin)).fetchone()
-    volatility = daily_volatility(list(finished_closes(connection, coin, "1d", now).values()))
-    if not volatility or not waiting:
+    """Trade a decision once. A close can wait for a later day, an opening is only for the day of the decision.
+
+    A position closed by a stop or a limit waits for the next decision.
+    """
+    if decision.traded_at:
         return
-    held_size = abs(quantity) * price / equity
-    size = position_size(volatility, decision.conviction)
-    side = decision.target if size > 0 else "flat"
+    side = decision.target if decision.conviction > 0 else "flat"
     held_side = "long" if quantity > 0 else "short" if quantity < 0 else "flat"
-    resize = abs(held_size - size) > RESIZE_GAP * held_size
-    if side != held_side or (side != "flat" and resize):
-        reason = f"Opus: {side}, conviction {decision.conviction:.2f}"
+    reason = f"Opus: {side}, conviction {decision.conviction:.2f}"
+    if side != held_side:
         _trade(connection, coin, "flat", price, now.isoformat(), reason)
-        if side != "flat":
+    if side != "flat":
+        volatility = daily_volatility(list(finished_closes(connection, coin, "1d", now).values()))
+        if decision.decided_at.date() != now.date() or not volatility:
+            return
+        size = position_size(volatility, decision.conviction)
+        held_size = abs(quantity) * price / equity
+        if side != held_side or abs(held_size - size) > RESIZE_GAP * held_size:
+            _trade(connection, coin, "flat", price, now.isoformat(), reason)
             _trade(connection, coin, side, price, now.isoformat(), reason, size)
             _set_stop_and_target(connection, coin, side, price, volatility)
     with connection:
-        connection.execute("UPDATE opus_decisions SET traded_at = ? WHERE day = ? AND instrument = ?",
-                           (now.isoformat(), day, coin))
+        connection.execute("UPDATE opus_decisions SET traded_at = ? WHERE decided_at = ? AND instrument = ?",
+                           (now.isoformat(), decision.decided_at.isoformat(), coin))
 
 
 def _trade(connection, coin, side, price, now_iso, reason, size=1.0):

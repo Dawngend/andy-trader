@@ -399,6 +399,33 @@ def test_the_book_trades_only_what_a_new_decision_changes(crypto, paths, next_ta
     assert [side for side, _ in book_trades(crypto)] == sides
 
 
+@pytest.mark.parametrize("target, history", [("flat", True), ("flat", False), ("short", True), ("short", False)])
+def test_a_missed_exit_closes_on_a_later_day_but_a_missed_opening_is_dropped(crypto, paths, target, history):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("long"))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    save(crypto, paths, answer(target), NOW + DAY)
+    opus_trader.run_book(crypto, NOW + DAY)  # no fresh price that day
+    assert [side for side, _ in book_trades(crypto)] == ["long"]
+    if not history:
+        crypto.execute("DELETE FROM crypto_observations WHERE interval = '1d'")
+    for hours in (48, 49):
+        quote(crypto, 100, NOW + hours * HOUR, [BTC])
+        opus_trader.run_book(crypto, NOW + hours * HOUR)
+        assert [side for side, _ in book_trades(crypto)] == ["long", "flat"]
+
+
+def test_the_decision_that_was_read_is_the_one_marked_as_traded(crypto, paths):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("short"), NOW - DAY)
+    save(crypto, paths, answer("long"), NOW + HOUR)  # the clock was moved back after this one
+    for now, sides in ((NOW, []), (NOW + 2 * HOUR, ["long"])):
+        quote(crypto, 100, now, [BTC])
+        opus_trader.run_book(crypto, now)
+        assert [side for side, _ in book_trades(crypto)] == sides
+
+
 def test_the_book_goes_flat_after_three_days_without_a_decision(crypto, paths):
     seed_history(crypto, BTC)
     save(crypto, paths, answer("short"))
