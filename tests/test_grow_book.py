@@ -365,5 +365,6 @@ def test_daily_command_reports_saved_current_and_missing_prices(tmp_path, monkey
     assert run_grow_book.main() == 1
     line, = capsys.readouterr().out.splitlines()
     assert "unchanged" in line and "GLD" in line
+    monkeypatch.setattr(trade_watch, "check_disk_space", lambda path: None)
     alert, = trade_watch.health_alerts({}, tmp_path, tmp_path / "mix.db", datetime.now(UTC))
     assert "Long-term mix" in alert["message"] and "GLD" in alert["message"]
