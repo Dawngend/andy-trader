@@ -603,6 +603,22 @@ def test_a_stop_ends_the_trade_when_it_was_touched_so_later_funding_is_not_paid(
     assert held(crypto).cash - STARTING_CASH == pytest.approx(move - cost)
 
 
+@pytest.mark.parametrize("touched, sides", [(HOUR, ["long", "flat"]), (-HOUR, ["long", "flat", "long"])])
+def test_an_opening_needs_a_decision_from_after_the_last_exit(crypto, paths, touched, sides):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("long"))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    tomorrow = NOW + DAY
+    save(crypto, paths, answer("long"), tomorrow)
+    opus_trader.run_book(crypto, tomorrow)  # no fresh price, so the decision waits
+    minute(crypto, tomorrow + touched, (100, 100, 90, 95), tomorrow + HOUR + MINUTE)
+    for hours in (2, 3):
+        quote(crypto, 95, tomorrow + hours * HOUR, [BTC])
+        opus_trader.run_book(crypto, tomorrow + hours * HOUR)
+        assert [side for side, _ in book_trades(crypto)] == sides
+
+
 def test_a_position_is_never_saved_with_another_stop_than_its_own(crypto, paths):
     seed_history(crypto, BTC)
     crypto.execute("CREATE TABLE seen (stop REAL, target REAL)")

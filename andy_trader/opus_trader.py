@@ -530,10 +530,12 @@ def _equity_yesterday(connection, coin, now):
 def _follow_decision(connection, coin, decision, quantity, equity, price, now):
     """Trade a decision once. A close can wait for a later day, an opening is only for the day of the decision.
 
-    A position closed by a stop or a limit waits for the next decision.
+    An opening also needs a decision from after the last exit, so a stop or a limit waits for the next decision.
     """
     if decision.traded_at:
         return
+    last_exit = connection.execute("SELECT MAX(executed_at) FROM paper_trades WHERE predictor = ? AND instrument = ? "
+                                   "AND side = 'flat'", (BOOK, coin)).fetchone()[0]
     side = decision.target if decision.conviction > 0 else "flat"
     held_side = "long" if quantity > 0 else "short" if quantity < 0 else "flat"
     reason = f"Opus: {side}, conviction {decision.conviction:.2f}"
@@ -542,6 +544,8 @@ def _follow_decision(connection, coin, decision, quantity, equity, price, now):
     if side != "flat":
         volatility = daily_volatility(list(finished_closes(connection, coin, "1d", now).values()))
         if decision.decided_at.date() != now.date() or not volatility:
+            return
+        if last_exit and decision.decided_at.isoformat() <= last_exit:
             return
         size = position_size(volatility, decision.conviction)
         held_size = abs(quantity) * price / equity
