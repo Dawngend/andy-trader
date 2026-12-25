@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from andy_trader import fx_learner, fx_orders, fx_strategies, mt5_collector, mt5_demo_sender
+from andy_trader import fx_calendar, fx_learner, fx_orders, fx_strategies, mt5_collector, mt5_demo_sender, opus_trader
 from andy_trader.store import Candle, connect, record_observations
 
 
@@ -236,6 +236,224 @@ def test_score_charges_half_mean_spread_per_unit_of_turnover(db, config, broker)
         total_weight += weight
     assert cost > 0
     assert pick["score"] == pytest.approx((gross - cost) / total_weight)
+
+
+def opus_decides(db, target, at=NOW - 11 * HOUR, *, conviction=0.6, instrument=EUR):
+    opus_trader.create_decisions_table(db)
+    db.execute("""
+        INSERT INTO opus_decisions (day, instrument, decided_at, model, effort, evidence_hash, target, conviction,
+                                    probability_up, reason, proves_wrong)
+        VALUES (?, ?, ?, 'claude-opus-5-6', 'max', '', ?, ?, 0.4, 'why', 'when')
+    """, (at.date().isoformat(), instrument, at.isoformat(), target, conviction))
+    db.commit()
+
+
+def shadows(db):
+    return [tuple(row) for row in db.execute("SELECT instrument, label, target FROM fx_learner_shadow")]
+
+
+def test_opus_sets_only_the_target_and_the_strategy_pick_is_kept_as_a_shadow(db, config, broker):
+    prices = seed(db)
+    run(db, config)
+    strategy_order, = intents(db)
+    assert strategy_order["side"] == "long" and strategy_order["label"] != "opus"
+
+    db.execute("DELETE FROM fx_order_intents")
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "long", NOW - 30 * HOUR)
+    opus_decides(db, "short")
+    run(db, config, NOW + timedelta(minutes=1))
+    order, = intents(db)
+    assert (order["side"], order["label"], order["source"]) == ("short", "opus", "fx_learner")
+    for same in ("lots", "leverage", "reference_price"):
+        assert order[same] == strategy_order[same]
+    assert order["stop_price"] - prices[-1] == pytest.approx(prices[-1] - strategy_order["stop_price"])
+    assert (decision(db)["label"], decision(db)["target"], decision(db)["action"]) == ("opus", -1, "open")
+    assert shadows(db) == [(EUR, strategy_order["label"], 1)]
+
+
+def test_without_the_key_opus_decisions_change_nothing(db, config, broker):
+    seed(db)
+    opus_decides(db, "short")
+    run(db, config)
+    assert intents(db)[0]["side"] == "long"
+    assert not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'fx_learner_shadow'").fetchone()
+
+
+@pytest.mark.parametrize("target, conviction, action", [
+    ("long", 0.6, "hold"), ("short", 0.6, "close"), ("flat", 0.6, "close"), ("long", 0, "close"),
+])
+def test_opus_manages_a_trade_that_a_strategy_opened(db, config, broker, target, conviction, action):
+    seed(db)
+    run(db, config)
+    broker.positions = (position(intents(db)[0]),)
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, target, conviction=conviction)
+    run(db, config, NOW + timedelta(minutes=1))
+    assert decision(db)["action"] == action
+    assert [order["action"] for order in intents(db)] == ["open"] + ["close"] * (action == "close")
+
+
+@pytest.mark.parametrize("open_trade", [True, False])
+def test_an_old_opus_decision_keeps_trades_and_opens_nothing(db, config, broker, open_trade):
+    seed(db)
+    run(db, config)
+    if open_trade:
+        broker.positions = (position(intents(db)[0]),)
+    db.execute("DELETE FROM fx_order_intents WHERE ?", (not open_trade,))
+    before = intents(db)
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "short", NOW - 31 * HOUR)
+    run(db, config, NOW + timedelta(minutes=1))
+    assert (decision(db)["action"], decision(db)["reason"]) == ("skip", "no Opus decision in the last 30 market hours")
+    assert [order["id"] for order in intents(db)] == [order["id"] for order in before]
+
+
+def test_the_weekend_does_not_age_an_opus_decision(db, config, broker):
+    monday = datetime(2026, 6, 8, 12, tzinfo=UTC)
+    friday = datetime(2026, 6, 5, 12, tzinfo=UTC)  # 72 hours earlier, but 24 market hours
+    for start, stop in ((friday - 280 * HOUR, friday + 9 * HOUR), (monday - 15 * HOUR, monday)):
+        hours = int((stop - start) / HOUR)
+        record_observations(db, [candle(EUR, start + i * HOUR, 1 + 0.0002 * i) for i in range(hours)],
+                            observed_at=monday.isoformat())
+    seed_spec(db, now=monday)
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "short", friday)
+    run(db, config, monday)
+    assert [order["side"] for order in intents(db)] == ["short"]
+
+
+def test_the_exposure_cap_still_limits_opus_and_takes_the_highest_conviction(db, config, broker):
+    config.update(instruments=[EUR, GBP], exposure_cap_units=1)
+    config["learner"]["decided_by"] = "opus"
+    for instrument, conviction in ((EUR, 0.3), (GBP, 0.7)):
+        seed(db, instrument)
+        opus_decides(db, "short", instrument=instrument, conviction=conviction)
+    run(db, config)
+    assert [order["instrument"] for order in intents(db)] == [GBP]
+    assert "exposure cap" in decision(db, EUR)["reason"]
+
+
+def hold(db, broker, sides):
+    """Open demo trades that belong to the learner."""
+    broker.positions = ()
+    for ticket, (instrument, side) in enumerate(sides.items(), 1):
+        db.execute("""INSERT INTO fx_order_intents (source, book_id, slot, action, instrument, label, side, lots, leverage,
+                                                    reference_price, created_at, expires_at)
+                      VALUES ('fx_learner', 'learner', ?, 'open', ?, 'old strategy', ?, 0.08, 50, 1, ?, ?)""",
+                   (instrument, instrument, side, (NOW - 9 * HOUR).isoformat(), (NOW - 8 * HOUR).isoformat()))
+        broker.positions += (position(intents(db)[-1]),)
+    db.commit()
+
+
+@pytest.mark.parametrize("held, wanted", [
+    ({EUR: "long", GBP: "short"}, {EUR: "long", GBP: "flat", "AUD-USD": "long"}),  # too much once the close is done
+    ({EUR: "short"}, {EUR: "flat", GBP: "flat", "AUD-USD": "short"}),  # too much while the close is still open
+    ({EUR: "long", GBP: "short"}, {EUR: "flat", GBP: "flat", "AUD-USD": "long"}),  # too much if only one close works
+])
+def test_an_open_must_fit_the_cap_whichever_planned_closes_succeed(db, config, broker, held, wanted):
+    config.update(instruments=list(wanted), exposure_cap_units=1)
+    config["symbol_map"]["AUD-USD"] = "AUDUSD"
+    config["quote_to_account_rate"]["AUD-USD"] = 1
+    config["learner"]["decided_by"] = "opus"
+    hold(db, broker, held)
+    for instrument, target in wanted.items():
+        seed(db, instrument)
+        opus_decides(db, target, instrument=instrument, conviction=0.9 if instrument == "AUD-USD" else 0.2)
+    run(db, config)
+    assert decision(db, "AUD-USD")["reason"] == "exposure cap exceeded for USD"
+    assert {row["action"] for row in intents(db)[len(held):]} == {"close"}
+
+
+def test_an_open_must_fit_the_cap_even_if_an_earlier_open_is_rejected(db, config, broker):
+    config.update(instruments=[EUR, GBP, "AUD-USD"], exposure_cap_units=1)
+    config["symbol_map"]["AUD-USD"] = "AUDUSD"
+    config["quote_to_account_rate"]["AUD-USD"] = 1
+    config["learner"]["decided_by"] = "opus"
+    # The first two balance each other. The third fits only as long as the first one is really opened.
+    for instrument, target, conviction in ((EUR, "long", 0.9), (GBP, "short", 0.8), ("AUD-USD", "short", 0.7)):
+        seed(db, instrument)
+        opus_decides(db, target, instrument=instrument, conviction=conviction)
+    run(db, config)
+    assert [row["instrument"] for row in intents(db)] == [EUR, GBP]
+    assert decision(db, "AUD-USD")["reason"].startswith("exposure cap exceeded for")
+
+
+@pytest.mark.parametrize("exit_hours_ago, own_close, action", [
+    (1, False, "skip"),  # a stop after the decision, first recorded in this run
+    (None, False, "skip"),  # the trade is gone, but the broker's history does not show the exit yet
+    (3, False, "open"),  # a stop from before the decision
+    (1, True, "open"),  # the learner closed it itself to follow this decision
+])
+def test_opus_opens_a_pair_only_on_a_decision_from_after_its_last_exit(db, config, broker, exit_hours_ago, own_close, action):
+    seed(db)
+    hold(db, broker, {EUR: "short"})
+    order, = intents(db)
+    fill(db, order)
+    broker.positions = ()
+    if exit_hours_ago:
+        broker.history[81] = (deal(NOW - 5 * HOUR, 0, 0.08, 1.05), deal(NOW - exit_hours_ago * HOUR, 1, 0.08, 1.06))
+    if own_close:
+        db.execute("""INSERT INTO fx_demo_fills (intent_id, position_ticket, symbol, side, action, volume, fill_price, retcode, filled_at)
+                      VALUES (999, 81, 'EURUSD', 'short', 'close', 0.08, 1.06, 10009, ?)""", (NOW.isoformat(),))
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "long", NOW - 2 * HOUR)
+    run(db, config)
+    assert decision(db)["action"] == action
+    assert [row["action"] for row in intents(db)[1:]] == ["open"] * (action == "open")
+    if action == "skip":
+        assert decision(db)["reason"] == "the last trade ended after this Opus decision"
+
+
+def test_monday_morning_closes_at_the_open_and_opens_with_the_first_finished_bar(db, config, broker):
+    """28 December in Manila: the market opens at 06:00, and the newest stored bar is from before Christmas."""
+    six_ten, seven_ten = (datetime(2026, 12, 27, hour, 10, tzinfo=UTC) for hour in (22, 23))
+    news = {"event_id": "a", "currency": "USD", "title": "Speech", "impact": "high", "scheduled_at": six_ten.isoformat(),
+            "forecast": None, "previous": None}
+    fx_calendar.record_events(db, [news], six_ten - 24 * HOUR)
+    config.update(instruments=[EUR, GBP], kill_switch_path="no-such-file", blackout_minutes_before=30, blackout_minutes_after=15,
+                  blackout_min_impact="high", max_orders_per_hour=12, max_price_drift_bps=100, expiry_seconds=3600,
+                  gate={"round_trip_cost_bps": 2, "min_effective_days": 100, "recent_days": 60, "null_labels": []})
+    config["learner"]["decided_by"] = "opus"
+    hold(db, broker, {EUR: "short"})
+    for instrument in (EUR, GBP):
+        last_close = seed(db, instrument, end=datetime(2026, 12, 24, 21, tzinfo=UTC))[-1]
+        opus_decides(db, "long", datetime(2026, 12, 27, 0, 37, tzinfo=UTC), instrument=instrument)
+
+    run(db, config, six_ten)
+    *_, close = intents(db)
+    assert (close["action"], close["instrument"], close["lots"], close["reference_price"]) == ("close", EUR, 0.08, last_close)
+    assert decision(db, GBP)["reason"].startswith("stale hourly prices")
+    assert fx_orders.run_dry_run(db, config, six_ten) == {"would_send": 1, "rejected": 1}  # the seeded old open has expired
+    assert db.execute("SELECT decision FROM fx_order_decisions WHERE intent_id = ?", (close["id"],)).fetchone()[0] == "would_send"
+
+    broker.positions = ()
+    for instrument in (EUR, GBP):
+        record_observations(db, [candle(instrument, six_ten.replace(minute=0), 1.07)], observed_at=seven_ten.isoformat())
+    run(db, config, seven_ten)
+    opened = [row for row in intents(db) if row["created_at"] == seven_ten.isoformat()]
+    assert [(row["action"], row["instrument"], row["side"], row["reference_price"]) for row in opened] == [
+        ("open", EUR, "long", 1.07), ("open", GBP, "long", 1.07)]
+    assert fx_orders.run_dry_run(db, config, seven_ten) == {"would_send": 2, "rejected": 0}
+
+
+def test_opus_does_not_plan_a_close_while_the_market_is_closed(db, config, broker):
+    config["learner"]["decided_by"] = "opus"
+    hold(db, broker, {EUR: "short"})
+    seed(db)
+    saturday = datetime(2026, 6, 6, 12, tzinfo=UTC)
+    opus_decides(db, "flat", saturday - 11 * HOUR)
+    run(db, config, saturday)
+    assert decision(db)["action"] == "skip"
+    assert [row["action"] for row in intents(db)] == ["open"]
+
+
+def test_only_opus_can_be_named_as_the_decider(config):
+    config["learner"]["decided_by"] = "opus"
+    fx_learner.validate_config(config)
+    config["learner"]["decided_by"] = "strategy"
+    with pytest.raises(ValueError):
+        fx_learner.validate_config(config)
 
 
 @pytest.mark.parametrize("bad_data", ["stale", "too few", "no spread"])

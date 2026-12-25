@@ -461,6 +461,7 @@ def execute_paper_trade(
     starting_cash: float | None = None,
     size_fraction: float = 1.0,
     leverage: float | None = None,
+    bracket: tuple[float, float] | None = None,
 ) -> Trade | None:
     """Move the paper position to target_side if it is not already there.
 
@@ -473,6 +474,9 @@ def execute_paper_trade(
     Because fee and slippage are charged against notional, both scale with it
     automatically. It defaults to the book's stored value (1x for every book
     that existed before leverage did), so an unleveraged caller is unaffected.
+
+    `bracket` is the stop and target price of a new position. Without it the
+    shared percentages are used.
     """
 
     if price <= 0 or not price == price:  # noqa: PLR0133 - nan-safe without importing math
@@ -515,7 +519,7 @@ def execute_paper_trade(
         qty = deployable / price
         fee_cost = notional * (fee_bps / 10_000.0)
         slippage_cost = notional * (slippage_bps / 10_000.0)
-        stop_price, target_price = _bracket_prices(price, "long", book_leverage)
+        stop_price, target_price = bracket or _bracket_prices(price, "long", book_leverage)
         new_state = PortfolioState(
             predictor=predictor,
             instrument=instrument,
@@ -557,7 +561,7 @@ def execute_paper_trade(
         fee_cost = notional * (fee_bps / 10_000.0)
         slippage_cost = notional * (slippage_bps / 10_000.0)
         new_cash = state.cash + proceeds
-        stop_price, target_price = _bracket_prices(price, "short", book_leverage)
+        stop_price, target_price = bracket or _bracket_prices(price, "short", book_leverage)
         new_state = PortfolioState(
             predictor=predictor,
             instrument=instrument,

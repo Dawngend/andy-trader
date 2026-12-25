@@ -10,7 +10,7 @@ from urllib.request import urlopen
 
 import pytest
 
-from andy_trader import fx_learner, fx_loop
+from andy_trader import fx_learner, fx_loop, opus_trader
 from andy_trader.dashboard import _Handler
 from andy_trader.dashboard_home import home_state
 from andy_trader.store import connect
@@ -98,6 +98,43 @@ def test_crypto_counts_from_the_zero_point_and_explains_the_correction(paths):
         "40-day trend": [0, 50, 100], "Copied bets": [0, 90, 30]}
     assert crypto["separate"] == [{"name": "Separate $500 test book", "result": 7}]
     assert crypto["counting_fixed"] == {"time": last.timestamp(), "change": -60}
+
+
+def test_the_newest_opus_decisions_are_told_in_plain_words(paths):
+    with closing(sqlite3.connect(paths[0])) as crypto, closing(sqlite3.connect(paths[1])) as forex:
+        crypto.execute("INSERT INTO total_pnl_baseline (id, recorded_at, total_pnl) VALUES (1, ?, 0)", (NOW.isoformat(),))
+        _snapshot(crypto, NOW, trend40=0, TOTAL=0)
+        _forex_run(forex, NOW, 100, 100, [])
+        opus_trader.create_decisions_table(crypto)
+        opus_trader.create_decisions_table(forex)
+        yesterday, today = NOW - timedelta(days=1), NOW - timedelta(hours=2)
+        for connection, name, when, target, reason in (
+            (forex, "EUR-USD", yesterday, "long", "old"), (forex, "EUR-USD", today, "short", "The <b>dollar</b> is strong."),
+            (forex, "XAU-USD", today, "flat", "Nothing to see."), (crypto, "BTC-USD", today, "long", "Buyers are back."),
+        ):
+            connection.execute("""
+                INSERT INTO opus_decisions (day, instrument, decided_at, model, effort, evidence_hash, target, conviction,
+                                            probability_up, reason, proves_wrong)
+                VALUES (?, ?, ?, 'm', 'max', '', ?, 0.35, 0.4, ?, 'It turns.')
+            """, (when.date().isoformat(), name, when.isoformat(), target, reason))
+        crypto.commit()
+        forex.commit()
+
+    state = home_state(*paths, NOW)
+    shared = {"time": today.timestamp(), "conviction": 0.35, "proves_wrong": "It turns."}
+    assert state["forex"]["opus"] == [
+        {"name": "EUR/USD", "action": "Sell", "reason": "The <b>dollar</b> is strong.", **shared},
+        {"name": "XAU/USD", "action": "Stay out", "reason": "Nothing to see.", **shared},
+    ]
+    assert state["crypto"]["opus"] == [{"name": "BTC/USD", "action": "Buy", "reason": "Buyers are back.", **shared}]
+
+
+def test_before_the_first_opus_decision_the_page_has_an_empty_list(paths):
+    with closing(sqlite3.connect(paths[0])) as connection:
+        connection.execute("INSERT INTO total_pnl_baseline (id, recorded_at, total_pnl) VALUES (1, ?, 0)", (NOW.isoformat(),))
+        _snapshot(connection, NOW, trend40=0, TOTAL=0)
+        connection.commit()
+    assert home_state(*paths, NOW)["crypto"]["opus"] == []
 
 
 def test_old_moments_are_thinned_and_new_ones_kept(paths):

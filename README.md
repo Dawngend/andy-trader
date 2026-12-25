@@ -106,6 +106,32 @@ ratio divides by zero. The report flags this as `degenerate` rather than returni
 rank a perfect predictor and a useless one identically. With few settled calls, an all-up run is
 common, and it means *not enough evidence*, not *no skill*.
 
+## Daily Opus decisions
+
+`run_opus_trader.py` asks Claude Opus 5.6 once a day for a direction, a conviction and a 5-day probability on
+8 coins and 8 forex instruments. It gets finished prices from the databases and may search the web. Every
+answer is saved before any trade and before its outcome is known, because an AI that reads the news can only
+be judged forward. Code sets every size and limit. The coins trade on paper in their own book. The forex demo
+account follows only when the `learner` part of `config/fx_demo.json` has `"decided_by": "opus"`.
+`python -m andy_trader.opus_trader --report` shows how it is doing and says "too early" before 60 scored days.
+The details are in the [research log](docs/RESEARCH_LOG.md#daily-opus-decisions).
+
+To run it every day at 08:30 Manila time, just after the daily crypto close:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "C:\Windows\System32\conhost.exe" -Argument '--headless "C:\Python314\python.exe" run_opus_trader.py' -WorkingDirectory "D:\Andy Trader"
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName "AndyTrader-Opus" -Action $action -Trigger (New-ScheduledTaskTrigger -Daily -At 8:30AM) -Settings $settings
+```
+
+The paper book checks its stops only when it runs, so it also needs an hourly task that does not ask Claude:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "C:\Windows\System32\conhost.exe" -Argument '--headless "C:\Python314\python.exe" run_opus_trader.py --book-only' -WorkingDirectory "D:\Andy Trader"
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName "AndyTrader-OpusBook" -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At 12:20AM -RepetitionInterval (New-TimeSpan -Hours 1)) -Settings $settings
+```
+
 ## Tests
 
 2,000+ tests. `python -m pytest tests/ -q`. They run offline and take about three minutes.

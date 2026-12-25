@@ -86,6 +86,7 @@ def _forex(connection, now):
         "estimated_until": max(estimated, default=None),
         "notes": {pair: "buy" if side == "long" else "sell" for pair, side in sides.items()},
         "trades": _trades(connection),
+        "opus": _opus(connection),
         "run": _last_run(connection),
         "market_opens": _market_opens(now),
     }
@@ -105,6 +106,21 @@ def _trades(connection):
             "stop": trade["stop"] if trade else None, "target": trade["target"] if trade else None,
         })
     return rows
+
+
+def _opus(connection):
+    """What Opus decided last for each pair or coin, and why."""
+    if not _table_exists(connection, "opus_decisions"):
+        return []
+    actions = {"long": "Buy", "short": "Sell", "flat": "Stay out"}
+    return [
+        {"name": instrument.replace("-", "/"), "time": _seconds(stamp), "action": actions[target],
+         "conviction": conviction, "reason": reason, "proves_wrong": proves_wrong}
+        for instrument, stamp, target, conviction, reason, proves_wrong in connection.execute("""
+            SELECT instrument, decided_at, target, conviction, reason, proves_wrong FROM opus_decisions
+            WHERE day = (SELECT MAX(day) FROM opus_decisions) ORDER BY rowid
+        """)
+    ]
 
 
 def _last_run(connection):
@@ -161,6 +177,7 @@ def _crypto(connection, now):
         "separate": [{"name": dashboard._book_name(group), "result": pnl} for group, pnl in separate.items()],
         "stopped": [{"name": item["name"].replace(" — ", ", "), "decision": item["decision"]}
                     for item in overview["decisions"]],
+        "opus": _opus(connection),
         "counting_fixed": _counting_fixed(every, parts[COPY_BOOK], at_cost),
     }
 

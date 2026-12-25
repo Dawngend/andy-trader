@@ -568,7 +568,7 @@ def _fx_strategy(label: str) -> str:
     settings = dict(item.split("=", 1) for item in args.split(", ") if "=" in item)
     if family == "trend_ma" and {"fast", "slow"} <= settings.keys():
         return f"Moving-average trend ({settings['fast']} and {settings['slow']} hours)"
-    names = {"trend_ma": "Moving-average trend", "momentum": "Momentum",
+    names = {"opus": "Opus decision", "trend_ma": "Moving-average trend", "momentum": "Momentum",
              "breakout": "Price breakout", "mean_reversion": "Return to the average"}
     name = names.get(family, "Other strategy")
     hours = settings.get("lookback") or settings.get("window")
@@ -730,6 +730,7 @@ def _book_name(name: str) -> str:
         "trend_vote": "Trend vote", "probe": "Prediction test (1×)",
         "probe_x10": "Prediction test (10×)", "llm:agent": "AI predictions",
         "model:promoted": "Selected prediction model", "fast:continuation": "Fast price momentum",
+        "opus": "Opus decisions",
     }
     return names.get(name, name.replace("_", " ").replace(":", " ").capitalize())
 

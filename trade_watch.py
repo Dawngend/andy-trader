@@ -31,6 +31,7 @@ MIN_FREE_BYTES = 5_000_000_000
 ERROR_LOGS = {
     "Copy book": ".copy-book.jsonl",
     "Trend book": ".trend-book.jsonl",
+    "Opus decisions": ".opus-book.jsonl",
     "Profit report": ".total-pnl-errors.jsonl",
     "Forex loop": ".fx-loop-errors.jsonl",
 }
@@ -67,8 +68,8 @@ def latest_id(db, table):
 def check_price(db, trade):
     row = db.execute(
         "SELECT close FROM crypto_observations WHERE instrument = ? AND close > 0 "
-        "AND degraded = 0 ORDER BY open_time DESC, first_seen_at DESC LIMIT 1",
-        (trade["instrument"],),
+        "AND degraded = 0 AND open_time <= ? ORDER BY open_time DESC, first_seen_at DESC LIMIT 1",
+        (trade["instrument"], trade["executed_at"]),
     ).fetchone()
     if row is None:
         return problem("price", trade["id"], "No stored close for trade")

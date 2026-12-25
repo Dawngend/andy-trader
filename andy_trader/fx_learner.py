@@ -8,15 +8,15 @@ import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from itertools import pairwise
+from itertools import combinations, pairwise
 from math import fsum, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import fmean, pstdev
 
 from andy_trader import fx_book, fx_demo_config, fx_gate, fx_orders, fx_sizing, fx_strategies, market_calendar
-from andy_trader import mt5_collector, mt5_demo_sender
+from andy_trader import mt5_collector, mt5_demo_sender, opus_trader
 from andy_trader.instruments import get_instrument
 from andy_trader.mt5_demo_sender import _field
 
@@ -29,6 +29,12 @@ _MAX_HOLE_MINUTES = 3 * 60
 # Intents 12 to 19 were closed by hand on 24 Dec 2026 to remove duplicate positions, so their
 # results say nothing about the strategies.
 _FORCED_CLOSES = (12, 19)
+_OPUS_MAX_AGE_MINUTES = 30 * 60
+_OPUS_REASONS = {
+    "open": "Opus decided on this trade.",
+    "close": "Opus changed its decision; wait until the trade closes.",
+    "flat": "Opus decided to stay out.",
+}
 
 
 class _Skip(ValueError):
@@ -43,6 +49,7 @@ class _Pick:
     target: int
     close: float
     daily_move: float
+    problem: str | None = None  # why nothing may open
 
 
 @dataclass(frozen=True)
@@ -65,6 +72,8 @@ def validate_config(config):
         fx_book._require_number(settings, key, positive=True, prefix="learner.")
     if settings["risk_fraction"] > 1:
         raise ValueError("learner.risk_fraction must not exceed 1")
+    if settings.get("decided_by", "opus") != "opus":
+        raise ValueError('learner.decided_by must be "opus" or left out')
 
 
 def init_tables(connection):
@@ -200,6 +209,65 @@ def _pick(connection, instrument, config, now):
     score, label, count, position = best
     return _Pick(label, score, count, position if score > 0 else 0, closes[-1],
                  pstdev(returns[-240:]) * sqrt(24) * closes[-1])
+
+
+def _save_shadows(connection, now, shadows):
+    """Keep the strategy pick of every run where Opus decided instead, so both can be compared later."""
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS fx_learner_shadow (
+            decided_at TEXT NOT NULL, instrument TEXT NOT NULL, label TEXT NOT NULL, score REAL NOT NULL,
+            target INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (decided_at, instrument)
+        )
+    """)
+    connection.executemany("INSERT OR IGNORE INTO fx_learner_shadow VALUES (?, ?, ?, ?, ?, ?)", [
+        (now.isoformat(), name, pick.label, pick.score, pick.target, pick.close) for name, pick in shadows.items()])
+
+
+def _opus_pick(connection, instrument, config, now, shadows):
+    """Opus's newest target, at the prices of the strategy pick. An old decision opens and closes nothing.
+
+    Without fresh prices an open trade can still be closed, because a close needs no price or size from here.
+    """
+    calendar_id = get_instrument(instrument).calendar_id
+    try:
+        pick = shadows[instrument] = _pick(connection, instrument, config, now)
+    except _Skip as exc:
+        if not market_calendar.is_open(calendar_id, now):
+            raise
+        pick = _Pick("", 0.0, 0, 0, _last_close(connection, instrument, config["venue"]), 0.0, problem=str(exc))
+    decision = opus_trader.newest_decision(connection, instrument, now)
+    if decision is None or market_calendar.trading_age_minutes(
+            calendar_id, decision.decided_at, now) > _OPUS_MAX_AGE_MINUTES:
+        raise _Skip("no Opus decision in the last 30 market hours")
+    target = {"long": 1, "short": -1, "flat": 0}[decision.target] if decision.conviction > 0 else 0
+    if _ended_after(connection, instrument, decision.decided_at):
+        pick = replace(pick, problem="the last trade ended after this Opus decision")
+    return replace(pick, label=opus_trader.BOOK, score=decision.conviction, trade_count=0, target=target)
+
+
+def _ended_after(connection, instrument, decided_at):
+    """Tell if a trade ended after the decision by its stop, its target or by hand.
+
+    A trade without a recorded exit counts too: it is still open, or the broker has not reported the exit yet.
+    A close sent by the learner does not count, because a reversal closes first and opens in a later run.
+    """
+    exits = connection.execute("""
+        SELECT t.closed_at FROM fx_order_intents i JOIN fx_demo_fills f ON f.intent_id = i.id
+        LEFT JOIN fx_learner_trades t ON t.intent_id = i.id
+        WHERE i.source = 'fx_learner' AND i.action = 'open' AND i.instrument = ? AND f.position_ticket IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM fx_demo_fills c WHERE c.action = 'close' AND c.position_ticket = f.position_ticket)
+    """, (instrument,)).fetchall()
+    return any(closed_at is None or datetime.fromisoformat(closed_at) >= decided_at for closed_at, in exits)
+
+
+def _last_close(connection, instrument, venue):
+    """The newest stored close, however old. It is only the reference a finished close is compared with."""
+    row = connection.execute("""
+        SELECT close FROM crypto_observations
+        WHERE instrument = ? AND interval = '1h' AND venue = ? AND degraded = 0 AND close > 0
+        ORDER BY open_time DESC, last_seen_at DESC LIMIT 1
+    """, (instrument, venue)).fetchone()
+    return row[0] if row else 0.0
 
 
 def _position_owner(connection, position):
@@ -376,7 +444,7 @@ def _has_sending_open(connection, instrument):
     """, (instrument,)).fetchone() is not None
 
 
-def _plan(connection, config, now, account, instrument, pick, positions, blocked, units, allow_opens):
+def _plan(connection, config, now, account, instrument, pick, positions, blocked, exposures, allow_opens):
     leverage = min(_field(account, "leverage"), config["max_leverage"])
     if len(positions) > 1:
         raise _Skip("multiple learner positions on symbol; close is ambiguous")
@@ -393,18 +461,21 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
         return "flat", "nonpositive best score" if pick.score <= 0 else "strategy target is flat"
     if not allow_opens:
         raise _Skip("broker clock mismatch")
+    if pick.problem:
+        raise _Skip(pick.problem)
     if _has_sending_open(connection, instrument):
         raise _Skip("previous open order is awaiting confirmation")
 
-    proposed = dict(units)
-    proposed[instrument] = units[instrument] + pick.target
-    breached = fx_gate.check_exposure(fx_gate.net_currency_exposure(proposed), config["exposure_cap_units"])
-    if breached:
-        raise _Skip(f"exposure cap exceeded for {', '.join(sorted(breached))}")
+    for units in exposures:
+        proposed = {**units, instrument: units[instrument] + pick.target}
+        breached = fx_gate.check_exposure(fx_gate.net_currency_exposure(proposed), config["exposure_cap_units"])
+        if breached:
+            raise _Skip(f"exposure cap exceeded for {', '.join(sorted(breached))}")
     lots, stop, target = _order_size(connection, instrument, pick, _field(account, "equity"), config)
     _intent(connection, config, now, leverage, instrument, pick.label, "open", pick.target, lots, stop, target,
             pick.close)
-    units[instrument] += pick.target
+    # This order can be rejected too, so later ones must fit with it and without it.
+    exposures += [Counter({**units, instrument: units[instrument] + pick.target}) for units in exposures]
     return "open", "positive score and no learner position"
 
 
@@ -438,25 +509,38 @@ def run_once(connection, config, now, server_utc_offset_hours):
     mt5_demo_sender.init_tables(connection)
     mt5_collector.initialize_spec_table(connection)
     account, positions, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours)
-    units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
+    opus_decides = "decided_by" in config["learner"]
+    if opus_decides:
+        opus_trader.create_decisions_table(connection)
     picks = {}
+    shadows = {}
     skips = {}
     for name in config["instruments"]:
         try:
-            picks[name] = _pick(connection, name, config, now)
+            picks[name] = _opus_pick(connection, name, config, now, shadows) if opus_decides \
+                else _pick(connection, name, config, now)
         except _Skip as exc:
             skips[name] = str(exc)
 
+    # Each close of this run can still fail, so a new trade must fit whichever of them succeed.
+    units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
+    closing = [name for name, pick in picks.items() if len(held[name]) == 1 and units[name] != pick.target]
+    exposures = [Counter({name: count for name, count in units.items() if name not in closed})
+                 for number in range(len(closing) + 1) for closed in combinations(closing, number)]
     counts = Counter()
     with connection:
+        if opus_decides:
+            _save_shadows(connection, now, shadows)
         for name, reason in skips.items():
             _log(connection, now, name, None, "skip", reason)
             counts["skip"] += 1
         for name, pick in sorted(picks.items(), key=lambda item: (-item[1].score, item[0])):
             try:
                 action, reason = _plan(connection, config, now, account, name, pick, held[name],
-                                       config["symbol_map"][name] in blocked, units,
+                                       config["symbol_map"][name] in blocked, exposures,
                                        allow_opens=server_utc_offset_hours is not None)
+                if opus_decides:
+                    reason = _OPUS_REASONS.get(action, reason)
             except _Skip as exc:
                 action, reason = "skip", str(exc)
             _log(connection, now, name, pick, action, reason)
