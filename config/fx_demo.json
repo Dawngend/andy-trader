@@ -116,6 +116,7 @@
   "daily_loss_cap": 3000.0,
   "reconcile_after_seconds": 600.0,
   "learner": {
+    "decided_by": "opus",
     "bars": 1500,
     "half_life_bars": 240,
     "trade_weight": 3.0,
