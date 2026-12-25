@@ -582,6 +582,27 @@ def test_a_stop_needs_a_finished_minute_of_the_right_venue_that_was_stored_by_no
     assert [side for side, _ in book_trades(crypto)] == ["long", "flat"]
 
 
+@pytest.mark.parametrize("bar_comes_late", [False, True])
+def test_a_stop_ends_the_trade_when_it_was_touched_so_later_funding_is_not_paid(crypto, paths, bar_comes_late):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("long"))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    eight = NOW.replace(minute=0) + 8 * HOUR
+    touched, stored = eight - 5 * MINUTE, eight + 20 * MINUTE if bar_comes_late else eight - 4 * MINUTE
+    minute(crypto, touched, (100, 100, 90, 95), stored)
+    set_funding(crypto, BTC, eight, 0.001)
+    store(crypto, BTC, "1h", eight, 95, eight + 3 * MINUTE)
+    for minutes in (5, 30):
+        quote(crypto, 95, eight + minutes * MINUTE, [BTC])
+        opus_trader.run_book(crypto, eight + minutes * MINUTE)
+
+    assert crypto.execute("SELECT executed_at FROM paper_trades ORDER BY id DESC").fetchone()[0] == (touched + MINUTE).isoformat()
+    assert crypto.execute("SELECT COUNT(*) FROM opus_funding").fetchone()[0] == 0
+    (_, move, cost), = opus_trader.book_trades(crypto)
+    assert held(crypto).cash - STARTING_CASH == pytest.approx(move - cost)
+
+
 def test_a_position_is_never_saved_with_another_stop_than_its_own(crypto, paths):
     seed_history(crypto, BTC)
     crypto.execute("CREATE TABLE seen (stop REAL, target REAL)")

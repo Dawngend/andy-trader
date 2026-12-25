@@ -465,8 +465,8 @@ def run_book(connection, now):
     for coin in COINS:
         get_or_create_state(connection, predictor=BOOK, instrument=coin, starting_cash=STARTING_CASH, leverage=1.0,
                             now_iso=now_iso)
-        charge_funding(connection, coin, now)
         close_at_stop(connection, coin, now)
+        charge_funding(connection, coin, now)
         price = fresh_price(connection, coin, now)
         if price is None:
             unpriced.append(coin)
@@ -494,17 +494,29 @@ def close_at_stop(connection, coin, now):
     if state.position_qty == 0:
         return
     lowest, highest = sorted((state.stop_price, state.target_price))
-    for opened, high, low, _ in finished_bars(connection, coin, "1m", datetime.fromisoformat(state.entry_at), now).values():
+    bars = finished_bars(connection, coin, "1m", datetime.fromisoformat(state.entry_at), now)
+    for closed_at, (opened, high, low, _) in bars.items():
         if lowest < low and high < highest:
             continue
         if not lowest < opened < highest:
-            price = opened
+            price, closed_at = opened, closed_at - BARS["1m"][0]
         elif low <= state.stop_price <= high:
             price = state.stop_price
         else:
             price = state.target_price
-        _trade(connection, coin, "flat", price, now.isoformat(), "stop or target reached")
+        _give_back_funding(connection, coin, closed_at)
+        _trade(connection, coin, "flat", price, closed_at.isoformat(), "stop or target reached")
         return
+
+
+def _give_back_funding(connection, coin, closed_at):
+    """A minute bar can be stored late, after the book paid funding for a time when the trade was already closed."""
+    match = "FROM opus_funding WHERE instrument = ? AND funding_time >= ?", (coin, closed_at.isoformat())
+    with connection:
+        amount = connection.execute(f"SELECT total(amount) {match[0]}", match[1]).fetchone()[0]
+        connection.execute("UPDATE paper_portfolio_state SET cash = cash - ? WHERE predictor = ? AND instrument = ?",
+                           (amount, BOOK, coin))
+        connection.execute(f"DELETE {match[0]}", match[1])
 
 
 def _equity_yesterday(connection, coin, now):
