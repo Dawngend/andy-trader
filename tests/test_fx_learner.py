@@ -30,7 +30,7 @@ class DemoTerminal:
     DEAL_ENTRY_OUT_BY = 3
 
     def __init__(self):
-        self.account = SimpleNamespace(trade_mode=0, leverage=200, equity=50_000, currency="USD")
+        self.account = SimpleNamespace(trade_mode=0, leverage=200, balance=50_100, equity=50_000, currency="USD")
         self.positions = ()
         self.history = {}
         self.shutdowns = 0
@@ -132,7 +132,7 @@ def intents(db):
 
 def position(intent, *, comment=None, volume=0.08):
     return SimpleNamespace(ticket=81, magic=MAGIC, symbol=intent["instrument"].replace("-", ""),
-                           type=0 if intent["side"] == "long" else 1, volume=volume,
+                           type=0 if intent["side"] == "long" else 1, volume=volume, profit=-90.0, swap=-10.0,
                            comment=f"fxi{intent['id']}" if comment is None else comment)
 
 
@@ -384,7 +384,7 @@ def test_unmapped_position_blocks_only_its_symbol(db, config, broker):
     for instrument in config["instruments"]:
         seed(db, instrument)
     broker.positions = (SimpleNamespace(ticket=123, magic=MAGIC, symbol="EURUSD", type=0,
-                                        volume=0.1, comment="fxi999"),)
+                                        volume=0.1, profit=0.0, swap=0.0, comment="fxi999"),)
     run(db, config)
     assert decision(db)["action"] == "skip"
     assert decision(db)["reason"]
@@ -613,3 +613,15 @@ def test_trade_held_over_a_weekend_is_scored_by_market_hours(db, config):
     total, weight, _ = fx_learner._trade_evidence(db, EUR, closed, config["learner"])["strategy A"]
     assert weight == 3 * 4  # trade_weight x 4 market hours, not 52 clock hours
     assert total == pytest.approx(weight * 0.0008 / 4)
+
+
+def test_every_run_saves_the_account_and_its_own_trades_once(db, config, broker):
+    broker.positions = (
+        SimpleNamespace(ticket=5, magic=MAGIC, symbol="EURUSD", type=1, volume=0.2, profit=-30.0, swap=-1.5, comment=""),
+        SimpleNamespace(ticket=6, magic=MAGIC + 1, symbol="GBPUSD", type=0, volume=0.2, profit=9.0, swap=0.0, comment=""),
+    )
+    run(db, config)
+    run(db, config)
+    assert [tuple(row) for row in db.execute("SELECT balance, equity, estimated FROM fx_account_history")] == [(50_100, 50_000, 0)]
+    assert [tuple(row) for row in db.execute("SELECT ticket, instrument, side, volume, profit FROM fx_position_history")] == [
+        (5, EUR, "short", 0.2, -31.5)]

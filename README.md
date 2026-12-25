@@ -339,7 +339,10 @@ current database contains one `baseline:momentum` BTC-USD portfolio at its
 $10,000 starting value, flat, with zero trades. That is setup state, not a
 performance result.
 
-CT-09 serves the same database on localhost only. It shows collection health,
+CT-09 serves the same database on localhost only. The first page (`/`) shows the
+forex demo account and the crypto paper books side by side: what each made or
+lost, its line over time, and which trades or books it comes from. Slide along
+the line to see any earlier moment. `/details` shows collection health,
 prices, predictions, calibration, model promotion decisions, and paper equity.
 It does not place trades. The score display and CLI exclude, and explicitly
 count, predictions whose call-time reference data exceeded the configured

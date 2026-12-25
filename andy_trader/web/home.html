@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Andy Trader</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 3h6v4H8z' fill='%23339977'/%3E%3Cpath d='M2 9h6v4H2z' fill='%23d0605a'/%3E%3C/svg%3E">
+<style>
+@font-face { font-family: Figtree; src: url(/figtree.woff2) format("woff2"); font-weight: 300 900; font-display: swap; }
+
+:root {
+  --bg: #fbfcfc; --ink: #14211d; --muted: #5a6965; --line: #dde4e2;
+  --gain: #0e7a5b; --loss: #b63a33; --gain-wash: #0e7a5b1c; --loss-wash: #b63a331a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c2225; --ink: #edf2f0; --muted: #9daba7; --line: #353f42;
+    --gain: #5ec79f; --loss: #f28b80; --gain-wash: #5ec79f24; --loss-wash: #f28b8022;
+  }
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; max-width: 84rem; padding: 2rem clamp(1.25rem, 4vw, 3.5rem) 4rem;
+  background: var(--bg); color: var(--ink);
+  font: 400 1rem/1.5 Figtree, "Segoe UI", sans-serif; font-variant-numeric: tabular-nums;
+}
+::selection { background: var(--ink); color: var(--bg); }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; border-radius: 4px; }
+h1, h2, h3, p, ul { margin: 0; padding: 0; }
+ul { list-style: none; }
+
+header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 2rem; margin-bottom: 3rem; }
+h1 { font-size: 1rem; font-weight: 600; }
+header p, footer { color: var(--muted); font-size: .9375rem; }
+
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr)); gap: 4rem clamp(3rem, 7vw, 7rem); }
+section { min-width: 0; }
+
+.top { display: flex; justify-content: space-between; align-items: center; min-height: 2rem; }
+h2 { font-size: 1.25rem; font-weight: 600; }
+.amount { font-size: 4rem; font-weight: 600; line-height: 1.1; letter-spacing: -.03em; margin: .25rem 0 .25rem -.04em; }
+.sentence { color: var(--muted); min-height: 1.5rem; }
+.gain { color: var(--gain); }
+.loss { color: var(--loss); }
+
+.ranges { display: flex; gap: .25rem; }
+.ranges button {
+  font: inherit; font-size: .875rem; color: var(--muted); background: none; border: 0; border-radius: 99px;
+  padding: .25rem .75rem; min-height: 2rem; cursor: pointer; transition: color .15s, background-color .15s;
+}
+.ranges button:hover { color: var(--ink); }
+.ranges button[aria-pressed=true] { color: var(--ink); background: var(--line); font-weight: 500; }
+
+.chart { position: relative; height: 12rem; margin-top: 1.5rem; cursor: crosshair; touch-action: pan-y; }
+.chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart path { vector-effect: non-scaling-stroke; }
+.curve { fill: none; stroke: var(--ink); stroke-width: 1.75; stroke-linejoin: round; }
+.above { fill: var(--gain-wash); }
+.below { fill: var(--loss-wash); }
+.zero { position: absolute; left: 0; right: 0; border-top: 1px solid var(--muted); opacity: .55; }
+.zero-label { position: absolute; right: 0; font-size: .8125rem; color: var(--muted); line-height: 1.6; }
+.zero-label.over { transform: translateY(-100%); }
+.cursor { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--muted); }
+.dot { position: absolute; width: .75rem; height: .75rem; margin: -.375rem; border-radius: 50%; background: var(--ink); border: 2px solid var(--bg); }
+.dot.gain { background: var(--gain); }
+.dot.loss { background: var(--loss); }
+.mark { position: absolute; bottom: 0; padding-right: .5rem; border-right: 1px solid var(--muted); font-size: .8125rem; color: var(--muted); transform: translateX(-100%); white-space: nowrap; }
+.ends { display: flex; justify-content: space-between; gap: 1rem; margin-top: .5rem; font-size: .875rem; color: var(--muted); }
+.ends span { white-space: nowrap; }
+
+h3 { font-size: 1rem; font-weight: 600; margin-top: 2.25rem; margin-bottom: .5rem; }
+.parts li { display: grid; grid-template-columns: 11.5rem 1fr 4.5rem; align-items: center; column-gap: 1rem; height: 2.125rem; }
+.parts .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.parts small { font-size: .875rem; color: var(--muted); margin-left: .375rem; }
+.parts .value { text-align: right; font-weight: 500; }
+.bar { position: relative; height: 100%; }
+.bar::before { content: ""; position: absolute; top: 0; bottom: 0; left: var(--axis); border-left: 1px solid var(--line); }
+.bar i { position: absolute; top: 50%; height: .625rem; margin-top: -.3125rem; border-radius: 2px; background: currentColor; min-width: 2px; }
+.settled .bar i { transition: left .2s ease-out, width .2s ease-out; }
+
+.status { margin-top: 1.75rem; color: var(--muted); font-size: .9375rem; }
+.status.loss { color: var(--loss); font-weight: 500; }
+details { margin-top: 1rem; border-top: 1px solid var(--line); }
+details + details { margin-top: 0; }
+summary { padding: .75rem 0; font-weight: 500; cursor: pointer; }
+summary:hover { color: var(--muted); }
+.scroll { overflow-x: auto; padding-bottom: 1rem; }
+table { border-collapse: collapse; width: 100%; font-size: .9375rem; }
+th { text-align: left; font-weight: 400; color: var(--muted); padding: 0 1.25rem .375rem 0; white-space: nowrap; }
+td { vertical-align: top; padding: .5rem 1.25rem .5rem 0; border-top: 1px solid var(--line); }
+td small { display: block; font-size: .875rem; color: var(--muted); }
+th.n, td.n { text-align: right; white-space: nowrap; }
+th:last-child, td:last-child { padding-right: 0; }
+.plain { padding-bottom: 1rem; max-width: 65ch; }
+
+footer { margin-top: 4rem; }
+a { color: inherit; text-underline-offset: .2em; }
+a:hover { color: var(--ink); }
+
+@media (max-width: 32rem) {
+  header { margin-bottom: 2rem; }
+  .amount { font-size: 3.25rem; }
+  .parts li { grid-template-columns: 10.25rem 1fr 4rem; column-gap: .5rem; }
+  .parts small { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .settled .bar i { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Andy Trader</h1>
+  <p id="updated">Practice money only.</p>
+</header>
+<main>
+  <section id="forex" aria-labelledby="forex-title"><div class="top"><h2 id="forex-title">Forex</h2></div><p class="sentence">Reading the account.</p></section>
+  <section id="crypto" aria-labelledby="crypto-title"><div class="top"><h2 id="crypto-title">Crypto</h2></div><p class="sentence">Reading the account.</p></section>
+</main>
+<footer><a href="/details">All technical details</a></footer>
+
+<script>
+"use strict";
+const HOUR = 3600, DAY = 24 * HOUR;
+const manila = options => new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Manila", ...options });
+const dayFormat = manila({ day: "numeric", month: "short" });
+const timeFormat = manila({ day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const clockFormat = manila({ hour: "2-digit", minute: "2-digit" });
+const opensFormat = manila({ weekday: "long", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const at = (format, seconds) => format.format(new Date(seconds * 1000));
+
+function money(amount, sign = true) {
+  const rounded = Math.round(Math.abs(amount));
+  const mark = rounded === 0 || !sign ? "" : amount < 0 ? "−" : "+";
+  return `${mark}$${rounded.toLocaleString("en-US")}`;
+}
+const tone = amount => Math.round(amount) === 0 ? "" : amount < 0 ? "loss" : "gain";
+
+function el(tag, className, ...children) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children);
+  return node;
+}
+
+// One account: the amount, its line over time, and the parts that add up to it.
+class Account {
+  constructor(id, describe, extras) {
+    this.section = document.getElementById(id);
+    this.title = this.section.querySelector("h2").textContent;
+    this.describe = describe;
+    this.extras = extras;
+    this.range = Infinity;
+    this.open = new Set();
+  }
+
+  load(data) {
+    if (this.scrubbing) return;
+    this.data = data;
+    this.draw();
+  }
+
+  draw() {
+    const { section, data } = this;
+    const hadFocus = section.contains(document.activeElement) && document.activeElement.className;
+    section.querySelectorAll(":scope > :not(.top)").forEach(node => node.remove());
+    section.querySelector(".ranges")?.remove();
+    if (data.message) { section.append(el("p", "sentence", data.message)); return; }
+
+    this.last = data.times.length - 1;
+    this.first = Math.max(0, data.times.findIndex(t => t >= data.times[this.last] - this.range));
+    this.amount = el("p", "amount");
+    this.sentence = el("p", "sentence");
+    section.append(this.amount, this.sentence);
+    this.drawRanges();
+    if (this.last > this.first) this.drawChart();
+    else section.append(el("p", "status", "The line starts after two checks."));
+    this.drawParts();
+    section.append(...this.extras(data, this));
+    this.show(this.last);
+    if (hadFocus) section.querySelector(`.${hadFocus.split(" ")[0]}`)?.focus();
+  }
+
+  drawRanges() {
+    const { times } = this.data;
+    const span = times[this.last] - times[0];
+    if (span < 7 * DAY) return;
+    const group = el("div", "ranges");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", `${this.title} period`);
+    for (const [name, range] of [["7 days", 7 * DAY], ["30 days", 30 * DAY], ["All", Infinity]]) {
+      if (range !== Infinity && range >= span) continue;
+      const button = el("button", "", name);
+      button.type = "button";
+      button.setAttribute("aria-pressed", range === this.range);
+      button.addEventListener("click", () => {
+        this.range = range;
+        this.draw();
+        [...this.section.querySelectorAll(".ranges button")].find(b => b.textContent === name).focus();
+      });
+      group.append(button);
+    }
+    this.section.querySelector(".top").append(group);
+  }
+
+  drawChart() {
+    const { data, first, last } = this;
+    const times = data.times.slice(first, last + 1), total = data.total.slice(first, last + 1);
+    const low = Math.min(0, ...total), high = Math.max(0, ...total), room = (high - low || 1) * .08;
+    const x = t => (t - times[0]) / (times.at(-1) - times[0]) * 1000;
+    const y = v => (high + room - v) / (high - low + 2 * room) * 100;
+    this.x = i => x(data.times[i]) / 10;
+    this.y = i => y(data.total[i]);
+
+    const line = total.map((v, i) => `${i ? "L" : "M"}${x(times[i]).toFixed(1)} ${y(v).toFixed(2)}`).join("");
+    const area = `${line}L1000 ${y(0)}L0 ${y(0)}Z`;
+    const id = this.section.id;
+    const holder = el("div");
+    holder.innerHTML = `<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
+      <clipPath id="${id}-up"><rect width="1000" height="${y(0)}"/></clipPath>
+      <clipPath id="${id}-down"><rect y="${y(0)}" width="1000" height="${100 - y(0)}"/></clipPath>
+      <path class="above" clip-path="url(#${id}-up)" d="${area}"/><path class="below" clip-path="url(#${id}-down)" d="${area}"/>
+      <path class="curve" d="${line}"/></svg>`;
+
+    this.cursor = el("div", "cursor");
+    this.dot = el("div", "dot");
+    const zero = el("div", "zero"), zeroLabel = el("span", "zero-label", "$0");
+    zero.style.top = zeroLabel.style.top = `${y(0)}%`;
+    // The label sits on the side of the $0 line that the end of the curve leaves free.
+    const end = total.slice(-Math.ceil(total.length / 8));
+    zeroLabel.classList.toggle("over", end.reduce((sum, v) => sum + v, 0) <= 0);
+    this.chart = el("div", "chart", zero, holder.firstChild, this.cursor, this.dot, zeroLabel);
+    const fixed = data.counting_fixed;
+    if (fixed && fixed.time > times[0]) {
+      const mark = el("span", "mark", "Counting fixed");
+      mark.style.left = `${x(fixed.time) / 10}%`;
+      this.chart.append(mark);
+    }
+    this.hint = el("span", "", "Slide to see what moved it");
+    this.section.append(this.chart, el("div", "ends", el("span", "", at(times.at(-1) - times[0] < 2 * DAY ? timeFormat : dayFormat, times[0])), this.hint, el("span", "", "Now")));
+    this.listen();
+  }
+
+  listen() {
+    const { chart, first, last } = this;
+    chart.tabIndex = 0;
+    chart.setAttribute("role", "slider");
+    chart.setAttribute("aria-label", `${this.title} over time`);
+    chart.setAttribute("aria-valuemin", first);
+    chart.setAttribute("aria-valuemax", last);
+    const move = event => {
+      const box = chart.getBoundingClientRect();
+      const { times } = this.data;
+      const t = times[first] + (event.clientX - box.left) / box.width * (times[last] - times[first]);
+      let i = times.findIndex((time, index) => index >= first && time >= t);
+      if (i < 0) i = last;
+      if (i > first && t - times[i - 1] < times[i] - t) i -= 1;
+      this.scrub(i);
+    };
+    chart.addEventListener("pointerdown", move);
+    chart.addEventListener("pointermove", move);
+    chart.addEventListener("pointerleave", () => this.rest());
+    chart.addEventListener("blur", () => this.rest());
+    chart.addEventListener("keydown", event => {
+      const jump = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, PageDown: -12, PageUp: 12, Home: -Infinity, End: Infinity }[event.key];
+      if (event.key === "Escape") this.rest();
+      if (jump === undefined) return;
+      event.preventDefault();
+      this.scrub(Math.min(last, Math.max(first, this.index + jump)));
+    });
+  }
+
+  scrub(i) { this.scrubbing = true; this.show(i); }
+  rest() { this.scrubbing = false; this.show(this.last); }
+
+  drawParts() {
+    const { data, first, last } = this;
+    const all = data.parts.flatMap(part => part.values.slice(first, last + 1));
+    const low = Math.min(0, ...all), high = Math.max(0, ...all), span = high - low || 1;
+    this.scale = { low, span };
+    this.partsTitle = el("h3");
+    this.list = el("ul", "parts");
+    this.list.style.setProperty("--axis", `${-low / span * 100}%`);
+    this.rows = [...data.parts].sort((a, b) => b.values[last] - a.values[last]).map(part => {
+      const bar = el("i"), value = el("span", "value"), note = data.notes[part.name];
+      const name = el("span", "name", part.name, ...(note ? [el("small", "", note)] : []));
+      name.title = part.name;
+      this.list.append(el("li", "", name, el("span", "bar", bar), value));
+      return { part, bar, value };
+    });
+    this.section.append(this.partsTitle, this.list);
+  }
+
+  // Show one moment: the newest one at rest, any other while sliding.
+  show(i) {
+    this.index = i;
+    const { data } = this, total = data.total[i], now = i === this.last && !this.scrubbing;
+    this.amount.textContent = money(total);
+    this.amount.className = `amount ${tone(total)}`;
+    this.sentence.textContent = now ? this.describe(data) : at(timeFormat, data.times[i]);
+    this.partsTitle.textContent = `Where the ${money(total)} comes from`;
+    this.list.classList.toggle("settled", now);
+    for (const { part, bar, value } of this.rows) {
+      const amount = part.values[i];
+      bar.style.left = `${(Math.min(0, amount) - this.scale.low) / this.scale.span * 100}%`;
+      bar.style.width = `${Math.abs(amount) / this.scale.span * 100}%`;
+      bar.className = tone(amount);
+      bar.hidden = Math.round(amount) === 0;
+      value.textContent = money(amount);
+      value.className = `value ${tone(amount)}`;
+    }
+    if (!this.chart) return;
+    this.cursor.hidden = now;
+    this.cursor.style.left = this.dot.style.left = `${this.x(i)}%`;
+    this.dot.style.top = `${this.y(i)}%`;
+    this.dot.className = `dot ${tone(total)}`;
+    this.hint.style.visibility = now ? "" : "hidden";
+    this.chart.setAttribute("aria-valuenow", i);
+    this.chart.setAttribute("aria-valuetext", `${at(timeFormat, data.times[i])}: ${money(total)}`);
+  }
+
+  // A part that opens on click. It stays open when the page refreshes itself.
+  more(name, ...content) {
+    const details = el("details", "", el("summary", "", name), ...content);
+    details.open = this.open.has(name);
+    details.addEventListener("toggle", () => details.open ? this.open.add(name) : this.open.delete(name));
+    return details;
+  }
+}
+
+function table(heads, rows) {
+  const row = (tag, cells) => el("tr", "", ...cells.map(([content, className]) => el(tag, className, ...[content].flat())));
+  return el("div", "scroll", el("table", "", el("thead", "", row("th", heads)), el("tbody", "", ...rows.map(cells => row("td", cells)))));
+}
+
+function status(lastCheck, limit, problem, extra = "") {
+  const late = Date.now() / 1000 - lastCheck > limit;
+  const text = problem || (late ? `No check since ${at(timeFormat, lastCheck)}. The trader may have stopped.` : `Last check ${at(clockFormat, lastCheck)}.${extra}`);
+  return el("p", problem || late ? "status loss" : "status", text);
+}
+
+const price = value => value === null ? "" : Number(value.toPrecision(6)).toString();
+
+const forex = new Account("forex",
+  data => `The demo account is at ${money(data.account, false)}. It started with ${money(data.start, false)}.`,
+  (data, account) => {
+    const { run } = data, closed = data.market_opens ? ` The market is closed until ${at(opensFormat, data.market_opens)}.` : "";
+    const nodes = [status(run ? run.time : data.times.at(-1), 2 * HOUR, run?.failed.length ? `The last run had a problem in: ${run.failed.join(", ")}.` : "", closed)];
+    if (data.trades.length) nodes.push(account.more("Trades and stops", table(
+      [["Pair"], ["Trade"], ["Stops at", "n"], ["Last decision"]],
+      data.trades.map(t => [[t.pair], [[t.trade, el("small", "", t.strategy)]], [t.stop === null ? "" : [price(t.stop), el("small", "", `profit at ${price(t.target)}`)], "n"],
+        [[t.action, ...(t.action === "Keep open" ? [] : [el("small", "", t.reason)])]]]))));
+    if (data.estimated_until) nodes.push(account.more("About this line", el("p", "plain",
+      `Up to ${at(timeFormat, data.estimated_until)} the line is worked out from the broker's prices. After that it is the real account value, saved every hour.`)));
+    return nodes;
+  });
+
+const crypto = new Account("crypto",
+  data => `Made or lost on paper since ${at(dayFormat, data.times[0])}.`,
+  (data, account) => {
+    const nodes = [status(data.times.at(-1), 2 * HOUR, "")];
+    if (data.stopped.length) nodes.push(account.more("Strategies it stopped", table([["Strategy"], ["Why"]], data.stopped.map(s => [[s.name], [s.decision]]))));
+    if (data.separate.length) nodes.push(account.more("Separate tests, not counted above", table([["Test"], ["Result", "n"]],
+      data.separate.map(s => [[s.name], [el("span", tone(s.result), money(s.result)), "n"]]))));
+    if (data.counting_fixed) nodes.push(account.more("About this line", el("p", "plain",
+      `On ${at(dayFormat, data.counting_fixed.time)} copied bets that are still open started to count at what they can be sold for. That moved the line by ${money(data.counting_fixed.change)} at once. It is a correction, not a new trade.`)));
+    return nodes;
+  });
+
+async function refresh() {
+  const updated = document.getElementById("updated");
+  try {
+    const response = await fetch("/api/home", { cache: "no-store" });
+    if (!response.ok) throw new Error(response.status);
+    const state = await response.json();
+    forex.load(state.forex);
+    crypto.load(state.crypto);
+    updated.textContent = `Practice money only. Updated ${at(clockFormat, state.now)}.`;
+    updated.className = "";
+  } catch (error) {
+    updated.textContent = "Andy Trader does not answer. Start the AndyTrader-Dashboard task, then reload this page.";
+    updated.className = "loss";
+  }
+}
+refresh();
+setInterval(refresh, 60_000);
+</script>
+</body>
+</html>

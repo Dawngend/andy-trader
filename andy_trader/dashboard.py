@@ -1,9 +1,10 @@
 """Local, real-time, read-only monitor for Andy Trader.
 
-Serves one page over plain HTTP on 127.0.0.1, never the network -- this reads
-your live trading database and has no reason to ever leave your machine.
+Serves plain HTTP on 127.0.0.1, never the network -- this reads your live
+trading database and has no reason to ever leave your machine. `/` is the simple
+page (`dashboard_home.py`, `web/home.html`), `/details` has everything below.
 
-**What this shows and what it does not.** Forex demo trades, crypto paper books,
+**What the details page shows and what it does not.** Forex demo trades, crypto paper books,
 live collected prices, logged and settled predictions, the Brier-skill
 scoreboard, the model registry, and the older paper portfolio charts. Every
 dollar shown is simulated; the dashboard never connects to a trading terminal.
@@ -38,6 +39,7 @@ from andy_trader.store import (
 from andy_trader.total_pnl import _table_exists, collect_all_groups, format_money, get_baseline
 
 DEFAULT_PORT = 8787
+WEB_FILES = Path(__file__).with_name("web")
 STATE_CACHE_SECONDS = 60  # one full read of the 2 GB database takes about 20 seconds
 RECENT_PREDICTIONS_LIMIT = 40
 RECENT_REGISTRY_LIMIT = 20
@@ -666,6 +668,8 @@ def _fx_decisions(connection: sqlite3.Connection) -> list[dict[str, str]]:
         "strategy target is flat": "The strategy calls for no trade.",
         "positive score and no learner position": "The strategy scored above zero and has no open trade.",
         "below minimum lot": "The trade would be smaller than the broker allows.",
+        "stale hourly prices: newest bar ended more than two hours ago":
+            "No new price for over two hours, usually because the market is closed.",
     }
     return [
         {"pair": pair.replace("-", "/"), "time": _manila(stamp),
@@ -926,6 +930,7 @@ _PAGE = """<!doctype html>
       </section>
     </div>
   </section>
+  <p><a href="/" style="color:inherit">Back to the simple page</a></p>
   <h1>Andy Trader &mdash; Live Monitor <span class="badge">PAPER &middot; SIMULATED CAPITAL &middot; REAL MARKET</span></h1>
   <div class="sub">Real prices, real predictions, real settlement, simulated cash and positions only &mdash; nothing here ever touches a real exchange account.</div>
   <div id="err"></div>
@@ -1582,33 +1587,33 @@ class _Handler(BaseHTTPRequestHandler):
                 handler.state_time = time.monotonic()
             return handler.state_body
 
-    def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/" or self.path == "":
-            body = _PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if self.path == "/api/state":
-            try:
-                body = self._state()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except Exception as exc:  # noqa: BLE001 - surface any failure to the page
-                body = json.dumps({"error": str(exc)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            return
-        self.send_response(404)
+    def _home(self) -> bytes:
+        from andy_trader.dashboard_home import home_state
+
+        state = home_state(self.database_path, self.database_path.with_name("fx_demo.db"), datetime.now(UTC))
+        return json.dumps(_json_safe(state)).encode("utf-8")
+
+    def _send(self, status: int, content_type: str, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path in ("/", ""):
+            self._send(200, "text/html; charset=utf-8", (WEB_FILES / "home.html").read_bytes())
+        elif self.path == "/details":
+            self._send(200, "text/html; charset=utf-8", _PAGE.encode("utf-8"))
+        elif self.path == "/figtree.woff2":
+            self._send(200, "font/woff2", (WEB_FILES / "figtree.woff2").read_bytes())
+        elif self.path in ("/api/home", "/api/state"):
+            try:
+                self._send(200, "application/json", self._home() if self.path == "/api/home" else self._state())
+            except Exception as exc:  # noqa: BLE001 - surface any failure to the page
+                self._send(500, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
+        else:
+            self._send(404, "text/plain; charset=utf-8", b"Not found")
 
 
 def run(database_path: Path, port: int = DEFAULT_PORT) -> None:
