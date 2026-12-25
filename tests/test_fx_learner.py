@@ -379,6 +379,32 @@ def test_an_open_must_fit_the_cap_even_if_an_earlier_open_is_rejected(db, config
     assert decision(db, "AUD-USD")["reason"].startswith("exposure cap exceeded for")
 
 
+@pytest.mark.parametrize("exit_hours_ago, own_close, action", [
+    (1, False, "skip"),  # a stop after the decision, first recorded in this run
+    (None, False, "skip"),  # the trade is gone, but the broker's history does not show the exit yet
+    (3, False, "open"),  # a stop from before the decision
+    (1, True, "open"),  # the learner closed it itself to follow this decision
+])
+def test_opus_opens_a_pair_only_on_a_decision_from_after_its_last_exit(db, config, broker, exit_hours_ago, own_close, action):
+    seed(db)
+    hold(db, broker, {EUR: "short"})
+    order, = intents(db)
+    fill(db, order)
+    broker.positions = ()
+    if exit_hours_ago:
+        broker.history[81] = (deal(NOW - 5 * HOUR, 0, 0.08, 1.05), deal(NOW - exit_hours_ago * HOUR, 1, 0.08, 1.06))
+    if own_close:
+        db.execute("""INSERT INTO fx_demo_fills (intent_id, position_ticket, symbol, side, action, volume, fill_price, retcode, filled_at)
+                      VALUES (999, 81, 'EURUSD', 'short', 'close', 0.08, 1.06, 10009, ?)""", (NOW.isoformat(),))
+    config["learner"]["decided_by"] = "opus"
+    opus_decides(db, "long", NOW - 2 * HOUR)
+    run(db, config)
+    assert decision(db)["action"] == action
+    assert [row["action"] for row in intents(db)[1:]] == ["open"] * (action == "open")
+    if action == "skip":
+        assert decision(db)["reason"] == "the last trade ended after this Opus decision"
+
+
 def test_monday_morning_closes_at_the_open_and_opens_with_the_first_finished_bar(db, config, broker):
     """28 December in Manila: the market opens at 06:00, and the newest stored bar is from before Christmas."""
     six_ten, seven_ten = (datetime(2026, 12, 27, hour, 10, tzinfo=UTC) for hour in (22, 23))

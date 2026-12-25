@@ -240,7 +240,24 @@ def _opus_pick(connection, instrument, config, now, shadows):
             calendar_id, decision.decided_at, now) > _OPUS_MAX_AGE_MINUTES:
         raise _Skip("no Opus decision in the last 30 market hours")
     target = {"long": 1, "short": -1, "flat": 0}[decision.target] if decision.conviction > 0 else 0
+    if _ended_after(connection, instrument, decision.decided_at):
+        pick = replace(pick, problem="the last trade ended after this Opus decision")
     return replace(pick, label=opus_trader.BOOK, score=decision.conviction, trade_count=0, target=target)
+
+
+def _ended_after(connection, instrument, decided_at):
+    """Tell if a trade ended after the decision by its stop, its target or by hand.
+
+    A trade without a recorded exit counts too: it is still open, or the broker has not reported the exit yet.
+    A close sent by the learner does not count, because a reversal closes first and opens in a later run.
+    """
+    exits = connection.execute("""
+        SELECT t.closed_at FROM fx_order_intents i JOIN fx_demo_fills f ON f.intent_id = i.id
+        LEFT JOIN fx_learner_trades t ON t.intent_id = i.id
+        WHERE i.source = 'fx_learner' AND i.action = 'open' AND i.instrument = ? AND f.position_ticket IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM fx_demo_fills c WHERE c.action = 'close' AND c.position_ticket = f.position_ticket)
+    """, (instrument,)).fetchall()
+    return any(closed_at is None or datetime.fromisoformat(closed_at) >= decided_at for closed_at, in exits)
 
 
 def _last_close(connection, instrument, venue):
