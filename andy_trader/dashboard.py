@@ -720,6 +720,11 @@ def _forex_overview(path: Path, now: datetime) -> dict[str, object]:
         return {"message": "The forex demo database could not be read."}
 
 
+STOPPED_STRATEGIES = {
+    "bond_book", "price_target_book", "copy_book", "cheap_ask_book", "probe", "probe_x10",
+}
+
+
 def _book_name(name: str) -> str:
     names = {
         "complete_set": "Matching bets", "bond_book": "High-probability bets",

@@ -151,6 +151,29 @@ def _market_opens(now):
     return when.timestamp()
 
 
+def _crypto_history(stamps, totals, parts, start):
+    since_zero = {}
+    stopped = {}
+    for book, values in parts.items():
+        zero = values.get(start, 0.0)
+        since_zero[book] = {stamp: values.get(stamp, 0.0) - zero for stamp in totals}
+        if book in dashboard.STOPPED_STRATEGIES:
+            stopped[book] = since_zero[book]
+
+    history = _history(stamps, totals, since_zero)
+    for part in history["parts"]:
+        book = part["name"]
+        part["group"] = "Stopped" if book in stopped else "Still running"
+        part["name"] = dashboard._book_name(book)
+    # Round the stopped books together and keep the remaining cents in the running subtotal.
+    stopped_total = [round(sum(values[stamp] for values in stopped.values()), 2) for stamp in stamps]
+    history["subtotals"] = {
+        "Still running": [round(total - amount, 2) for total, amount in zip(history["total"], stopped_total)],
+        "Stopped": stopped_total,
+    }
+    return history
+
+
 def _crypto(connection, now):
     baseline = get_baseline(connection) if _table_exists(connection, "total_pnl_baseline") else None
     rows = connection.execute("""
@@ -170,15 +193,11 @@ def _crypto(connection, now):
             parts[group][stamp] = pnl
         if group == COPY_BOOK and value is None and (open_cost or 0) > 0:
             at_cost = stamp
-    # Every part counts from the zero point too, so the parts add up to the total.
-    zero = {group: values.get(baseline[0], 0.0) for group, values in parts.items()}
-    since_zero = {dashboard._book_name(group): {stamp: values.get(stamp, 0.0) - zero[group] for stamp in totals}
-                  for group, values in parts.items()}
 
     overview = dashboard._crypto_overview(connection)
     every = list(totals)
     return {
-        **_history(_thin(every, now), totals, since_zero),
+        **_crypto_history(_thin(every, now), totals, parts, baseline[0]),
         "notes": {book["name"]: f"{book['positions']} open" for book in overview["books"] if book["positions"]},
         "separate": [{"name": dashboard._book_name(group), "result": pnl} for group, pnl in separate.items()],
         "stopped": [{"name": item["name"].replace(" — ", ", "), "decision": item["decision"]}

@@ -107,6 +107,33 @@ def _first_grow_day(connection):
     ])
 
 
+def test_crypto_subtotals_follow_the_combined_line_without_separate_accounts(paths):
+    zero, middle = NOW - timedelta(hours=2), NOW - timedelta(hours=1)
+    with closing(sqlite3.connect(paths[0])) as connection:
+        total_pnl.set_baseline(connection, total_pnl=-20, recorded_at=zero.isoformat())
+        _snapshot(connection, zero, trend40=10, bond_book=-30, TOTAL=-20)
+        _snapshot(connection, middle, trend40=60.006, new_strategy=-5.002, bond_book=-40, copy_book=-14.996,
+                  acct500=500, TOTAL=0.008)
+        _snapshot(connection, NOW, trend40=20, new_strategy=-7, bond_book=-40, price_target_book=-20,
+                  copy_book=-15, cheap_ask_book=5, probe=-1, probe_x10=-10, acct500=600, TOTAL=-68)
+        grow_book.initialize_grow_book(connection)
+        _first_grow_day(connection)
+        connection.commit()
+
+    state = home_state(*paths, NOW)
+    crypto = state["crypto"]
+    assert state["grow"]["total"] == [-9.99]
+    assert {part["name"]: part["group"] for part in crypto["parts"]} == {
+        "40-day trend": "Still running", "New strategy": "Still running",
+        "High-probability bets": "Stopped", "Price-target bets": "Stopped", "Copied bets": "Stopped",
+        "Cheap asks": "Stopped", "Prediction test (1×)": "Stopped", "Prediction test (10×)": "Stopped",
+    }
+    assert crypto["times"] == [stamp.timestamp() for stamp in (zero, middle, NOW)]
+    assert crypto["total"] == [0, 20.01, -48]
+    assert crypto["subtotals"] == {"Still running": [0, 45.01, 3], "Stopped": [0, -25, -51]}
+    assert [round(sum(pair), 2) for pair in zip(*crypto["subtotals"].values())] == crypto["total"]
+
+
 def test_grow_shows_each_holdings_result_after_fees_and_rebalancing(paths):
     with closing(sqlite3.connect(paths[0])) as connection:
         grow_book.initialize_grow_book(connection)

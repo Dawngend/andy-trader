@@ -72,6 +72,8 @@ h2 { font-size: 1.25rem; font-weight: 600; }
 .ends span:nth-child(2) { white-space: normal; text-align: center; }
 
 h3 { font-size: 1rem; font-weight: 600; margin-top: 2.25rem; margin-bottom: .5rem; }
+.parts h4 { display: flex; justify-content: space-between; margin: 0 0 .25rem; font-size: .9375rem; font-weight: 600; }
+.parts ul + h4 { margin-top: 1.25rem; }
 .parts li { display: grid; grid-template-columns: 11.5rem 1fr 4.5rem; align-items: center; column-gap: 1rem; height: 2.125rem; }
 .parts .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .parts small { font-size: .875rem; color: var(--muted); margin-left: .375rem; }
@@ -298,16 +300,34 @@ class Account {
     const low = Math.min(0, ...all), high = Math.max(0, ...all), span = high - low || 1;
     this.scale = { low, span };
     this.partsTitle = el("h3");
-    this.list = el("ul", "parts");
+    this.list = el("div", "parts");
     this.list.style.setProperty("--axis", `${-low / span * 100}%`);
-    this.rows = [...data.parts].sort((a, b) => b.values[last] - a.values[last]).map(part => {
+    this.rows = [];
+    this.subtotals = [];
+    if (data.subtotals) {
+      for (const [group, values] of Object.entries(data.subtotals)) {
+        const value = el("span");
+        this.list.append(el("h4", "", group, value));
+        this.subtotals.push({ values, value });
+        this.addParts(data.parts.filter(part => part.group === group));
+      }
+    } else {
+      this.addParts([...data.parts]);
+    }
+    this.section.append(this.partsTitle, this.list);
+  }
+
+  addParts(parts) {
+    const { data, last } = this;
+    const list = el("ul");
+    for (const part of parts.sort((a, b) => b.values[last] - a.values[last])) {
       const bar = el("i"), value = el("span", "value"), note = data.notes[part.name];
       const name = el("span", "name", part.name, ...(note ? [el("small", "", note)] : []));
       name.title = part.name;
-      this.list.append(el("li", "", name, el("span", "bar", bar), value));
-      return { part, bar, value };
-    });
-    this.section.append(this.partsTitle, this.list);
+      list.append(el("li", "", name, el("span", "bar", bar), value));
+      this.rows.push({ part, bar, value });
+    }
+    this.list.append(list);
   }
 
   // Show one moment: the newest one at rest, any other while sliding.
@@ -320,6 +340,10 @@ class Account {
     this.sentence.textContent = now ? this.describe(data) : when;
     this.partsTitle.textContent = `Where the ${money(total)} comes from`;
     this.list.classList.toggle("settled", now);
+    for (const { values, value } of this.subtotals) {
+      value.textContent = money(values[i]);
+      value.className = tone(values[i]);
+    }
     for (const { part, bar, value } of this.rows) {
       const amount = part.values[i];
       bar.style.left = `${(Math.min(0, amount) - this.scale.low) / this.scale.span * 100}%`;
