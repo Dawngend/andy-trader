@@ -625,3 +625,14 @@ def test_every_run_saves_the_account_and_its_own_trades_once(db, config, broker)
     assert [tuple(row) for row in db.execute("SELECT balance, equity, estimated FROM fx_account_history")] == [(50_100, 50_000, 0)]
     assert [tuple(row) for row in db.execute("SELECT ticket, instrument, side, volume, profit FROM fx_position_history")] == [
         (5, EUR, "short", 0.2, -31.5)]
+
+
+def test_a_failed_save_for_the_dashboard_does_not_stop_a_trade(db, config, broker, monkeypatch):
+    def locked(*args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(fx_learner, "_record_account", locked)
+    for instrument in config["instruments"]:
+        seed(db, instrument)
+    run(db, config)
+    assert intents(db)

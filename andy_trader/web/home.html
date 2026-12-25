@@ -74,6 +74,7 @@ h3 { font-size: 1rem; font-weight: 600; margin-top: 2.25rem; margin-bottom: .5re
 .parts li { display: grid; grid-template-columns: 11.5rem 1fr 4.5rem; align-items: center; column-gap: 1rem; height: 2.125rem; }
 .parts .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .parts small { font-size: .875rem; color: var(--muted); margin-left: .375rem; }
+.parts:not(.settled) small { visibility: hidden; }
 .parts .value { text-align: right; font-weight: 500; }
 .bar { position: relative; height: 100%; }
 .bar::before { content: ""; position: absolute; top: 0; bottom: 0; left: var(--axis); border-left: 1px solid var(--line); }
@@ -134,7 +135,7 @@ function money(amount, sign = true) {
   const mark = rounded === 0 || !sign ? "" : amount < 0 ? "−" : "+";
   return `${mark}$${rounded.toLocaleString("en-US")}`;
 }
-const tone = amount => Math.round(amount) === 0 ? "" : amount < 0 ? "loss" : "gain";
+const tone = amount => Math.round(Math.abs(amount)) === 0 ? "" : amount < 0 ? "loss" : "gain";
 
 function el(tag, className, ...children) {
   const node = document.createElement(tag);
@@ -155,6 +156,7 @@ class Account {
   }
 
   load(data) {
+    this.pending = this.scrubbing ? data : null;
     if (this.scrubbing) return;
     this.data = data;
     this.draw();
@@ -162,7 +164,7 @@ class Account {
 
   draw() {
     const { section, data } = this;
-    const hadFocus = section.contains(document.activeElement) && document.activeElement.className;
+    const focused = section.contains(document.activeElement) ? document.activeElement.dataset.key : null;
     section.querySelectorAll(":scope > :not(.top)").forEach(node => node.remove());
     section.querySelector(".ranges")?.remove();
     if (data.message) { section.append(el("p", "sentence", data.message)); return; }
@@ -178,7 +180,7 @@ class Account {
     this.drawParts();
     section.append(...this.extras(data, this));
     this.show(this.last);
-    if (hadFocus) section.querySelector(`.${hadFocus.split(" ")[0]}`)?.focus();
+    if (focused) section.querySelector(`[data-key="${focused}"]`)?.focus();
   }
 
   drawRanges() {
@@ -192,11 +194,11 @@ class Account {
       if (range !== Infinity && range >= span) continue;
       const button = el("button", "", name);
       button.type = "button";
+      button.dataset.key = name;
       button.setAttribute("aria-pressed", range === this.range);
       button.addEventListener("click", () => {
         this.range = range;
         this.draw();
-        [...this.section.querySelectorAll(".ranges button")].find(b => b.textContent === name).focus();
       });
       group.append(button);
     }
@@ -244,6 +246,7 @@ class Account {
   listen() {
     const { chart, first, last } = this;
     chart.tabIndex = 0;
+    chart.dataset.key = "chart";
     chart.setAttribute("role", "slider");
     chart.setAttribute("aria-label", `${this.title} over time`);
     chart.setAttribute("aria-valuemin", first);
@@ -271,7 +274,11 @@ class Account {
   }
 
   scrub(i) { this.scrubbing = true; this.show(i); }
-  rest() { this.scrubbing = false; this.show(this.last); }
+  rest() {
+    this.scrubbing = false;
+    if (this.pending) this.load(this.pending);
+    else this.show(this.last);
+  }
 
   drawParts() {
     const { data, first, last } = this;
@@ -305,7 +312,7 @@ class Account {
       bar.style.left = `${(Math.min(0, amount) - this.scale.low) / this.scale.span * 100}%`;
       bar.style.width = `${Math.abs(amount) / this.scale.span * 100}%`;
       bar.className = tone(amount);
-      bar.hidden = Math.round(amount) === 0;
+      bar.hidden = tone(amount) === "";
       value.textContent = money(amount);
       value.className = `value ${tone(amount)}`;
     }
@@ -321,7 +328,8 @@ class Account {
 
   // A part that opens on click. It stays open when the page refreshes itself.
   more(name, ...content) {
-    const details = el("details", "", el("summary", "", name), ...content);
+    const summary = el("summary", "", name), details = el("details", "", summary, ...content);
+    summary.dataset.key = name;
     details.open = this.open.has(name);
     details.addEventListener("toggle", () => details.open ? this.open.add(name) : this.open.delete(name));
     return details;
