@@ -200,7 +200,7 @@ def test_group_sums_and_total_row(tmp_path):
     assert trend40.value == 450.0
     assert trend40.pnl == -50.0
     assert trend40.open_cost == 0.0
-    assert trend40.note == ""
+    assert trend40.note == "funding included"
 
     # Verify complete_set: cash 180 + open_cost 30 -> value 210.0, starting 200.0 -> pnl +10.0
     cs = by_name["complete_set"]
@@ -326,7 +326,7 @@ def test_account_book_has_own_row_and_leaves_total_unchanged(tmp_path):
         account = next(g for g in groups if g.name == "acct500")
         assert account.starting_cash == 500.0
         assert account.pnl == 20.0
-        assert account.note == "separate 500 dollar test account"
+        assert account.note == "separate 500 dollar test account; funding included"
 
         total = next(g for g in groups if g.name == "TOTAL")
         assert total == old_total

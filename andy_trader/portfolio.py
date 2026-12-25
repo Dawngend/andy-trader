@@ -270,7 +270,8 @@ def initialize_portfolio(connection: sqlite3.Connection) -> None:
             mark_price REAL NOT NULL,
             position_value REAL NOT NULL,
             equity REAL NOT NULL,
-            recorded_at TEXT NOT NULL
+            recorded_at TEXT NOT NULL,
+            risk_equity REAL
         )
         """
     )
@@ -278,6 +279,8 @@ def initialize_portfolio(connection: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS paper_equity_curve_lookup "
         "ON paper_equity_curve(predictor, instrument, recorded_at)"
     )
+    if not any(row["name"] == "risk_equity" for row in connection.execute("PRAGMA table_info(paper_equity_curve)")):
+        connection.execute("ALTER TABLE paper_equity_curve ADD COLUMN risk_equity REAL")
     columns = {
         row["name"] for row in connection.execute("PRAGMA table_info(paper_portfolio_state)")
     }
@@ -462,6 +465,7 @@ def execute_paper_trade(
     size_fraction: float = 1.0,
     leverage: float | None = None,
     bracket: tuple[float, float] | None = None,
+    cash_offset: float = 0.0,
 ) -> Trade | None:
     """Move the paper position to target_side if it is not already there.
 
@@ -477,6 +481,8 @@ def execute_paper_trade(
 
     `bracket` is the stop and target price of a new position. Without it the
     shared percentages are used.
+
+    `cash_offset` is old funding included in cash but not deployed as trading capital.
     """
 
     if price <= 0 or not price == price:  # noqa: PLR0133 - nan-safe without importing math
@@ -511,7 +517,7 @@ def execute_paper_trade(
 
     if target_side == "long":
         # Open long from flat: deploy the chosen share of cash, net of costs.
-        notional = state.cash * size_fraction * book_leverage
+        notional = (state.cash - cash_offset) * size_fraction * book_leverage
         total_cost = notional * cost_rate
         deployable = notional - total_cost
         if deployable <= 0:
@@ -552,7 +558,7 @@ def execute_paper_trade(
         # Cash rises by the sale proceeds -- this is bookkeeping for a
         # simulated borrow, not literally spendable mid-position; only
         # `cash + position_qty * price` is ever the real equity number.
-        notional = state.cash * size_fraction * book_leverage
+        notional = (state.cash - cash_offset) * size_fraction * book_leverage
         total_cost = notional * cost_rate
         proceeds = notional - total_cost
         if proceeds <= 0:
@@ -594,7 +600,7 @@ def execute_paper_trade(
         proceeds = notional - total_cost
         fee_cost = notional * (fee_bps / 10_000.0)
         slippage_cost = notional * (slippage_bps / 10_000.0)
-        new_cash = _floor_at_zero(state.cash + proceeds, book_leverage)
+        new_cash = _floor_at_zero(state.cash - cash_offset + proceeds, book_leverage) + cash_offset
         new_state = PortfolioState(
             predictor=predictor,
             instrument=instrument,
@@ -630,7 +636,7 @@ def execute_paper_trade(
         outlay = notional + total_cost
         fee_cost = notional * (fee_bps / 10_000.0)
         slippage_cost = notional * (slippage_bps / 10_000.0)
-        new_cash = _floor_at_zero(state.cash - outlay, book_leverage)
+        new_cash = _floor_at_zero(state.cash - cash_offset - outlay, book_leverage) + cash_offset
         new_state = PortfolioState(
             predictor=predictor,
             instrument=instrument,
@@ -818,6 +824,7 @@ def mark_to_market(
     price: float,
     now_iso: str,
     starting_cash: float | None = None,
+    cash_offset: float = 0.0,
 ) -> float:
     """Record one equity-curve snapshot at the current price. Returns total equity."""
 
@@ -830,13 +837,14 @@ def mark_to_market(
     )
     position_value = state.position_qty * price
     equity = _floor_at_zero(state.cash + position_value, state.leverage)
+    risk_equity = _floor_at_zero(state.cash - cash_offset + position_value, state.leverage) if cash_offset else None
     connection.execute(
         """
         INSERT INTO paper_equity_curve
-        (predictor, instrument, cash, position_qty, mark_price, position_value, equity, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (predictor, instrument, cash, position_qty, mark_price, position_value, equity, recorded_at, risk_equity)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (predictor, instrument, state.cash, state.position_qty, price, position_value, equity, now_iso),
+        (predictor, instrument, state.cash, state.position_qty, price, position_value, equity, now_iso, risk_equity),
     )
     connection.commit()
     return equity

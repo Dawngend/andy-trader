@@ -7,6 +7,7 @@ from andy_trader import total_pnl, trend_book
 from andy_trader.dashboard import build_dashboard_state
 from andy_trader.portfolio import execute_paper_trade, get_or_create_state, mark_to_market
 from andy_trader.risk import RiskDecision
+from andy_trader.signals import initialize_signals
 from andy_trader.store import Candle, connect, record_observations
 
 NOW = datetime(2026, 10, 19, 12, tzinfo=UTC)
@@ -20,8 +21,8 @@ def daily(day_offset, close, *, instrument=INSTRUMENT):
     return Candle(instrument, "bybit", "1d", open_time.isoformat(), close, close, close, close, 1)
 
 
-def price_bar(price=100, age_seconds=65, instrument=INSTRUMENT):
-    open_time = NOW - timedelta(seconds=age_seconds)
+def price_bar(price=100, age_seconds=65, instrument=INSTRUMENT, *, at=NOW):
+    open_time = at - timedelta(seconds=age_seconds)
     return Candle(instrument, "binance", "1m", open_time.isoformat(), price, price, price, price, 1)
 
 
@@ -245,3 +246,124 @@ def test_trend_no_daily_stop_is_a_separate_paper_test(db, price, halt):
     assert total == total_pnl.collect_total([group for group in groups if group is not test_book])
     books = build_dashboard_state(db)["crypto_overview"]["books"]
     assert any(book["name"] == "40-day trend, no daily stop" for book in books)
+
+
+def funding_rate(db, at, rate, *, seen=None):
+    initialize_signals(db)
+    seen = (seen or at).isoformat()
+    with db:
+        db.execute("""
+            INSERT INTO crypto_signals (content_hash, signal, source, instrument, observed_time, value, first_seen_at, last_seen_at)
+            VALUES (?, 'funding_rate', 'bybit', ?, ?, ?, ?, ?)
+        """, (f"{INSTRUMENT}{at}", INSTRUMENT, at.isoformat(), rate, seen, seen))
+
+
+def funding_price(db, at, price):
+    record(db, [Candle(INSTRUMENT, "bybit", "1h", at.isoformat(), price, price, price, price, 1)], at=at)
+
+
+@pytest.mark.parametrize("side, rate", [("long", 0.01), ("short", 0.01), ("long", -0.01), ("short", -0.01)])
+def test_trend_books_pay_live_funding_and_show_it_in_profit(db, side, rate):
+    trend_book.run_once(db, now=NOW)
+    opened = {}
+    for book, cash in trend_book.BOOK_STARTING_CASH.items():
+        opened[book] = execute_paper_trade(db, predictor=book, instrument=INSTRUMENT, target_side=side, price=100,
+                                           now_iso=NOW.isoformat(), starting_cash=cash, reason="entry")
+
+    at = NOW.replace(hour=16)
+    funding_rate(db, at, rate)
+    funding_price(db, at, 110)
+    record(db, [price_bar(at=at)], at=at)
+    trend_book.run_once(db, now=at)
+
+    groups = {group.name: group for group in total_pnl.collect_crypto_portfolios(db)}
+    for book, instrument, funding_time, stored_rate, quantity, price, amount in db.execute(
+        "SELECT * FROM paper_funding"
+    ):
+        trade = opened.pop(book)
+        signed_qty = trade.qty if side == "long" else -trade.qty
+        expected = -signed_qty * 110 * rate
+        assert (instrument, funding_time, stored_rate, quantity, price) == (INSTRUMENT, at.isoformat(), rate, signed_qty, 110)
+        state = get_or_create_state(db, predictor=book, instrument=INSTRUMENT, now_iso=at.isoformat())
+        assert amount == pytest.approx(expected)
+        assert state.cash == pytest.approx(trade.cash_after + expected)
+        assert groups[book].pnl == pytest.approx(expected - trade.fee_cost - trade.slippage_cost)
+        assert "funding included" in groups[book].note
+    assert not opened
+    dashboard = build_dashboard_state(db)["crypto_overview"]["books"]
+    trend = next(book for book in dashboard if book["name"] == "40-day trend")
+    assert trend["profit"] == total_pnl.format_money(groups["trend40"].pnl, show_sign=True)
+
+
+def test_trend_backfill_uses_held_side_and_leveraged_trade_quantity_once(db):
+    first = NOW.replace(hour=16) - timedelta(days=1)
+    second = NOW.replace(hour=0)
+    entry = first - timedelta(hours=1)
+    flip = first + timedelta(hours=1)
+    trades = [
+        execute_paper_trade(db, predictor="trend40", instrument=INSTRUMENT, target_side=side, price=100,
+                            now_iso=at.isoformat(), starting_cash=1000, leverage=2, reason="history")
+        for side, at in (("long", entry), ("flat", flip), ("short", flip))
+    ]
+    for at in (first, second):
+        funding_rate(db, at, 0.01)
+        funding_price(db, at, 100)
+    expected = [(first.isoformat(), trades[0].qty, -trades[0].qty),
+                (second.isoformat(), -trades[2].qty, trades[2].qty)]
+    for _ in range(2):
+        trend_book.run_once(db, now=NOW)  # No fresh minute price is required to settle funding.
+        rows = db.execute("SELECT funding_time, quantity, amount FROM paper_funding "
+                          "WHERE book = 'trend40' AND instrument = ? ORDER BY funding_time", (INSTRUMENT,)).fetchall()
+        assert [(row[0], row[1]) for row in rows] == [(at, qty) for at, qty, _ in expected]
+        assert [row[2] for row in rows] == pytest.approx([amount for _, _, amount in expected])
+        state = get_or_create_state(db, predictor="trend40", instrument=INSTRUMENT, now_iso=NOW.isoformat())
+        assert state.cash == pytest.approx(trades[-1].cash_after + sum(amount for _, _, amount in expected))
+
+
+@pytest.mark.parametrize("rate, delay", [(0.10, 0), (0.30, 0), (0.50, 0), (0.50, 1)])
+def test_trend_backfill_does_not_trip_daily_drawdown_or_total_loss_limits(db, rate, delay):
+    old = NOW.replace(hour=8)
+    opened = execute_paper_trade(db, predictor="trend40", instrument=INSTRUMENT, target_side="long", price=100,
+                                 now_iso=(old - timedelta(days=1)).isoformat(), starting_cash=1000, reason="history")
+    mark_to_market(db, predictor="trend40", instrument=INSTRUMENT, price=100, now_iso=(old - timedelta(hours=1)).isoformat())
+    funding_price(db, old, 100)
+    funding_rate(db, old, rate, seen=NOW + timedelta(minutes=delay))
+    for minute in (0, 1, 2):
+        now = NOW + timedelta(minutes=minute)
+        record(db, [price_bar(at=now)], at=now)
+        trend_book.run_once(db, now=now)
+        state = get_or_create_state(db, predictor="trend40", instrument=INSTRUMENT, now_iso=now.isoformat())
+        assert state.position_qty == opened.qty
+        assert state.cash == pytest.approx(-opened.qty * 100 * rate if minute >= delay else opened.cash_after)
+        assert db.execute("SELECT tripped_reason FROM risk_kill_switch WHERE predictor = 'trend40'").fetchone() is None
+
+    live = NOW.replace(hour=16)
+    funding_rate(db, live, 0.06)
+    funding_price(db, live, 100)
+    record(db, [price_bar(at=live)], at=live)
+    trend_book.run_once(db, now=live)
+    reason, = db.execute("SELECT tripped_reason FROM risk_kill_switch WHERE predictor = 'trend40'").fetchone()
+    assert reason.startswith("daily loss")
+
+
+@pytest.mark.parametrize("missing", ["price", "rate"])
+def test_trend_funding_waits_for_the_rate_and_the_exact_hour_price(db, missing):
+    opened = execute_paper_trade(db, predictor="trend40", instrument=INSTRUMENT, target_side="long", price=100,
+                                 now_iso=NOW.isoformat(), starting_cash=1000, reason="entry")
+    at = NOW.replace(hour=16)
+    later = at + timedelta(hours=1)
+    if missing == "price":
+        funding_rate(db, at, 0.01)
+        funding_price(db, later, 130)
+    else:
+        funding_price(db, at, 110)
+    trend_book.run_once(db, now=later)
+    assert db.execute("SELECT amount FROM paper_funding").fetchall() == []
+
+    if missing == "price":
+        funding_price(db, at, 110)
+    else:
+        funding_rate(db, at, 0.01, seen=later)
+    trend_book.run_once(db, now=later)
+    amount, = db.execute("SELECT amount FROM paper_funding").fetchone()
+    assert amount == pytest.approx(-opened.qty * 110 * 0.01)

@@ -810,7 +810,7 @@ of 4 normal daily moves, fixed when it opens, and the coin then waits for the ne
 minute that touched the level, or at that minute's open if the price jumped over it. A decision is traded
 once, on its own day. Only a missed close is still done later. A position of the same direction is left alone
 unless its size is off by more than half, because a resize pays to close and to open. Trades pay the usual fee
-and slippage, and every 8-hour Bybit funding is paid or received (`trend40` leaves funding out). Only prices of
+and slippage, and every Bybit funding payment is paid or received. Only prices of
 finished bars are used. On the third day in a row without a decision the book goes flat.
 `python run_opus_trader.py --book-only` asks nothing. It charges funding, checks the stops and the loss limits,
 does what is left of the newest decision, and saves what the book is worth. Run it every hour, so that a stop
@@ -827,6 +827,8 @@ later. The Brier score is set against always saying 50% and against the share th
 paper book is set against a chance test: the same trades, 1,000 times, with a coin flip for each opening day that
 decides if that day's trades are reversed. Whole days are flipped because the coins move almost as one. Sizes,
 holding times and exits stay the same, so it is not a replay of other books.
+
+The 2021–2026 replay estimated that funding cost the trend rule about $5,300 on $8,000. The `trend40`, `trend_vote`, `acct500`, and `trend40_nostop` paper books now share the Opus funding ledger (`paper_funding`). Each payment uses the position held at the time, the exact Bybit hourly open, and the stored Bybit rate. The first run settles available history from each book's first trade, and missing data is picked up when it arrives. Historical payments count in reported profit but are excluded from trading capital and loss limits so the catch-up cannot trigger a halt.
 
 ## Honest expectations
 

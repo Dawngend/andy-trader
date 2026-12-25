@@ -32,7 +32,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import sqlite3
 
-from andy_trader.portfolio import execute_paper_trade, get_or_create_state, mark_to_market
+from andy_trader.funding import charge_funding, initialize_funding
+from andy_trader.portfolio import execute_paper_trade, get_or_create_state, initialize_portfolio, mark_to_market
 from andy_trader.risk import RiskLimits, check_and_enforce
 
 TREND_BOOK = "trend40"
@@ -124,11 +125,22 @@ def _has_traded(connection: sqlite3.Connection, book: str, instrument: str) -> b
     ).fetchone() is not None
 
 
+def _funding_start(connection: sqlite3.Connection, now_iso: str) -> str:
+    with connection:
+        connection.execute("INSERT OR IGNORE INTO trend_rebalance_claims VALUES ('funding_started', ?)", (now_iso,))
+        return connection.execute(
+            "SELECT claimed_at FROM trend_rebalance_claims WHERE day = 'funding_started'"
+        ).fetchone()[0]
+
+
 def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> None:
     initialize_trend_book(connection)
+    initialize_portfolio(connection)
+    initialize_funding(connection)
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     moment_iso = moment.isoformat()
     today = moment.date().isoformat()
+    funding_start = _funding_start(connection, moment_iso)
 
     # Record the start even when there are no fresh quotes on the first run.
     started = connection.execute(
@@ -147,9 +159,9 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
             "AND open_time <= ? ORDER BY open_time DESC, first_seen_at DESC LIMIT 1",
             (instrument, price_cutoff),
         ).fetchone()
-        if price_row is None or (moment - datetime.fromisoformat(price_row["open_time"])).total_seconds() > STALE_PRICE_SECONDS:
-            continue
-        price = float(price_row["close"])
+        price = None
+        if price_row is not None and (moment - datetime.fromisoformat(price_row["open_time"])).total_seconds() <= STALE_PRICE_SECONDS:
+            price = price_row["close"]
         closes = None
 
         for book, target_side in (
@@ -158,17 +170,26 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
             ("trend_vote", _vote_target_side),
             (ACCOUNT_BOOK, _target_side),
         ):
+            charge_funding(connection, book, instrument, moment_iso)
+            if price is None:
+                continue
+            # Old funding changes reported cash, not the capital on which past and current risk are compared.
+            cash_offset = connection.execute("""
+                SELECT total(amount) FROM paper_funding WHERE book = ? AND instrument = ? AND funding_time < ?
+            """, (book, instrument, funding_start)).fetchone()[0]
             starting_cash = BOOK_STARTING_CASH[book]
             state = get_or_create_state(connection, predictor=book, instrument=instrument,
                                          starting_cash=starting_cash, leverage=LEVERAGE, now_iso=moment_iso)
             decision = check_and_enforce(connection, predictor=book, instrument=instrument,
                                           starting_cash=starting_cash, now_iso=moment_iso,
-                                          current_equity=max(0.0, state.cash + state.position_qty * price),
+                                          current_equity=max(0.0, state.cash - cash_offset + state.position_qty * price),
+                                          use_adjusted_equity=True,
                                           limits=NO_DAILY_STOP_LIMITS if book == NO_DAILY_STOP_BOOK else DEFAULT_LIMITS)
             if not decision.allowed:
                 if state.position_qty:
                     execute_paper_trade(connection, predictor=book, instrument=instrument,
                                          target_side="flat", price=price, now_iso=moment_iso,
+                                         cash_offset=cash_offset,
                                          reason=f"{book} RISK INTERLOCK forced exit: {decision.reason}")
             else:
                 claim = f"{today}:{instrument}:{book}"
@@ -200,11 +221,13 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
                             execute_paper_trade(
                                 connection, predictor=book, instrument=instrument,
                                 target_side="flat", price=price, now_iso=moment_iso,
+                                cash_offset=cash_offset,
                                 reason=reason,
                             )
                         execute_paper_trade(
                             connection, predictor=book, instrument=instrument,
                             target_side=side, price=price, now_iso=moment_iso,
+                            cash_offset=cash_offset,
                             reason=reason,
                         )
                     connection.execute(
@@ -212,4 +235,4 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
                     )
 
             mark_to_market(connection, predictor=book, instrument=instrument, price=price,
-                            now_iso=moment_iso, starting_cash=starting_cash)
+                            now_iso=moment_iso, starting_cash=starting_cash, cash_offset=cash_offset)
