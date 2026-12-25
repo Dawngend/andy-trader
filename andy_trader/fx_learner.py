@@ -403,7 +403,7 @@ def _has_sending_open(connection, instrument):
     """, (instrument,)).fetchone() is not None
 
 
-def _plan(connection, config, now, account, instrument, pick, positions, blocked, units, allow_opens):
+def _plan(connection, config, now, account, instrument, pick, positions, blocked, exposures, allow_opens):
     leverage = min(_field(account, "leverage"), config["max_leverage"])
     if len(positions) > 1:
         raise _Skip("multiple learner positions on symbol; close is ambiguous")
@@ -423,15 +423,16 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
     if _has_sending_open(connection, instrument):
         raise _Skip("previous open order is awaiting confirmation")
 
-    proposed = dict(units)
-    proposed[instrument] = units[instrument] + pick.target
-    breached = fx_gate.check_exposure(fx_gate.net_currency_exposure(proposed), config["exposure_cap_units"])
-    if breached:
-        raise _Skip(f"exposure cap exceeded for {', '.join(sorted(breached))}")
+    for units in exposures:
+        proposed = {**units, instrument: units[instrument] + pick.target}
+        breached = fx_gate.check_exposure(fx_gate.net_currency_exposure(proposed), config["exposure_cap_units"])
+        if breached:
+            raise _Skip(f"exposure cap exceeded for {', '.join(sorted(breached))}")
     lots, stop, target = _order_size(connection, instrument, pick, _field(account, "equity"), config)
     _intent(connection, config, now, leverage, instrument, pick.label, "open", pick.target, lots, stop, target,
             pick.close)
-    units[instrument] += pick.target
+    for units in exposures:
+        units[instrument] += pick.target
     return "open", "positive score and no learner position"
 
 
@@ -465,7 +466,6 @@ def run_once(connection, config, now, server_utc_offset_hours):
     mt5_demo_sender.init_tables(connection)
     mt5_collector.initialize_spec_table(connection)
     account, positions, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours)
-    units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
     opus_decides = "decided_by" in config["learner"]
     picks = {}
     shadows = {}
@@ -480,6 +480,10 @@ def run_once(connection, config, now, server_utc_offset_hours):
         except _Skip as exc:
             skips[name] = str(exc)
 
+    # The closes of this run can still fail, so a new trade must fit with them open and with them done.
+    units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
+    after_closes = Counter({name: count for name, count in units.items()
+                            if name not in picks or len(held[name]) > 1 or count == picks[name].target})
     counts = Counter()
     with connection:
         connection.executemany("INSERT OR IGNORE INTO fx_learner_shadow VALUES (?, ?, ?, ?, ?, ?)", [
@@ -490,7 +494,7 @@ def run_once(connection, config, now, server_utc_offset_hours):
         for name, pick in sorted(picks.items(), key=lambda item: (-item[1].score, item[0])):
             try:
                 action, reason = _plan(connection, config, now, account, name, pick, held[name],
-                                       config["symbol_map"][name] in blocked, units,
+                                       config["symbol_map"][name] in blocked, (units, after_closes),
                                        allow_opens=server_utc_offset_hours is not None)
                 if opus_decides:
                     reason = _OPUS_REASONS.get(action, reason)
