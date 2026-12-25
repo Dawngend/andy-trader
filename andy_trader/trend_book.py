@@ -32,7 +32,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import sqlite3
 
-from andy_trader.portfolio import execute_paper_trade, get_or_create_state, mark_to_market
+from andy_trader.funding import charge_funding, initialize_funding
+from andy_trader.portfolio import execute_paper_trade, get_or_create_state, initialize_portfolio, mark_to_market
 from andy_trader.risk import RiskLimits, check_and_enforce
 
 TREND_BOOK = "trend40"
@@ -126,6 +127,8 @@ def _has_traded(connection: sqlite3.Connection, book: str, instrument: str) -> b
 
 def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> None:
     initialize_trend_book(connection)
+    initialize_portfolio(connection)
+    initialize_funding(connection)
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     moment_iso = moment.isoformat()
     today = moment.date().isoformat()
@@ -147,9 +150,9 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
             "AND open_time <= ? ORDER BY open_time DESC, first_seen_at DESC LIMIT 1",
             (instrument, price_cutoff),
         ).fetchone()
-        if price_row is None or (moment - datetime.fromisoformat(price_row["open_time"])).total_seconds() > STALE_PRICE_SECONDS:
-            continue
-        price = float(price_row["close"])
+        price = None
+        if price_row is not None and (moment - datetime.fromisoformat(price_row["open_time"])).total_seconds() <= STALE_PRICE_SECONDS:
+            price = price_row["close"]
         closes = None
 
         for book, target_side in (
@@ -158,6 +161,9 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
             ("trend_vote", _vote_target_side),
             (ACCOUNT_BOOK, _target_side),
         ):
+            charge_funding(connection, book, instrument, moment_iso)
+            if price is None:
+                continue
             starting_cash = BOOK_STARTING_CASH[book]
             state = get_or_create_state(connection, predictor=book, instrument=instrument,
                                          starting_cash=starting_cash, leverage=LEVERAGE, now_iso=moment_iso)

@@ -27,11 +27,10 @@ from statistics import fmean, median, pstdev
 import subprocess
 import tempfile
 
-from andy_trader import instruments, market_calendar
+from andy_trader import funding, instruments, market_calendar
 from andy_trader.learning_rule import _table_exists
 from andy_trader.portfolio import execute_paper_trade, get_or_create_state, initialize_portfolio, mark_to_market
 from andy_trader.risk import check_and_enforce
-from andy_trader.signals import FUNDING_RATE, initialize_signals
 from andy_trader.store import connect, default_database_path
 from andy_trader.trend_book import INSTRUMENTS as COINS
 
@@ -135,15 +134,8 @@ def create_decisions_table(connection):
 
 def init_book_tables(connection):
     create_decisions_table(connection)
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS opus_funding (
-            instrument TEXT NOT NULL, funding_time TEXT NOT NULL, rate REAL NOT NULL,
-            quantity REAL NOT NULL, price REAL NOT NULL, amount REAL NOT NULL,
-            PRIMARY KEY (instrument, funding_time)
-        )
-    """)
+    funding.initialize_funding(connection)
     initialize_portfolio(connection)
-    initialize_signals(connection)
 
 
 def newest_decision(connection, instrument, now):
@@ -262,17 +254,8 @@ def _event_lines(connection, now):
     return [*(events or ["None stored."]), reach]
 
 
-def _funding_rates(connection, coin, start, now):
-    """Rate by funding time. Positive means a long pays a short."""
-    return dict(connection.execute("""
-        SELECT observed_time, value FROM crypto_signals
-        WHERE signal = ? AND source = 'bybit' AND instrument = ? AND degraded = 0 AND value IS NOT NULL
-          AND observed_time > ? AND observed_time <= ? AND first_seen_at <= ? ORDER BY observed_time, last_seen_at
-    """, (FUNDING_RATE, coin, start.isoformat(), now.isoformat(), now.isoformat())).fetchall())
-
-
 def _funding_line(connection, coin, now):
-    rates = list(_funding_rates(connection, coin, now - timedelta(days=7), now).values())
+    rates = list(funding.funding_rates(connection, coin, (now - timedelta(days=7)).isoformat(), now.isoformat()).values())
     if not rates:
         return "Funding: unknown."
     return (f"Funding: last {rates[-1]:+.4%}. At the rate of the last 7 days a long pays {fsum(rates) / 7 * 5:+.3%} "
@@ -466,7 +449,7 @@ def run_book(connection, now):
         get_or_create_state(connection, predictor=BOOK, instrument=coin, starting_cash=STARTING_CASH, leverage=1.0,
                             now_iso=now_iso)
         close_at_stop(connection, coin, now)
-        charge_funding(connection, coin, now)
+        funding.charge_funding(connection, BOOK, coin, now_iso)
         price = fresh_price(connection, coin, now)
         if price is None:
             unpriced.append(coin)
@@ -511,7 +494,7 @@ def close_at_stop(connection, coin, now):
 
 def _give_back_funding(connection, coin, closed_at):
     """A minute bar can be stored late, after the book paid funding for a time when the trade was already closed."""
-    match = "FROM opus_funding WHERE instrument = ? AND funding_time >= ?", (coin, closed_at.isoformat())
+    match = "FROM paper_funding WHERE book = ? AND instrument = ? AND funding_time >= ?", (BOOK, coin, closed_at.isoformat())
     with connection:
         amount = connection.execute(f"SELECT total(amount) {match[0]}", match[1]).fetchone()[0]
         connection.execute("UPDATE paper_portfolio_state SET cash = cash - ? WHERE predictor = ? AND instrument = ?",
@@ -567,32 +550,6 @@ def _trade(connection, coin, side, price, now_iso, reason, size=1.0, bracket=Non
                         reason=reason, size_fraction=size, bracket=bracket)
 
 
-def charge_funding(connection, coin, now):
-    """Pay or receive every funding time once, for the position held at that moment."""
-    trades = connection.execute("SELECT executed_at, side, qty FROM paper_trades WHERE predictor = ? AND instrument = ? "
-                                "ORDER BY id", (BOOK, coin)).fetchall()
-    if not trades:
-        return
-    charged = {row[0] for row in connection.execute("SELECT funding_time FROM opus_funding WHERE instrument = ?", (coin,))}
-    for funding_time, rate in _funding_rates(connection, coin, datetime.fromisoformat(trades[0][0]), now).items():
-        side, held = [(side, held) for traded_at, side, held in trades if traded_at <= funding_time][-1]
-        if side == "flat" or funding_time in charged:
-            continue
-        price = connection.execute("SELECT open FROM crypto_observations WHERE instrument = ? AND venue = ? "
-                                   "AND interval = '1h' AND degraded = 0 AND open > 0 AND open_time = ? AND first_seen_at <= ? "
-                                   "ORDER BY first_seen_at LIMIT 1",
-                                   (coin, _venue(coin), funding_time, now.isoformat())).fetchone()
-        if price is None:
-            continue  # the price of that hour is not stored yet; a later run charges it
-        quantity = held if side == "long" else -held
-        amount = -quantity * price[0] * rate
-        with connection:
-            connection.execute("INSERT INTO opus_funding VALUES (?, ?, ?, ?, ?, ?)",
-                               (coin, funding_time, rate, quantity, price[0], amount))
-            connection.execute("UPDATE paper_portfolio_state SET cash = cash + ? WHERE predictor = ? AND instrument = ?",
-                               (amount, BOOK, coin))
-
-
 # The report.
 
 def scored_decisions(connection, names, now):
@@ -620,6 +577,13 @@ def _score_line(name, scored):
             f"base rate ({base:.0%} up) {base * (1 - base):.4f}. Lower is better.")
 
 
+def _funding_rows(connection):
+    # The read-only report also works before the first run has copied the old ledger.
+    if not _table_exists(connection, "paper_funding"):
+        return "SELECT 'opus' AS book, instrument, funding_time, amount FROM opus_funding"
+    return "SELECT book, instrument, funding_time, amount FROM paper_funding"
+
+
 def book_trades(connection):
     """(day opened, result before costs with funding, costs) of every trade. An open one counts at its last mark."""
     trades = []
@@ -643,8 +607,9 @@ def book_trades(connection):
 def _trade_result(connection, coin, opened, exit_price, exit_cost, closed_at):
     side, quantity, price, cost, opened_at = opened
     # "still open" sorts after every date, so an open trade counts all the funding that is in its cash.
-    funding = connection.execute("SELECT total(amount) FROM opus_funding WHERE instrument = ? AND funding_time >= ? "
-                                 "AND funding_time < ?", (coin, opened_at, closed_at)).fetchone()[0]
+    funding = connection.execute(f"SELECT total(amount) FROM ({_funding_rows(connection)}) "
+                                 "WHERE book = ? AND instrument = ? AND funding_time >= ? AND funding_time < ?",
+                                 (BOOK, coin, opened_at, closed_at)).fetchone()[0]
     move = quantity * (exit_price - price) * (1 if side == "long" else -1)
     return opened_at[:10], move + funding, cost + exit_cost
 
@@ -683,7 +648,7 @@ def report(crypto, forex, now):
         costs = fsum(cost for _, _, cost in trades)
         result = fsum(move for _, move, _ in trades) - costs
         chance = flipped_results(trades)
-        funding = crypto.execute("SELECT total(amount) FROM opus_funding").fetchone()[0]
+        funding = crypto.execute(f"SELECT total(amount) FROM ({_funding_rows(crypto)}) WHERE book = ?", (BOOK,)).fetchone()[0]
         lines += [
             f"{len(trades)} trades. Result {result:+,.2f} dollars on {STARTING_CASH * len(COINS):,.0f}, with {costs:,.2f} of "
             f"fees and slippage and {funding:+,.2f} of funding counted.",

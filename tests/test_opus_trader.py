@@ -600,7 +600,7 @@ def test_a_stop_ends_the_trade_when_it_was_touched_so_later_funding_is_not_paid(
         opus_trader.run_book(crypto, eight + minutes * MINUTE)
 
     assert crypto.execute("SELECT executed_at FROM paper_trades ORDER BY id DESC").fetchone()[0] == (touched + MINUTE).isoformat()
-    assert crypto.execute("SELECT COUNT(*) FROM opus_funding").fetchone()[0] == 0
+    assert crypto.execute("SELECT COUNT(*) FROM paper_funding WHERE book = 'opus'").fetchone()[0] == 0
     (_, move, cost), = opus_trader.book_trades(crypto)
     assert held(crypto).cash - STARTING_CASH == pytest.approx(move - cost)
 
@@ -666,7 +666,7 @@ def test_funding_is_paid_by_the_right_side_and_only_once(crypto, paths, target, 
         opus_trader.run_book(crypto, eight + minutes * MINUTE)
     expected = direction * abs(opened.position_qty) * 110 * 0.001
     assert held(crypto).cash - opened.cash == pytest.approx(expected)
-    assert [row["amount"] for row in crypto.execute("SELECT amount FROM opus_funding")] == pytest.approx([expected])
+    assert [row["amount"] for row in crypto.execute("SELECT amount FROM paper_funding WHERE book = 'opus'")] == pytest.approx([expected])
 
 
 def test_funding_waits_for_the_price_of_its_own_hour_and_counts_in_the_open_trade(crypto, paths):
@@ -710,6 +710,33 @@ def test_funding_that_arrives_after_the_close_is_still_charged(crypto, paths):
         store(crypto, BTC, "1h", at, 100, NOW + 2 * DAY)
     opus_trader.run_book(crypto, NOW + 2 * DAY)
     assert held(crypto).cash - cash == pytest.approx(-quantity * 100 * 0.001)
+
+
+def test_legacy_opus_funding_is_kept_without_charging_again(crypto, forex, paths):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("long"))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    at = NOW.replace(minute=0) + 8 * HOUR
+    now = at + 5 * MINUTE
+    set_funding(crypto, BTC, at, 0.001)
+    store(crypto, BTC, "1h", at, 110, now)
+    quote(crypto, 100, now, [BTC])
+    opus_trader.run_book(crypto, now)
+    cash = held(crypto).cash
+    columns = "instrument, funding_time, rate, quantity, price, amount"
+    expected, = crypto.execute(f"SELECT {columns} FROM paper_funding WHERE book = 'opus'").fetchall()
+    before = opus_trader.report(crypto, forex, now)
+
+    crypto.execute(f"CREATE TABLE opus_funding AS SELECT {columns} FROM paper_funding WHERE book = 'opus'")
+    crypto.execute("DROP TABLE paper_funding")
+    with closing(sqlite3.connect(f"{paths[0].as_uri()}?mode=ro", uri=True)) as readonly:
+        assert opus_trader.report(readonly, forex, now) == before
+    for _ in range(2):
+        opus_trader.run_book(crypto, now)
+        assert held(crypto).cash == cash
+        assert crypto.execute(f"SELECT {columns} FROM paper_funding WHERE book = 'opus'").fetchall() == [expected]
+        assert opus_trader.report(crypto, forex, now) == before
 
 
 # The report
