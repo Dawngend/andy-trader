@@ -124,6 +124,14 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hour
 Register-ScheduledTask -TaskName "AndyTrader-Opus" -Action $action -Trigger (New-ScheduledTaskTrigger -Daily -At 8:30AM) -Settings $settings
 ```
 
+The paper book checks its stops only when it runs, so it also needs an hourly task that does not ask Claude:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "C:\Windows\System32\conhost.exe" -Argument '--headless "C:\Python314\python.exe" run_opus_trader.py --book-only' -WorkingDirectory "D:\Andy Trader"
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName "AndyTrader-OpusBook" -Action $action -Trigger (New-ScheduledTaskTrigger -Once -At 12:20AM -RepetitionInterval (New-TimeSpan -Hours 1)) -Settings $settings
+```
+
 ## Tests
 
 2,000+ tests. `python -m pytest tests/ -q`. They run offline and take about three minutes.

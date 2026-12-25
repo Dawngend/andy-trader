@@ -1,7 +1,7 @@
 """Ask Claude Opus for today's decisions, then trade the coin decisions on paper. Run once a day.
 
-With --book-only it asks nothing. It charges funding, checks the loss limits, trades today's decision if there
-was no fresh price before, and saves what the book is worth.
+With --book-only it asks nothing. It charges funding, checks the stops and the loss limits, does what is left of
+the newest decision, and saves what the book is worth. It can run while Claude is thinking.
 """
 import argparse
 from contextlib import closing, contextmanager

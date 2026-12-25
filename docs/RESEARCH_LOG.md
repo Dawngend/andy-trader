@@ -805,16 +805,19 @@ into `opus_decisions`: the coins in the crypto database, the forex pairs in `fx_
 answer and every failure are in `.opus-book.jsonl`. After a failure the old positions stay.
 
 **The paper book.** Each coin has its own $1,000. The size is 2% divided by the coin's normal daily move, at
-most 80%, times the conviction, so all eight coins together stay below 1x. A decision is traded once. A
-position of the same direction is left alone unless its size is off by more than half, because a resize pays
-to close and to open. Trades pay the usual fee and slippage, and every 8-hour Bybit funding is paid or
-received (`trend40` leaves funding out). On the third day in a row without a decision the book goes flat.
-`python run_opus_trader.py --book-only` asks nothing. It charges funding, checks the loss limits, trades today's
-decision if there was no fresh price before, and saves what the book is worth. Run it every hour if the limits
-should act between two decisions.
+most 80%, times the conviction, so all eight coins together stay below 1x. A trade closes at a loss of 2 or a gain
+of 4 normal daily moves, fixed when it opens, and the coin then waits for the next decision. A decision is traded
+once, on its own day. Only a missed close is still done later. A position of the same direction is left alone
+unless its size is off by more than half, because a resize pays to close and to open. Trades pay the usual fee
+and slippage, and every 8-hour Bybit funding is paid or received (`trend40` leaves funding out). Only prices of
+finished bars are used. On the third day in a row without a decision the book goes flat.
+`python run_opus_trader.py --book-only` asks nothing. It charges funding, checks the stops and the loss limits,
+does what is left of the newest decision, and saves what the book is worth. Run it every hour, so that a stop
+does not wait a day. It can run while Claude is thinking.
 
 **Forex.** With `"decided_by": "opus"` the learner takes its target from the newest decision, for at most 30
-market hours. After that it keeps open trades with their stops and opens nothing. Sizes, stops, the exposure
+market hours. After that it keeps open trades with their stops and opens nothing. A close needs no fresh prices, so
+it also works in the first hour after a weekend. Sizes, stops, the exposure
 cap and the sender are the same as before. The trades are labelled `opus`, and the strategy pick of the same
 hour is saved in `fx_learner_shadow` so both can be compared.
 
