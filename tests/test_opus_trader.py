@@ -35,6 +35,7 @@ def paths(tmp_path):
     with closing(connect(crypto_path)) as crypto, closing(connect(forex_path)) as forex:
         opus_trader.init_book_tables(crypto)
         fx_learner.init_tables(forex)
+        opus_trader.create_decisions_table(forex)
         fx_calendar._create_calendar(forex)
         mt5_collector.initialize_spec_table(forex)
         crypto.commit()

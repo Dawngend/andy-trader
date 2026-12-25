@@ -105,14 +105,6 @@ def init_tables(connection):
             volume REAL NOT NULL, profit REAL NOT NULL, PRIMARY KEY (recorded_at, ticket)
         )
     """)
-    # The strategy pick on every run where Opus decided instead, so both can be compared later.
-    connection.execute("""
-        CREATE TABLE IF NOT EXISTS fx_learner_shadow (
-            decided_at TEXT NOT NULL, instrument TEXT NOT NULL, label TEXT NOT NULL, score REAL NOT NULL,
-            target INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (decided_at, instrument)
-        )
-    """)
-    opus_trader.create_decisions_table(connection)
 
 
 def _add_counts_column(connection):
@@ -217,6 +209,18 @@ def _pick(connection, instrument, config, now):
     score, label, count, position = best
     return _Pick(label, score, count, position if score > 0 else 0, closes[-1],
                  pstdev(returns[-240:]) * sqrt(24) * closes[-1])
+
+
+def _save_shadows(connection, now, shadows):
+    """Keep the strategy pick of every run where Opus decided instead, so both can be compared later."""
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS fx_learner_shadow (
+            decided_at TEXT NOT NULL, instrument TEXT NOT NULL, label TEXT NOT NULL, score REAL NOT NULL,
+            target INTEGER NOT NULL, close REAL NOT NULL, PRIMARY KEY (decided_at, instrument)
+        )
+    """)
+    connection.executemany("INSERT OR IGNORE INTO fx_learner_shadow VALUES (?, ?, ?, ?, ?, ?)", [
+        (now.isoformat(), name, pick.label, pick.score, pick.target, pick.close) for name, pick in shadows.items()])
 
 
 def _opus_pick(connection, instrument, config, now, shadows):
@@ -489,6 +493,8 @@ def run_once(connection, config, now, server_utc_offset_hours):
     mt5_collector.initialize_spec_table(connection)
     account, positions, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours)
     opus_decides = "decided_by" in config["learner"]
+    if opus_decides:
+        opus_trader.create_decisions_table(connection)
     picks = {}
     shadows = {}
     skips = {}
@@ -505,8 +511,8 @@ def run_once(connection, config, now, server_utc_offset_hours):
                             if name not in picks or len(held[name]) > 1 or count == picks[name].target})
     counts = Counter()
     with connection:
-        connection.executemany("INSERT OR IGNORE INTO fx_learner_shadow VALUES (?, ?, ?, ?, ?, ?)", [
-            (now.isoformat(), name, pick.label, pick.score, pick.target, pick.close) for name, pick in shadows.items()])
+        if opus_decides:
+            _save_shadows(connection, now, shadows)
         for name, reason in skips.items():
             _log(connection, now, name, None, "skip", reason)
             counts["skip"] += 1

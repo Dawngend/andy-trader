@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from andy_trader import fx_calendar, fx_learner, fx_orders, fx_strategies, mt5_collector, mt5_demo_sender
+from andy_trader import fx_calendar, fx_learner, fx_orders, fx_strategies, mt5_collector, mt5_demo_sender, opus_trader
 from andy_trader.store import Candle, connect, record_observations
 
 
@@ -239,6 +239,7 @@ def test_score_charges_half_mean_spread_per_unit_of_turnover(db, config, broker)
 
 
 def opus_decides(db, target, at=NOW - 11 * HOUR, *, conviction=0.6, instrument=EUR):
+    opus_trader.create_decisions_table(db)
     db.execute("""
         INSERT INTO opus_decisions (day, instrument, decided_at, model, effort, evidence_hash, target, conviction,
                                     probability_up, reason, proves_wrong)
@@ -256,7 +257,6 @@ def test_opus_sets_only_the_target_and_the_strategy_pick_is_kept_as_a_shadow(db,
     run(db, config)
     strategy_order, = intents(db)
     assert strategy_order["side"] == "long" and strategy_order["label"] != "opus"
-    assert not shadows(db)
 
     db.execute("DELETE FROM fx_order_intents")
     config["learner"]["decided_by"] = "opus"
@@ -277,7 +277,7 @@ def test_without_the_key_opus_decisions_change_nothing(db, config, broker):
     opus_decides(db, "short")
     run(db, config)
     assert intents(db)[0]["side"] == "long"
-    assert not shadows(db)
+    assert not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'fx_learner_shadow'").fetchone()
 
 
 @pytest.mark.parametrize("target, conviction, action", [
