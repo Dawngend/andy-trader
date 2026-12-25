@@ -787,6 +787,12 @@ rebate count follows how long the activity window is, not market making. That ru
 **What this means.** No strategy here has proven an edge in paper trading yet. The useful part is
 the tooling that measures how many independent bets a result rests on.
 
+The December 25 audit found that repeat copies overstated paper profit and that the total left out
+Cheap asks and Weather bets. The total now counts only the first copy per wallet and token, includes
+both books, and holds their waiting bets at cost. Cheap ask results count only when confirmed by
+Polymarket. New copies and early exits use Polymarket's market fee (7% if unavailable). Stored trades
+and past snapshots are unchanged.
+
 ## Daily Opus decisions
 
 The hourly forex learner showed no edge (a one-year replay lost 13%) and no direction rule for coins was

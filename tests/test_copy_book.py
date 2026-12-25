@@ -65,6 +65,7 @@ def network(monkeypatch):
         "holdings_pages": [],
         "books": {},
         "markets": {},
+        "market_requests": [],
     }
 
     def mock_http(url, timeout):
@@ -90,8 +91,16 @@ def network(monkeypatch):
             tok = params["token_id"][0]
             return state["books"].get(tok, make_book(0.90, 100))
         if url.startswith(copy.GAMMA_MARKETS_URL):
-            cids = params.get("condition_ids", [""])[0]
-            return state["markets"].get(cids, [])
+            cid, = params["condition_ids"]
+            assert cid, f"Missing condition ID in {url}"
+            closed, = params.get("closed", ["false"])
+            closed = closed.lower()
+            assert closed in {"false", "true", "any"}, f"Invalid closed filter in {url}"
+            state["market_requests"].append((cid, closed))
+            markets = state["markets"].get(cid, [])
+            if closed == "any":
+                return markets
+            return [market for market in markets if market["closed"] == (closed == "true")]
         raise AssertionError(f"Unexpected url: {url}")
 
     monkeypatch.setattr("andy_trader.wallet_scout._http_json", mock_http)
@@ -223,11 +232,18 @@ def test_stale_trade_counted_once_across_passes(db, network, monkeypatch):
     assert positions(db) == []
 
 
-def test_fill_rules_fee_and_delay(db, network, monkeypatch):
+@pytest.mark.parametrize(("metadata", "expected_fee"), [
+    ({"feesEnabled": True, "feeSchedule": {"rate": 0.05}}, 0.45),
+    ({"feesEnabled": False, "feeSchedule": {"rate": 0.05}}, 0.0),
+    ({"feesEnabled": True, "feeSchedule": {"rate": "unreadable"}}, 0.63),
+    (None, 0.63),
+], ids=["sports", "fees-off", "unreadable-rate", "request-failed"])
+def test_fill_rules_fee_and_delay(db, network, monkeypatch, metadata, expected_fee):
     monkeypatch.setattr(copy, "PAUSED_WALLETS", set())
     # First pass
     network["activity"][copy.WALLETS["sharky6999"]] = [make_trade(tx="tx0", ts=1000)]
     copy.run_once(db, now=NOW)
+    assert network["market_requests"] == []
 
     # Pass 2: fill at 0.90
     trade_ts = int(NOW.timestamp() - 15)  # 15s delay
@@ -235,13 +251,26 @@ def test_fill_rules_fee_and_delay(db, network, monkeypatch):
         make_trade(tx="tx_fill", asset="tok_90", price=0.90, ts=trade_ts)
     ]
     network["books"]["tok_90"] = make_book(price=0.90, size=100)
+    if metadata is not None:
+        network["markets"]["0xc1"] = [{"conditionId": "0xc1", "closed": False, **metadata}]
+    else:
+        original_http = copy._http_json
 
-    copy.run_once(db, now=NOW)
+        def fail_gamma(url, timeout):
+            if url.startswith(copy.GAMMA_MARKETS_URL):
+                raise OSError("Gamma unavailable")
+            return original_http(url, timeout)
+
+        monkeypatch.setattr(copy, "_http_json", fail_gamma)
+
+    assert copy.run_once(db, now=NOW) == []
+    if metadata is not None:
+        assert network["market_requests"] == [("0xc1", "any")]
     rows = positions(db)
     assert len(rows) == 1
     row = rows[0]
     assert row["fill_price"] == pytest.approx(0.90)
-    assert row["fee"] == pytest.approx(float(taker_fee(100, 0.90)))
+    assert row["fee"] == pytest.approx(expected_fee)
     assert row["delay_seconds"] == pytest.approx(15.0)
 
 
@@ -278,6 +307,7 @@ def test_fill_rules_skips(db, network, monkeypatch):
     copy.run_once(db, now=NOW)
     skips = dict(db.execute("SELECT reason, count FROM copy_book_skips WHERE wallet_name='sharky6999'").fetchall())
     assert skips.get("thin_book") == 1
+    assert network["market_requests"] == []
 
 
 def test_61st_open_position_skipped(db, network, monkeypatch):
@@ -426,18 +456,6 @@ def test_existing_database_gets_event_slug_column(tmp_path):
     assert row["tx_hash"] == "tx1"
     assert row["event_slug"] is None
     connection.close()
-
-
-def test_fetch_markets_requests_closed_markets(monkeypatch):
-    cid = "0x51b660c5af128e515194be6da1d857f9a1ec758d0094956462c5d32d868e1096"
-    http = Mock(return_value=[])
-    monkeypatch.setattr(copy, "_http_json", http)
-
-    copy.fetch_markets(cid)
-
-    params = parse_qs(urlparse(http.call_args.args[0]).query)
-    assert params["condition_ids"] == [cid]
-    assert params["closed"] == ["true"]
 
 
 def test_settlement_win_and_loss(db, network):
@@ -1103,6 +1121,22 @@ def test_copy_the_wallet_no_longer_holds_is_closed_at_best_bid(db, network):
     assert left["pnl"] == pytest.approx(100 * (0.40 - 0.50) - 1.0 - float(taker_fee(100, 0.40)))
 
 
+def test_copy_exit_uses_seven_percent_when_market_rate_was_not_cached(db, network):
+    wallet = "dromedaryy"
+    address = copy.WALLETS[wallet]
+    insert_open(db, wallet, "tok_left")
+    network["holdings"][address] = [holding("tok_kept", 50.0)]
+    network["books"]["tok_left"] = bid_book(0.40)
+    errors = []
+
+    copy.review_open_copies(db, wallet, address, NOW, errors, fee_rates={})
+
+    row, = positions(db)
+    assert errors == []
+    assert row["close_reason"] == "wallet_left"
+    assert row["pnl"] == pytest.approx(-12.68)
+
+
 def test_copy_exit_uses_three_bid_levels_and_fees(db, network):
     insert_open(db, "dromedaryy", "tok_left")
     network["holdings"][copy.WALLETS["dromedaryy"]] = [holding("tok_kept", 50.0)]
@@ -1111,14 +1145,20 @@ def test_copy_exit_uses_three_bid_levels_and_fees(db, network):
         {"price": "0.80", "size": "20.1"},
         {"price": "0.55", "size": "30.2"},
     ]}
+    network["markets"]["cid_tok_left"] = [{
+        "conditionId": "cid_tok_left", "closed": False,
+        "feesEnabled": True, "feeSchedule": {"rate": 0.05},
+    }]
 
     assert copy.run_once(db, now=NOW) == []
+    assert network["market_requests"] == [("cid_tok_left", "any")]
 
     row, = positions(db)
     fills = [(20.1, 0.80), (30.2, 0.55), (49.7, 0.30)]
     proceeds = sum(size * price for size, price in fills)
-    exit_fee = sum(float(taker_fee(size, price)) for size, price in fills)
+    exit_fee = sum(float(taker_fee(size, price, 0.05)) for size, price in fills)
     assert row["pnl"] == pytest.approx(proceeds - 50.0 - 1.0 - exit_fee)
+    assert row["fee"] == 1.0
     assert row["close_reason"] == "wallet_left"
     assert load_last_bids(db) == {"tok_left": (0.80, NOW.isoformat())}
 

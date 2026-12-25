@@ -724,6 +724,7 @@ def _book_name(name: str) -> str:
     names = {
         "complete_set": "Matching bets", "bond_book": "High-probability bets",
         "price_target_book": "Price-target bets", "copy_book": "Copied bets",
+        "cheap_ask_book": "Cheap asks", "weather_book": "Weather bets",
         "acct500": "Separate $500 test book", "trend40": "40-day trend",
         "trend40_nostop": "40-day trend, no daily stop",
         "acct500_copy_v2": "Separate $500 copied-bets book",

@@ -166,16 +166,45 @@ def fetch_book(token_id: str) -> dict:
     return book
 
 
-def fetch_markets(condition_id: str) -> list[dict]:
+def fetch_market(condition_id: str) -> dict | None:
     global REQUEST_COUNT
     REQUEST_COUNT += 1
-    result = _http_json(f"{GAMMA_MARKETS_URL}?{urlencode({'condition_ids': condition_id, 'closed': 'true'})}", TIMEOUT_SECONDS)
+    params = {"condition_ids": condition_id, "closed": "any"}
+    result = _http_json(f"{GAMMA_MARKETS_URL}?{urlencode(params)}", TIMEOUT_SECONDS)
     if not isinstance(result, list):
         raise ValueError("Expected a list of Gamma markets")
-    return result
+    return next((
+        market for market in result
+        if isinstance(market, dict) and condition_id in (market.get("conditionId"), market.get("condition_id"))
+    ), None)
 
 
-def settle_positions(connection: sqlite3.Connection, now: datetime, errors: list) -> None:
+def _market_fee_rate(market: dict | None) -> float:
+    if market is None:
+        return CRYPTO_TAKER_FEE_RATE
+    if market.get("feesEnabled") is False:
+        return 0.0
+    schedule = market.get("feeSchedule")
+    rate = schedule.get("rate") if isinstance(schedule, dict) else None
+    try:
+        if not isinstance(rate, bool) and 0 <= (rate := float(rate)) <= 1:
+            return rate
+    except (OverflowError, TypeError, ValueError):
+        pass
+    return CRYPTO_TAKER_FEE_RATE
+
+
+def _fetch_fee_rate(condition_id: str) -> float:
+    if condition_id:
+        try:
+            return _market_fee_rate(fetch_market(condition_id))
+        except DATA_ERRORS:
+            pass
+    return CRYPTO_TAKER_FEE_RATE
+
+
+def settle_positions(connection: sqlite3.Connection, now: datetime, errors: list) -> dict[str, float]:
+    fee_rates = {}
     cursor = connection.execute(
         "SELECT DISTINCT condition_id FROM copy_book_positions WHERE settled_at IS NULL"
     )
@@ -183,26 +212,28 @@ def settle_positions(connection: sqlite3.Connection, now: datetime, errors: list
     cids = [r[0] if isinstance(r, (list, tuple)) else r["condition_id"] for r in rows]
     for cid in cids:
         try:
-            markets = fetch_markets(cid)
+            market = fetch_market(cid)
         except DATA_ERRORS as exc:
             errors.append({"condition_id": cid, "error": str(exc)})
+            fee_rates[cid] = CRYPTO_TAKER_FEE_RATE
             continue
-        for market in markets:
-            if market.get("conditionId") != cid and market.get("condition_id") != cid:
+        fee_rates[cid] = _market_fee_rate(market)
+        if market is None:
+            continue
+        try:
+            winner = settled_winner(market)
+            if winner is None:
                 continue
-            try:
-                winner = settled_winner(market)
-                if winner is None:
-                    continue
-                with connection:
-                    connection.execute("""
-                        UPDATE copy_book_positions
-                        SET win = (outcome = ?), settled_at = ?,
-                            pnl = shares * ((outcome = ?) - fill_price) - fee
-                        WHERE condition_id = ? AND settled_at IS NULL
-                    """, (winner, now.isoformat(), winner, cid))
-            except DATA_ERRORS as exc:
-                errors.append({"condition_id": cid, "error": str(exc)})
+            with connection:
+                connection.execute("""
+                    UPDATE copy_book_positions
+                    SET win = (outcome = ?), settled_at = ?,
+                        pnl = shares * ((outcome = ?) - fill_price) - fee
+                    WHERE condition_id = ? AND settled_at IS NULL
+                """, (winner, now.isoformat(), winner, cid))
+        except DATA_ERRORS as exc:
+            errors.append({"condition_id": cid, "error": str(exc)})
+    return fee_rates
 
 
 def mark_seen(connection: sqlite3.Connection, wallet_name: str, tx_hash: str, token_id: str) -> None:
@@ -279,12 +310,13 @@ def review_open_copies(
     now: datetime | None,
     errors: list,
     *,
+    fee_rates: dict[str, float],
     snapshots: dict[str, BidSnapshot] | None = None,
 ) -> None:
     """Store each open copy's best bid and close the copies the wallet no longer holds."""
     open_copies = connection.execute(
         """
-        SELECT rowid, token_id, shares, fill_price, fee
+        SELECT rowid, token_id, shares, fill_price, fee, condition_id
         FROM copy_book_positions WHERE wallet_name = ? AND settled_at IS NULL
         ORDER BY rowid
         """,
@@ -317,11 +349,12 @@ def review_open_copies(
     with connection:
         connection.execute("BEGIN IMMEDIATE")
         save_last_bids(connection, bids)
-        for rowid, token_id, shares, entry_price, entry_fee in open_copies:
+        for rowid, token_id, shares, entry_price, entry_fee, condition_id in open_copies:
             # An empty or failed holdings read is not proof the wallet sold, so it closes nothing.
             if token_id in bids and holdings and not holdings.get(token_id):
                 _, read_at, levels = snapshots[token_id]
-                fill = walk_bid_book(levels, shares)
+                fee_rate = fee_rates.get(condition_id, CRYPTO_TAKER_FEE_RATE)
+                fill = walk_bid_book(levels, shares, fee_rate=fee_rate)
                 if fill is not None:
                     exit_price, exit_fee = fill
                     pnl = shares * (exit_price - entry_price) - entry_fee - exit_fee
@@ -336,6 +369,8 @@ def copy_wallet_trades(
     errors: list,
     reader: PublicReader | None = None,
     clock: Callable[[], datetime] | None = None,
+    *,
+    fee_rates: dict[str, float],
 ) -> None:
     global REQUEST_COUNT
     pass_now = now or _utc_now()
@@ -432,7 +467,8 @@ def copy_wallet_trades(
 
         fill_time = clock() if clock is not None else (_utc_now() if now is None else now)
 
-        fill = walk_ask_book(book, SHARES, fee_rate=CRYPTO_TAKER_FEE_RATE)
+        # The per-level fee scales with the rate, so look it up only for accepted fills.
+        fill = walk_ask_book(book, SHARES, fee_rate=1.0)
         if not fill.complete:
             record_skip(connection, fill_time, wallet_name, "thin_book")
             mark_seen(connection, wallet_name, tx_hash, token_id)
@@ -453,6 +489,10 @@ def copy_wallet_trades(
             continue
 
         their_timestamp = int(trade["timestamp"])
+        condition_id = str(trade.get("condition_id") or "")
+        if condition_id not in fee_rates:
+            fee_rates[condition_id] = _fetch_fee_rate(condition_id)
+        fee = fill.fee_cost * fee_rates[condition_id]
         with connection:
             connection.execute("BEGIN IMMEDIATE")
             # The hourly rule can cut the wallet while the order book is being read.
@@ -465,9 +505,9 @@ def copy_wallet_trades(
                         event_slug
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    wallet_name, address, tx_hash, token_id, str(trade.get("condition_id", "")),
+                    wallet_name, address, tx_hash, token_id, condition_id,
                     str(trade.get("title", "")), str(trade.get("outcome", "")),
-                    their_price, their_timestamp, fill_price, fill.fee_cost, SHARES,
+                    their_price, their_timestamp, fill_price, fee, SHARES,
                     fill_time.isoformat(), float(fill_time.timestamp() - their_timestamp),
                     event_slug,
                 ))
@@ -490,18 +530,21 @@ def run_once(
     pass_now = now or _utc_now()
     pass_now = pass_now.replace(tzinfo=UTC) if pass_now.tzinfo is None else pass_now.astimezone(UTC)
     errors: list[dict] = []
-    settle_positions(connection, pass_now, errors)
+    fee_rates = settle_positions(connection, pass_now, errors)
     # All wallets draw from the same remaining bid depth for a token in this pass.
     snapshots: dict[str, BidSnapshot] = {}
     # Paused wallets are still fetched: their stale trades are counted as skips in the report,
     # and their fresh trades are marked seen so they are not copied when the wallet is resumed.
     for wallet_name, address in WALLETS.items():
         # Before copying, so copies the wallet has left free their slots.
-        review_open_copies(connection, wallet_name, address, pass_now if now else None, errors, snapshots=snapshots)
+        review_open_copies(
+            connection, wallet_name, address, pass_now if now else None, errors,
+            fee_rates=fee_rates, snapshots=snapshots,
+        )
         try:
             copy_wallet_trades(
                 connection, wallet_name, address, now, errors,
-                reader=reader, clock=clock,
+                reader=reader, clock=clock, fee_rates=fee_rates,
             )
         except WALLET_ERRORS as exc:
             errors.append({"wallet_name": wallet_name, "error": str(exc)})

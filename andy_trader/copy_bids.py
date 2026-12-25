@@ -41,7 +41,7 @@ def best_bid(book: dict) -> float | None:
     return max((price for price, _ in read_bid_levels(book)), default=None)
 
 
-def walk_bid_book(levels: BidLevels, shares: float) -> tuple[float, float] | None:
+def walk_bid_book(levels: BidLevels, shares: float, *, fee_rate: float) -> tuple[float, float] | None:
     """Sell into bids sorted low to high. Consume depth only when all shares sell."""
     target = remaining = Decimal(str(shares))
     proceeds = fee = Decimal(0)
@@ -50,7 +50,7 @@ def walk_bid_book(levels: BidLevels, shares: float) -> tuple[float, float] | Non
         take = min(size, remaining)
         level_price = Decimal(str(price))
         proceeds += take * level_price
-        fee += taker_fee(take, level_price)
+        fee += taker_fee(take, level_price, fee_rate)
         remaining -= take
         if remaining == 0:
             del levels[index + 1:]
