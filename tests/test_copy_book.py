@@ -13,6 +13,11 @@ from andy_trader.copy_bids import load_last_bids, save_last_bids
 from andy_trader.store import connect
 import run_copy_book as runner
 
+
+@pytest.fixture(autouse=True)
+def copying_is_on(monkeypatch):
+    monkeypatch.setattr(copy, "PAUSED", False)
+
 NOW = datetime.fromtimestamp(1300, UTC)
 
 
@@ -1428,3 +1433,20 @@ def test_copy_without_a_readable_bid_is_closed_on_a_later_pass(db, network, monk
 
     row, = positions(db)
     assert (row["settled_at"], row["close_reason"]) == (later.isoformat(), "wallet_left")
+
+
+def test_paused_book_opens_nothing_and_does_not_copy_the_trade_later(tmp_path, monkeypatch):
+    monkeypatch.setattr(copy, "PAUSED", True)
+    monkeypatch.setattr(copy, "fetch_book", Mock(side_effect=AssertionError("no order book is needed")))
+    now = datetime(2026, 12, 25, 12, tzinfo=UTC)
+    trade = {"type": "TRADE", "side": "BUY", "timestamp": int(now.timestamp()) - 60, "transaction_hash": "tx",
+             "token_id": "token", "condition_id": "c", "price": 0.5}
+    with connect(tmp_path / "c.db") as connection:
+        copy.initialize_copy_book(connection)
+        connection.execute("INSERT INTO copy_book_cursor VALUES ('dromedaryy', 1)")
+        reader = Mock()
+        reader.get.return_value = [trade]
+        monkeypatch.setattr(copy, "WALLETS", {"dromedaryy": "0x1"})
+        copy.copy_wallet_trades(connection, "dromedaryy", "0x1", now, [], reader=reader, fee_rates={})
+        assert connection.execute("SELECT count(*) FROM copy_book_positions").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM copy_book_seen").fetchone()[0] == 1

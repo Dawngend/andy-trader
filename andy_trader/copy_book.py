@@ -49,6 +49,9 @@ WALLETS = {
 # See research/lpgb_profile_check.md.
 # Settlement and reporting continue; remove a wallet from this set to resume it.
 PAUSED_WALLETS = {"sharky6999", "bigggggggg", "lpgb"}
+# 2026-12-25: no new copies at all. With one copy per bet, 326 bets lost 1,219 dollars on 17,559 staked: the late
+# price (974) and the fees (435) cost more than the wallets ever earned (190 before both). Open copies run on.
+PAUSED = True
 
 SHARES = 100
 # 2026-12-24: 54 copies filled more than 5 cents above the wallet's price; the 37 settled
@@ -424,7 +427,7 @@ def copy_wallet_trades(
             record_skip(connection, now or _utc_now(), wallet_name, "stale")
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
-        if wallet_name in PAUSED_WALLETS:
+        if PAUSED or wallet_name in PAUSED_WALLETS:
             mark_seen(connection, wallet_name, tx_hash, token_id)
             continue
         if learning_cut is None:
