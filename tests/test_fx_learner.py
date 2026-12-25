@@ -349,8 +349,9 @@ def hold(db, broker, sides):
 @pytest.mark.parametrize("held, wanted", [
     ({EUR: "long", GBP: "short"}, {EUR: "long", GBP: "flat", "AUD-USD": "long"}),  # too much once the close is done
     ({EUR: "short"}, {EUR: "flat", GBP: "flat", "AUD-USD": "short"}),  # too much while the close is still open
+    ({EUR: "long", GBP: "short"}, {EUR: "flat", GBP: "flat", "AUD-USD": "long"}),  # too much if only one close works
 ])
-def test_an_open_must_fit_the_cap_with_and_without_the_planned_closes(db, config, broker, held, wanted):
+def test_an_open_must_fit_the_cap_whichever_planned_closes_succeed(db, config, broker, held, wanted):
     config.update(instruments=list(wanted), exposure_cap_units=1)
     config["symbol_map"]["AUD-USD"] = "AUDUSD"
     config["quote_to_account_rate"]["AUD-USD"] = 1
@@ -361,7 +362,7 @@ def test_an_open_must_fit_the_cap_with_and_without_the_planned_closes(db, config
         opus_decides(db, target, instrument=instrument, conviction=0.9 if instrument == "AUD-USD" else 0.2)
     run(db, config)
     assert decision(db, "AUD-USD")["reason"] == "exposure cap exceeded for USD"
-    assert [row["action"] for row in intents(db)[len(held):]] == ["close"]
+    assert {row["action"] for row in intents(db)[len(held):]} == {"close"}
 
 
 def test_monday_morning_closes_at_the_open_and_opens_with_the_first_finished_bar(db, config, broker):

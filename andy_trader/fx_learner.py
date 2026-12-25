@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from itertools import pairwise
+from itertools import combinations, pairwise
 from math import fsum, isclose, isfinite, sqrt
 from pathlib import Path
 from statistics import fmean, pstdev
@@ -505,10 +505,11 @@ def run_once(connection, config, now, server_utc_offset_hours):
         except _Skip as exc:
             skips[name] = str(exc)
 
-    # The closes of this run can still fail, so a new trade must fit with them open and with them done.
+    # Each close of this run can still fail, so a new trade must fit whichever of them succeed.
     units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
-    after_closes = Counter({name: count for name, count in units.items()
-                            if name not in picks or len(held[name]) > 1 or count == picks[name].target})
+    closing = [name for name, pick in picks.items() if len(held[name]) == 1 and units[name] != pick.target]
+    exposures = [Counter({name: count for name, count in units.items() if name not in closed})
+                 for number in range(len(closing) + 1) for closed in combinations(closing, number)]
     counts = Counter()
     with connection:
         if opus_decides:
@@ -519,7 +520,7 @@ def run_once(connection, config, now, server_utc_offset_hours):
         for name, pick in sorted(picks.items(), key=lambda item: (-item[1].score, item[0])):
             try:
                 action, reason = _plan(connection, config, now, account, name, pick, held[name],
-                                       config["symbol_map"][name] in blocked, (units, after_closes),
+                                       config["symbol_map"][name] in blocked, exposures,
                                        allow_opens=server_utc_offset_hours is not None)
                 if opus_decides:
                     reason = _OPUS_REASONS.get(action, reason)
