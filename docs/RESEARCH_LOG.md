@@ -828,7 +828,7 @@ paper book is set against a chance test: the same trades, 1,000 times, with a co
 decides if that day's trades are reversed. Whole days are flipped because the coins move almost as one. Sizes,
 holding times and exits stay the same, so it is not a replay of other books.
 
-The 2021–2026 replay estimated that funding cost the trend rule about $5,300 on $8,000. The `trend40`, `trend_vote`, `acct500`, and `trend40_nostop` paper books now share the Opus funding ledger (`paper_funding`). Each payment uses the position held at the time, the exact Bybit hourly open, and the stored Bybit rate. The first run settles available history from each book's first trade, and missing data is picked up when it arrives. Historical payments count in reported profit but are excluded from trading capital and loss limits so the catch-up cannot trigger a halt.
+The 2021 to 2026 replay estimated that funding cost the trend rule about $5,300 on $8,000. The `trend40`, `trend_vote`, `acct500`, and `trend40_nostop` paper books now share the Opus funding ledger (`paper_funding`). Each payment uses the position held at the time, the exact Bybit hourly open, and the stored Bybit rate. The first run settles available history from each book's first trade, and missing data is picked up when it arrives. The old payments were about 20 dollars over all four books and at most 0.4% of one coin's money, so they are booked like any other payment and cannot reach a loss limit.
 
 ## Honest expectations
 

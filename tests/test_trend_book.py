@@ -320,32 +320,6 @@ def test_trend_backfill_uses_held_side_and_leveraged_trade_quantity_once(db):
         assert state.cash == pytest.approx(trades[-1].cash_after + sum(amount for _, _, amount in expected))
 
 
-@pytest.mark.parametrize("rate, delay", [(0.10, 0), (0.30, 0), (0.50, 0), (0.50, 1)])
-def test_trend_backfill_does_not_trip_daily_drawdown_or_total_loss_limits(db, rate, delay):
-    old = NOW.replace(hour=8)
-    opened = execute_paper_trade(db, predictor="trend40", instrument=INSTRUMENT, target_side="long", price=100,
-                                 now_iso=(old - timedelta(days=1)).isoformat(), starting_cash=1000, reason="history")
-    mark_to_market(db, predictor="trend40", instrument=INSTRUMENT, price=100, now_iso=(old - timedelta(hours=1)).isoformat())
-    funding_price(db, old, 100)
-    funding_rate(db, old, rate, seen=NOW + timedelta(minutes=delay))
-    for minute in (0, 1, 2):
-        now = NOW + timedelta(minutes=minute)
-        record(db, [price_bar(at=now)], at=now)
-        trend_book.run_once(db, now=now)
-        state = get_or_create_state(db, predictor="trend40", instrument=INSTRUMENT, now_iso=now.isoformat())
-        assert state.position_qty == opened.qty
-        assert state.cash == pytest.approx(-opened.qty * 100 * rate if minute >= delay else opened.cash_after)
-        assert db.execute("SELECT tripped_reason FROM risk_kill_switch WHERE predictor = 'trend40'").fetchone() is None
-
-    live = NOW.replace(hour=16)
-    funding_rate(db, live, 0.06)
-    funding_price(db, live, 100)
-    record(db, [price_bar(at=live)], at=live)
-    trend_book.run_once(db, now=live)
-    reason, = db.execute("SELECT tripped_reason FROM risk_kill_switch WHERE predictor = 'trend40'").fetchone()
-    assert reason.startswith("daily loss")
-
-
 @pytest.mark.parametrize("missing", ["price", "rate"])
 def test_trend_funding_waits_for_the_rate_and_the_exact_hour_price(db, missing):
     opened = execute_paper_trade(db, predictor="trend40", instrument=INSTRUMENT, target_side="long", price=100,

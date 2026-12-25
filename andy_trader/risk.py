@@ -226,7 +226,6 @@ def check_and_enforce(
     current_equity: float | None = None,
     day_open_equity: float | None = None,
     limits: RiskLimits = RiskLimits(),
-    use_adjusted_equity: bool = False,
 ) -> RiskDecision:
     """The gate a trade must pass before it is allowed to execute.
 
@@ -264,9 +263,8 @@ def check_and_enforce(
                 severity=existing["severity"],
             )
 
-    equity = "COALESCE(risk_equity, equity)" if use_adjusted_equity else "equity"
     curve = connection.execute(
-        f"SELECT {equity} AS equity, recorded_at FROM paper_equity_curve WHERE predictor = ? AND instrument = ? "
+        "SELECT equity, recorded_at FROM paper_equity_curve WHERE predictor = ? AND instrument = ? "
         "ORDER BY recorded_at ASC",
         (predictor, instrument),
     ).fetchall()
