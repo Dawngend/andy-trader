@@ -1,15 +1,18 @@
-"""Finished daily prices and target weights for the long-term paper mix."""
+"""Long-term paper mix of stocks, government bonds and gold."""
 
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from http.client import HTTPException
 from itertools import pairwise
 import json
 from math import isfinite
+import sqlite3
 from statistics import stdev
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 SYMBOLS = ("SPY", "EFA", "IEF", "GLD")
+STARTING_CASH = 10_000.0
+COST_RATE = 0.001
 HISTORY_DAYS = 120
 RETURN_DAYS = 60
 NEW_YORK = ZoneInfo("America/New_York")
@@ -103,3 +106,56 @@ def weights(prices: dict[date, dict[str, float]]) -> dict[str, float]:
         inverse[symbol] = 1 / volatility
     total = sum(inverse.values())
     return {symbol: value / total for symbol, value in inverse.items()}
+
+
+def initialize_grow_book(connection: sqlite3.Connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS grow_book_days (
+            day TEXT NOT NULL PRIMARY KEY,
+            worth REAL NOT NULL,
+            spy REAL NOT NULL,
+            efa REAL NOT NULL,
+            ief REAL NOT NULL,
+            gld REAL NOT NULL,
+            cost REAL NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS grow_book_trades (
+            day TEXT NOT NULL,
+            name TEXT NOT NULL,
+            dollars REAL NOT NULL,
+            cost REAL NOT NULL,
+            PRIMARY KEY (day, name)
+        )
+        """
+    )
+
+
+def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> None:
+    """Open the book at the newest finished close if it has not started yet."""
+    prices = fetch_prices(now or datetime.now(UTC))
+    day = max(prices).isoformat()
+    targets = weights(prices)
+    # The fee is charged on invested dollars, not on the starting balance.
+    cost = STARTING_CASH * COST_RATE / (1 + COST_RATE)
+    worth = STARTING_CASH - cost
+    holdings = {name: worth * targets[name] for name in SYMBOLS}
+
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        initialize_grow_book(connection)
+        if connection.execute("SELECT 1 FROM grow_book_days LIMIT 1").fetchone():
+            return
+        connection.execute(
+            "INSERT INTO grow_book_days (day, worth, spy, efa, ief, gld, cost) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (day, worth, *holdings.values(), cost),
+        )
+        connection.executemany(
+            "INSERT INTO grow_book_trades (day, name, dollars, cost) VALUES (?, ?, ?, ?)",
+            [(day, name, dollars, abs(dollars) * COST_RATE) for name, dollars in holdings.items()],
+        )
