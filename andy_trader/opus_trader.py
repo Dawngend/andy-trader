@@ -21,6 +21,7 @@ from math import fsum, log
 import os
 from pathlib import Path
 import random
+import re
 import sqlite3
 from statistics import fmean, median, pstdev
 import subprocess
@@ -363,8 +364,9 @@ def ask_claude(evidence):
             # A child that Claude started can hold the output open, so end them all and wait for nothing.
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, timeout=60)
             raise TimeoutError(f"Claude did not answer in {TIMEOUT_SECONDS // 60} minutes") from None
-    if not output.strip():
-        raise RuntimeError(f"Claude gave no answer: {errors.strip()[:500]}")
+    if process.returncode:
+        told = re.search(r'"result": ?"([^"]+)', output)
+        raise RuntimeError(f"Claude ended with exit code {process.returncode}: {told[1] if told else errors.strip()[:500]}")
     return output
 
 

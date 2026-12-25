@@ -248,6 +248,15 @@ def test_a_missing_program_is_named(monkeypatch):
         opus_trader.ask_claude("the evidence")
 
 
+@pytest.mark.parametrize("result, told", [("usage limit reached", "usage limit reached"), (None, "it broke")])
+def test_an_answer_with_an_error_exit_code_is_refused(stand_in, tmp_path, result, told):
+    answer_file = tmp_path / "answer.json"
+    answer_file.write_text(raw(answer(), result=result) if result else "", encoding="utf-8")
+    stand_in(f"import sys; print(open({str(answer_file)!r}).read()); sys.exit('it broke')")
+    with pytest.raises(RuntimeError, match=f"exit code 1: {told}"):
+        opus_trader.ask_claude("the evidence")
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="taskkill is a Windows program")
 def test_a_timeout_ends_the_children_too_and_does_not_wait_for_them(stand_in, tmp_path):
     pid_file = tmp_path / "child.txt"
