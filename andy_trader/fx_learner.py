@@ -83,6 +83,19 @@ def init_tables(connection):
             trade_count INTEGER NOT NULL, target INTEGER, action TEXT NOT NULL, reason TEXT NOT NULL
         )
     """)
+    # What the demo account was worth on each run, and the open result of each trade. The dashboard draws these.
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS fx_account_history (
+            recorded_at TEXT PRIMARY KEY, balance REAL NOT NULL, equity REAL NOT NULL,
+            estimated INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS fx_position_history (
+            recorded_at TEXT NOT NULL, ticket INTEGER NOT NULL, instrument TEXT NOT NULL, side TEXT NOT NULL,
+            volume REAL NOT NULL, profit REAL NOT NULL, PRIMARY KEY (recorded_at, ticket)
+        )
+    """)
 
 
 def _add_counts_column(connection):
@@ -299,7 +312,20 @@ def _record_finished(connection, mt5, config, open_tickets, offset):
         """, (intent_id, instrument, label, side, volume, opened_at, closed_at, pnl, pnl / notional))
 
 
-def _demo_snapshot(connection, config, offset):
+def _record_account(connection, now, account, positions, config):
+    instruments = {symbol: name for name, symbol in config["symbol_map"].items()}
+    connection.execute("INSERT OR IGNORE INTO fx_account_history (recorded_at, balance, equity) VALUES (?, ?, ?)",
+                       (now.isoformat(), _field(account, "balance"), _field(account, "equity")))
+    connection.executemany("""
+        INSERT OR IGNORE INTO fx_position_history (recorded_at, ticket, instrument, side, volume, profit)
+        VALUES (?, ?, ?, ?, ?, ?)
+    """, [(now.isoformat(), _field(p, "ticket"), instruments[_field(p, "symbol")],
+           "long" if _field(p, "type") == 0 else "short", _field(p, "volume"),
+           _field(p, "profit") + _field(p, "swap"))
+          for p in positions if _field(p, "magic") == config["magic"] and _field(p, "symbol") in instruments])
+
+
+def _demo_snapshot(connection, config, now, offset):
     mt5 = mt5_collector._mt5()
     with mt5_collector.ready_terminal(mt5):
         account = mt5_demo_sender._require_demo_account(mt5)
@@ -307,6 +333,8 @@ def _demo_snapshot(connection, config, offset):
         if positions is None:
             raise RuntimeError("MT5 positions_get() returned None")
         held, blocked = _inventory(connection, positions, config)
+        with connection:
+            _record_account(connection, now, account, positions, config)
         if offset is not None:
             with connection:
                 _record_finished(connection, mt5, config, {_field(p, "ticket") for p in positions}, offset)
@@ -410,7 +438,7 @@ def run_once(connection, config, now, server_utc_offset_hours):
     fx_orders.init_tables(connection)
     mt5_demo_sender.init_tables(connection)
     mt5_collector.initialize_spec_table(connection)
-    account, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours)
+    account, held, blocked = _demo_snapshot(connection, config, now, server_utc_offset_hours)
     units = Counter({name: sum(pos.direction for pos in positions) for name, positions in held.items()})
     picks = {}
     skips = {}

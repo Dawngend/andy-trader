@@ -96,6 +96,7 @@ class FakeMT5:
             trade_mode=self.trade_mode,
             login=123456,
             server="DemoServer",
+            balance=self.equity,
             equity=self.equity,
             leverage=50,
         )
