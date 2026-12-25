@@ -819,9 +819,10 @@ cap and the sender are the same as before. The trades are labelled `opus`, and t
 hour is saved in `fx_learner_shadow` so both can be compared.
 
 **The report.** A probability is scored from the first hourly price after the decision to the first one 5 days
-later. The Brier score is set against always saying 50% and against the share that went up. The paper book is set
-against 1,000 random books with the same trades, where a coin flip decides for each day if that day's trades
-are reversed. Whole days are flipped because the coins move almost as one.
+later. The Brier score is set against always saying 50% and against the share that went up. The result of the
+paper book is set against a chance test: the same trades, 1,000 times, with a coin flip for each opening day that
+decides if that day's trades are reversed. Whole days are flipped because the coins move almost as one. Sizes,
+holding times and exits stay the same, so it is not a replay of other books.
 
 ## Honest expectations
 

@@ -628,11 +628,13 @@ def test_the_book_result_matches_its_equity_and_reaches_the_total(crypto, forex,
     assert group.pnl == pytest.approx(result)
     assert group.note.startswith("Opus decisions")
     assert total_pnl._counts_toward_total(group)
-    assert f"16 trades. Result {result:+,.2f} dollars on 8,000" in opus_trader.report(crypto, forex, NOW + 2 * DAY)
+    text = opus_trader.report(crypto, forex, NOW + 2 * DAY)
+    assert f"16 trades. Result {result:+,.2f} dollars on 8,000" in text
+    assert "the same trades with their direction flipped by chance" in text and "random books" not in text
 
 
-def test_random_books_reverse_whole_days_and_pay_the_same_costs():
-    results = opus_trader.random_results([("2026-12-10", 30.0, 1.0), ("2026-12-10", -10.0, 1.0)])
+def test_the_chance_test_flips_whole_days_and_pays_the_same_costs():
+    results = opus_trader.flipped_results([("2026-12-10", 30.0, 1.0), ("2026-12-10", -10.0, 1.0)])
     assert len(results) == 1000
     assert set(results) == {18.0, -22.0}
     assert 400 < results.count(18.0) < 600

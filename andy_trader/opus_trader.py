@@ -63,7 +63,7 @@ RESIZE_GAP = 0.5  # a resize closes and opens again, so small differences are le
 NO_DECISION_DAYS = 3  # counted in days, because the hour of the decision changes a little every day
 
 SCORED_DAYS_NEEDED = 60
-RANDOM_BOOKS = 1000
+FLIPS = 1000
 
 ANSWER_SCHEMA = {
     "type": "object", "required": ["decisions"], "additionalProperties": False,
@@ -618,11 +618,11 @@ def _trade_result(connection, coin, opened, exit_price, exit_cost, closed_at):
     return opened_at[:10], move + funding, cost + exit_cost
 
 
-def random_results(trades):
-    """Results of random books: the same trades, but a coin flip per day decides whether that day's trades are reversed.
+def flipped_results(trades):
+    """The result of the same trades when a coin flip per opening day decides if that day's trades are reversed.
 
-    One flip covers the whole day because the coins move together. A flip per coin would make the random
-    books look safer than the real one.
+    Sizes, holding times and exits stay as they were, so this is not a replay: a reversed trade would have met its
+    stop at another time. One flip covers the whole day because the coins move together.
     """
     results_by_day = defaultdict(float)
     for day, result, _ in trades:
@@ -630,7 +630,7 @@ def random_results(trades):
     costs = fsum(cost for _, _, cost in trades)
     chance = random.Random(0)
     return sorted(fsum(result * chance.choice((1, -1)) for result in results_by_day.values()) - costs
-                  for _ in range(RANDOM_BOOKS))
+                  for _ in range(FLIPS))
 
 
 def report(crypto, forex, now):
@@ -651,14 +651,14 @@ def report(crypto, forex, now):
     if trades:
         costs = fsum(cost for _, _, cost in trades)
         result = fsum(move for _, move, _ in trades) - costs
-        chance = random_results(trades)
+        chance = flipped_results(trades)
         funding = crypto.execute("SELECT total(amount) FROM opus_funding").fetchone()[0]
         lines += [
             f"{len(trades)} trades. Result {result:+,.2f} dollars on {STARTING_CASH * len(COINS):,.0f}, with {costs:,.2f} of "
             f"fees and slippage and {funding:+,.2f} of funding counted.",
-            f"{RANDOM_BOOKS:,} random books with the same sizes and holding times: middle {median(chance):+,.2f}, "
-            f"90% between {chance[RANDOM_BOOKS // 20]:+,.2f} and {chance[-RANDOM_BOOKS // 20]:+,.2f}. "
-            f"{fmean(value >= result for value in chance):.0%} did at least as well.",
+            f"Chance test, {FLIPS:,} times the same trades with their direction flipped by chance for each day: middle "
+            f"{median(chance):+,.2f}, 90% between {chance[FLIPS // 20]:+,.2f} and {chance[-FLIPS // 20]:+,.2f}. "
+            f"{fmean(value >= result for value in chance):.0%} did at least as well. Exits are not replayed.",
         ]
     else:
         lines.append("No trades yet.")
