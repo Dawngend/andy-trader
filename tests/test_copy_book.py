@@ -91,9 +91,16 @@ def network(monkeypatch):
             tok = params["token_id"][0]
             return state["books"].get(tok, make_book(0.90, 100))
         if url.startswith(copy.GAMMA_MARKETS_URL):
-            cids = params.get("condition_ids", [""])[0]
-            state["market_requests"].append((cids, params.get("closed", [None])[0]))
-            return state["markets"].get(cids, [])
+            cid, = params["condition_ids"]
+            assert cid, f"Missing condition ID in {url}"
+            closed, = params.get("closed", ["false"])
+            closed = closed.lower()
+            assert closed in {"false", "true", "any"}, f"Invalid closed filter in {url}"
+            state["market_requests"].append((cid, closed))
+            markets = state["markets"].get(cid, [])
+            if closed == "any":
+                return markets
+            return [market for market in markets if market["closed"] == (closed == "true")]
         raise AssertionError(f"Unexpected url: {url}")
 
     monkeypatch.setattr("andy_trader.wallet_scout._http_json", mock_http)
