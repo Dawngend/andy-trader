@@ -32,7 +32,7 @@ from andy_trader.portfolio import execute_paper_trade, get_or_create_state, init
 from andy_trader.risk import check_and_enforce
 from andy_trader.signals import FUNDING_RATE, initialize_signals
 from andy_trader.store import connect, default_database_path
-from andy_trader.trend_book import INSTRUMENTS as COINS, fresh_price
+from andy_trader.trend_book import INSTRUMENTS as COINS
 
 BOOK = "opus"
 MODEL = "claude-opus-5-6"
@@ -44,7 +44,8 @@ PAIRS = ("EUR-USD", "GBP-USD", "USD-JPY", "AUD-USD", "USD-CAD", "USD-CHF", "NZD-
 TARGETS = ("long", "short", "flat")
 
 # Interval: length of one bar, and how far back to read.
-BARS = {"1d": (timedelta(days=1), timedelta(days=100)), "1h": (timedelta(hours=1), timedelta(days=7))}
+BARS = {"1d": (timedelta(days=1), timedelta(days=100)), "1h": (timedelta(hours=1), timedelta(days=7)),
+        "1m": (timedelta(minutes=1), timedelta(minutes=4))}
 HISTORY_DAYS = 61
 VOLATILITY_DAYS = 20
 HORIZON = timedelta(days=5)
@@ -149,7 +150,9 @@ def newest_decision(connection, instrument, now):
 
 # Prices: only bars that had finished, and were stored, at the moment asked about.
 
-def _venue(instrument):
+def _venue(instrument, interval="1h"):
+    if interval == "1m":
+        return "binance"
     return "bybit" if instrument in COINS else "mt5_demo"
 
 
@@ -163,7 +166,7 @@ def finished_closes(connection, instrument, interval, now):
         WHERE instrument = :instrument AND venue = :venue AND interval = :interval AND degraded = 0
           AND close > 0 AND open_time BETWEEN :oldest AND :now AND first_seen_at <= :now
         ORDER BY open_time, seen_at
-    """, {"instrument": instrument, "venue": _venue(instrument), "interval": interval,
+    """, {"instrument": instrument, "venue": _venue(instrument, interval), "interval": interval,
           "oldest": (now - history).isoformat(), "now": now.isoformat()})
     closes = {}
     for open_time, close, seen_at in rows:
@@ -171,6 +174,11 @@ def finished_closes(connection, instrument, interval, now):
         if end <= datetime.fromisoformat(seen_at):
             closes[end] = close
     return closes
+
+
+def fresh_price(connection, coin, now):
+    """Close of the newest finished minute, or None when the last 4 minutes have none."""
+    return next(reversed(finished_closes(connection, coin, "1m", now).values()), None)
 
 
 def daily_volatility(closes):
@@ -184,7 +192,7 @@ def price_after(connection, instrument, when, now):
     row = connection.execute("""
         SELECT open_time, open FROM crypto_observations
         WHERE instrument = ? AND venue = ? AND interval = '1h' AND degraded = 0 AND open > 0
-          AND open_time BETWEEN ? AND ? ORDER BY open_time, first_seen_at LIMIT 1
+          AND open_time >= ? AND first_seen_at <= ? ORDER BY open_time, first_seen_at LIMIT 1
     """, (instrument, _venue(instrument), when.isoformat(), now.isoformat())).fetchone()
     if row is None:
         return None

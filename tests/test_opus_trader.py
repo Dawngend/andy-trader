@@ -146,6 +146,22 @@ def test_evidence_uses_nothing_unfinished_or_stored_later(crypto, forex):
     assert opus_trader.build_evidence(crypto, forex, NOW) == before
 
 
+def test_the_book_uses_only_a_minute_bar_that_was_stored_after_it_finished(crypto):
+    minute = NOW - MINUTE
+    store(crypto, BTC, "1m", minute, 777, minute + timedelta(seconds=30), venue="binance")
+    assert opus_trader.run_book(crypto, NOW) == list(COINS)
+    store(crypto, BTC, "1m", minute - MINUTE, 100, minute + timedelta(seconds=30), venue="binance")
+    opus_trader.run_book(crypto, NOW)
+    assert crypto.execute("SELECT mark_price FROM paper_equity_curve").fetchall()[0][0] == 100
+    assert opus_trader.run_book(crypto, NOW + 4 * MINUTE) == list(COINS)  # too old by now
+
+
+def test_a_price_that_arrives_late_is_not_known_before(crypto):
+    store(crypto, BTC, "1h", NOW.replace(minute=0) + HOUR, 20, NOW + 5 * DAY)
+    assert opus_trader.price_after(crypto, BTC, NOW, NOW + DAY) is None
+    assert opus_trader.price_after(crypto, BTC, NOW, NOW + 5 * DAY) == 20
+
+
 def test_evidence_shows_open_positions_and_how_the_last_decisions_did(crypto, forex, paths):
     for coin in COINS:
         seed_history(crypto, coin)
@@ -502,7 +518,8 @@ def test_report_scores_the_probabilities_and_says_too_early_under_60_days(crypto
     for day in range(70):
         save(crypto, paths, answer("long", 0.5, 0.8), first + day * DAY)
         # Prices 100, 101, 102, 103, 100 and so on: 5 days later the price is higher on 3 of every 4 days.
-        store(crypto, BTC, "1h", first.replace(minute=0) + day * DAY + HOUR, 100 + day % 4, NOW)
+        opened = first.replace(minute=0) + day * DAY + HOUR
+        store(crypto, BTC, "1h", opened, 100 + day % 4, opened + 3 * MINUTE)
 
     early = opus_trader.report(crypto, forex, first + 60 * DAY)
     assert "TOO EARLY: 55 of 60 scored days." in early

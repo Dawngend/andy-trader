@@ -124,19 +124,6 @@ def _has_traded(connection: sqlite3.Connection, book: str, instrument: str) -> b
     ).fetchone() is not None
 
 
-def fresh_price(connection: sqlite3.Connection, instrument: str, moment: datetime) -> float | None:
-    """Close of the newest finished 1-minute bar, or None when it is too old to trade on."""
-    row = connection.execute(
-        "SELECT open_time, close FROM crypto_observations WHERE instrument = ? "
-        "AND venue = 'binance' AND interval = '1m' AND degraded = 0 AND close > 0 "
-        "AND open_time <= ? ORDER BY open_time DESC, first_seen_at DESC LIMIT 1",
-        (instrument, (moment - timedelta(minutes=1)).isoformat()),
-    ).fetchone()
-    if row is None or (moment - datetime.fromisoformat(row["open_time"])).total_seconds() > STALE_PRICE_SECONDS:
-        return None
-    return float(row["close"])
-
-
 def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> None:
     initialize_trend_book(connection)
     moment = (now or datetime.now(UTC)).astimezone(UTC)
@@ -152,10 +139,17 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
             get_or_create_state(connection, predictor=NO_DAILY_STOP_BOOK, instrument=instrument,
                                 starting_cash=STARTING_CASH, leverage=LEVERAGE, now_iso=moment_iso)
 
+    price_cutoff = (moment - timedelta(minutes=1)).isoformat()
     for instrument in INSTRUMENTS:
-        price = fresh_price(connection, instrument, moment)
-        if price is None:
+        price_row = connection.execute(
+            "SELECT open_time, close FROM crypto_observations WHERE instrument = ? "
+            "AND venue = 'binance' AND interval = '1m' AND degraded = 0 AND close > 0 "
+            "AND open_time <= ? ORDER BY open_time DESC, first_seen_at DESC LIMIT 1",
+            (instrument, price_cutoff),
+        ).fetchone()
+        if price_row is None or (moment - datetime.fromisoformat(price_row["open_time"])).total_seconds() > STALE_PRICE_SECONDS:
             continue
+        price = float(price_row["close"])
         closes = None
 
         for book, target_side in (
