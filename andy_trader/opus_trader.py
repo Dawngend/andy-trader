@@ -539,14 +539,17 @@ def charge_funding(connection, coin, now):
         side, held = [(side, held) for traded_at, side, held in trades if traded_at <= funding_time][-1]
         if side == "flat" or funding_time in charged:
             continue
-        price = price_after(connection, coin, datetime.fromisoformat(funding_time), now)
+        price = connection.execute("SELECT open FROM crypto_observations WHERE instrument = ? AND venue = ? "
+                                   "AND interval = '1h' AND degraded = 0 AND open > 0 AND open_time = ? AND first_seen_at <= ? "
+                                   "ORDER BY first_seen_at LIMIT 1",
+                                   (coin, _venue(coin), funding_time, now.isoformat())).fetchone()
         if price is None:
-            continue  # the price bar is not stored yet; a later run charges it
+            continue  # the price of that hour is not stored yet; a later run charges it
         quantity = held if side == "long" else -held
-        amount = -quantity * price * rate
+        amount = -quantity * price[0] * rate
         with connection:
             connection.execute("INSERT INTO opus_funding VALUES (?, ?, ?, ?, ?, ?)",
-                               (coin, funding_time, rate, quantity, price, amount))
+                               (coin, funding_time, rate, quantity, price[0], amount))
             connection.execute("UPDATE paper_portfolio_state SET cash = cash + ? WHERE predictor = ? AND instrument = ?",
                                (amount, BOOK, coin))
 
@@ -592,14 +595,15 @@ def book_trades(connection):
                 trades.append(_trade_result(connection, coin, opened, row[2], row[3], row[4]))
                 opened = None
         if opened:
-            price, at = connection.execute("SELECT mark_price, recorded_at FROM paper_equity_curve WHERE predictor = ? "
-                                           "AND instrument = ? ORDER BY id DESC LIMIT 1", (BOOK, coin)).fetchone()
-            trades.append(_trade_result(connection, coin, opened, price, 0.0, at))
+            price = connection.execute("SELECT mark_price FROM paper_equity_curve WHERE predictor = ? AND instrument = ? "
+                                       "ORDER BY id DESC LIMIT 1", (BOOK, coin)).fetchone()[0]
+            trades.append(_trade_result(connection, coin, opened, price, 0.0, "still open"))
     return trades
 
 
 def _trade_result(connection, coin, opened, exit_price, exit_cost, closed_at):
     side, quantity, price, cost, opened_at = opened
+    # "still open" sorts after every date, so an open trade counts all the funding that is in its cash.
     funding = connection.execute("SELECT total(amount) FROM opus_funding WHERE instrument = ? AND funding_time >= ? "
                                  "AND funding_time < ?", (coin, opened_at, closed_at)).fetchone()[0]
     move = quantity * (exit_price - price) * (1 if side == "long" else -1)

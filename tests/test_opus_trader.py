@@ -501,6 +501,29 @@ def test_funding_is_paid_by_the_right_side_and_only_once(crypto, paths, target, 
     assert [row["amount"] for row in crypto.execute("SELECT amount FROM opus_funding")] == pytest.approx([expected])
 
 
+def test_funding_waits_for_the_price_of_its_own_hour_and_counts_in_the_open_trade(crypto, paths):
+    seed_history(crypto, BTC)
+    save(crypto, paths, answer("long"))
+    quote(crypto, 100, NOW, [BTC])
+    opus_trader.run_book(crypto, NOW)
+    opened = held(crypto)
+    eight = NOW.replace(minute=0) + 8 * HOUR
+    set_funding(crypto, BTC, eight, 0.001, seen=eight)
+    store(crypto, BTC, "1h", eight + 2 * HOUR, 104, eight + 2 * HOUR)
+    quote(crypto, 100, eight + 2 * HOUR, [BTC])
+    opus_trader.run_book(crypto, eight + 2 * HOUR)
+    assert held(crypto).cash == opened.cash  # the 08:00 price is missing, and 10:00 is not a stand-in
+
+    crypto.execute("DELETE FROM paper_equity_curve WHERE recorded_at > ?", (NOW.isoformat(),))
+    store(crypto, BTC, "1h", eight, 110, eight)
+    quote(crypto, 100, eight, [BTC])
+    opus_trader.run_book(crypto, eight)  # the pass, the mark and the funding share one moment
+    paid = opened.position_qty * 110 * 0.001
+    assert opened.cash - held(crypto).cash == pytest.approx(paid)
+    (_, move, _), = opus_trader.book_trades(crypto)
+    assert move == pytest.approx(-paid)
+
+
 def test_funding_that_arrives_after_the_close_is_still_charged(crypto, paths):
     seed_history(crypto, BTC)
     save(crypto, paths, answer("long"))
