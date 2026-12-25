@@ -204,7 +204,9 @@ def _sample_config(tmp_path: Path) -> dict[str, object]:
 
 def _learner_config():
     path = Path(__file__).resolve().parents[1] / "config" / "fx_demo.json"
-    return json.loads(path.read_text(encoding="utf-8"))["learner"]
+    settings = json.loads(path.read_text(encoding="utf-8"))["learner"]
+    # The made-up prices move so much that the live risk would size orders under the smallest lot.
+    return {**settings, "risk_fraction": 0.005}
 
 
 def _write_configs_and_db(tmp_path: Path, config: dict[str, object] | None = None):

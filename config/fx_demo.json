@@ -119,7 +119,7 @@
     "bars": 1500,
     "half_life_bars": 240,
     "trade_weight": 3.0,
-    "risk_fraction": 0.005,
+    "risk_fraction": 0.001,
     "stop_vol_multiple": 2.0,
     "target_vol_multiple": 4.0,
     "expiry_seconds": 1800
