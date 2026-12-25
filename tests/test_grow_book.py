@@ -7,6 +7,7 @@ from urllib.error import URLError
 
 import pytest
 
+import run_grow_book
 from andy_trader import grow_book
 from andy_trader.store import connect
 
@@ -14,8 +15,8 @@ WINTER = datetime(2026, 1, 14, 21, 30, tzinfo=UTC)
 SUMMER = datetime(2026, 7, 15, 20, 30, tzinfo=UTC)
 
 
-def chart(through, price):
-    days = [through.replace(hour=14) - timedelta(days=i) for i in range(180)]
+def chart(through, price, history=180):
+    days = [through.replace(hour=14) - timedelta(days=i) for i in range(history)]
     stamps = [int(day.timestamp()) for day in reversed(days) if day.weekday() < 5]
     return {
         "timestamp": stamps,
@@ -26,8 +27,11 @@ def chart(through, price):
     }
 
 
-def yahoo(monkeypatch, through):
-    charts = {name: chart(through, price) for name, price in zip(("SPY", "EFA", "IEF", "GLD"), (50, 60, 70, 80))}
+def yahoo(monkeypatch, through, history=180):
+    charts = {
+        name: chart(through, price, history)
+        for name, price in zip(("SPY", "EFA", "IEF", "GLD"), (50, 60, 70, 80))
+    }
 
     def open_chart(request, timeout):
         symbol = request.full_url.split("?")[0].split("/")[-1]
@@ -202,3 +206,160 @@ def test_failed_trade_rolls_back_the_whole_opening_day(db, monkeypatch):
     with pytest.raises(sqlite3.IntegrityError, match="gold trade failed"):
         grow_book.run_once(db, now=WINTER)
     assert saved_book(db) == ([], [])
+
+
+@pytest.mark.parametrize("cutoff", [WINTER, SUMMER])
+def test_dividend_revision_uses_both_closes_from_the_new_answer(db, monkeypatch, cutoff):
+    charts = yahoo(monkeypatch, cutoff)
+    for data in charts.values():
+        data["indicators"]["adjclose"][0]["adjclose"][-3] *= 1.01
+    grow_book.run_once(db, now=cutoff - timedelta(days=1))
+    before = saved_book(db)
+    opening = before[0][0]
+
+    spy = charts["SPY"]["indicators"]["adjclose"][0]["adjclose"]
+    spy[:-1] = [price * 0.97 for price in spy[:-1]]
+    spy[-1] = spy[-2] * 1.02
+    grow_book.run_once(db, now=cutoff - timedelta(seconds=1))
+    assert saved_book(db) == before
+
+    grow_book.run_once(db, now=cutoff)
+    (first, today), trades = saved_book(db)
+    assert first == opening
+    assert trades == before[1]
+    assert today["spy"] == pytest.approx(opening["spy"] * 1.02)
+    assert today["worth"] == pytest.approx(opening["worth"] + opening["spy"] * 0.02)
+    assert today["cost"] == 0
+
+
+FRIDAY = datetime(2026, 1, 30, 21, 30, tzinfo=UTC)
+MONDAY = FRIDAY + timedelta(days=3)
+
+
+def month_end_prices(monkeypatch):
+    charts = yahoo(monkeypatch, MONDAY)
+    for name, move in zip(grow_book.SYMBOLS, (0.01, 0.02, 0.04, 0.08)):
+        closes = charts[name]["indicators"]["adjclose"][0]["adjclose"]
+        closes[-4] *= 1.01
+        closes[-2] *= 1 + move
+        closes[-1] = closes[-2]
+    charts["SPY"]["indicators"]["adjclose"][0]["adjclose"][-1] *= 1.5
+
+
+@pytest.mark.parametrize("open_on_friday", [False, True])
+def test_friday_weights_trade_after_mondays_return_and_pay_both_sides(db, monkeypatch, open_on_friday):
+    month_end_prices(monkeypatch)
+    if not open_on_friday:
+        grow_book.run_once(db, now=FRIDAY - timedelta(days=1))
+    grow_book.run_once(db, now=FRIDAY)
+    days, trades = saved_book(db)
+    friday = days[-1]
+    assert len(trades) == 4
+    if not open_on_friday:
+        assert friday["cost"] == 0
+        assert friday["spy"] == pytest.approx(days[0]["spy"] * 1.01)
+
+    target = grow_book.weights(grow_book.fetch_prices(FRIDAY))
+    grow_book.run_once(db, now=MONDAY)
+    days, trades = saved_book(db)
+    monday = days[-1]
+    orders = [trade for trade in trades if trade["day"] == "2026-02-02"]
+    assert min(t["dollars"] for t in orders) < 0 < max(t["dollars"] for t in orders)
+    gross = friday["worth"] + friday["spy"] * 0.5
+    assert monday["worth"] + monday["cost"] == pytest.approx(gross)
+    assert monday["cost"] == pytest.approx(sum(t["cost"] for t in orders))
+    assert sum(t["dollars"] for t in orders) == pytest.approx(-monday["cost"])
+    for name in grow_book.SYMBOLS:
+        assert monday[name] == pytest.approx(monday["worth"] * target[name])
+    for trade in orders:
+        name = trade["name"]
+        old = friday[name] * (1.5 if name == "SPY" else 1)
+        assert trade["dollars"] == pytest.approx(monday[name] - old)
+        assert trade["cost"] == pytest.approx(abs(trade["dollars"]) * 0.001)
+
+    grow_book.run_once(db, now=MONDAY + timedelta(hours=1))
+    assert saved_book(db) == (days, trades)
+
+
+def long_history(monkeypatch):
+    end = datetime(2026, 8, 5, 21, 30, tzinfo=UTC)
+    charts = yahoo(monkeypatch, end, history=400)
+    for period, data in enumerate(charts.values(), start=3):
+        closes = data["indicators"]["adjclose"][0]["adjclose"]
+        closes[:] = [100 + i % period for i in range(len(closes))]
+    return end, charts
+
+
+def test_catching_up_beyond_120_sessions_matches_daily_runs(db, monkeypatch):
+    end, _ = long_history(monkeypatch)
+    grow_book.run_once(db, now=WINTER)
+    grow_book.run_once(db, now=end)
+    days, trades = saved_book(db)
+    assert len(days) > 120
+    assert {row["day"] for row in trades} == {
+        "2026-01-14", "2026-02-02", "2026-03-02", "2026-04-01",
+        "2026-05-01", "2026-06-01", "2026-07-01", "2026-08-03",
+    }
+    with closing(sqlite3.connect(":memory:")) as daily:
+        daily.row_factory = sqlite3.Row
+        for offset in range((end - WINTER).days + 1):
+            now = WINTER + timedelta(days=offset)
+            if now.weekday() < 5:
+                grow_book.run_once(daily, now=now)
+        assert saved_book(daily) == (days, trades)
+
+
+@pytest.mark.parametrize("failure", ["saved day", "short signal", "missing close", "flat signal"])
+def test_bad_history_rejects_the_entire_catch_up(db, monkeypatch, failure):
+    end, charts = long_history(monkeypatch)
+    grow_book.run_once(db, now=WINTER)
+    before = saved_book(db)
+    data = charts["EFA"]
+    stamps = data["timestamp"]
+    closes = data["indicators"]["adjclose"][0]["adjclose"]
+    saved = stamps.index(int(WINTER.replace(hour=14).timestamp()))
+    if failure == "saved day":
+        stamps.pop(saved)
+        closes.pop(saved)
+    elif failure == "short signal":
+        del stamps[:saved]
+        del closes[:saved]
+    elif failure == "missing close":
+        closes[-3] = None
+    else:
+        closes[-70:] = [100] * 70
+
+    with pytest.raises(grow_book.PriceError, match="EFA"):
+        grow_book.run_once(db, now=end)
+    assert saved_book(db) == before
+
+
+def test_failed_rebalance_rolls_back_only_its_trading_day(db, monkeypatch):
+    month_end_prices(monkeypatch)
+    grow_book.run_once(db, now=FRIDAY - timedelta(days=1))
+    db.execute(
+        """
+        CREATE TEMP TRIGGER reject_gold BEFORE INSERT ON grow_book_trades
+        WHEN NEW.name = 'GLD'
+        BEGIN SELECT RAISE(ABORT, 'gold trade failed'); END
+        """
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="gold trade failed"):
+        grow_book.run_once(db, now=MONDAY)
+    days, trades = saved_book(db)
+    assert [row["day"] for row in days] == ["2026-01-29", "2026-01-30"]
+    assert {row["day"] for row in trades} == {"2026-01-29"}
+
+
+def test_daily_command_reports_saved_current_and_missing_prices(tmp_path, monkeypatch, capsys):
+    charts = opening_prices(monkeypatch)
+    monkeypatch.setenv("CRYPTO_DB_PATH", str(tmp_path / "mix.db"))
+    monkeypatch.setattr(run_grow_book, "run_once", lambda db: grow_book.run_once(db, now=WINTER))
+    assert run_grow_book.main() == 0
+    assert capsys.readouterr().out.splitlines() == ["Long-term mix saved through 2026-01-14, worth $9,990.01."]
+    assert run_grow_book.main() == 0
+    assert capsys.readouterr().out.splitlines() == ["No new finished trading day since 2026-01-14."]
+    charts["GLD"]["indicators"]["adjclose"][0]["adjclose"][-1] = None
+    assert run_grow_book.main() == 1
+    line, = capsys.readouterr().out.splitlines()
+    assert "unchanged" in line and "GLD" in line

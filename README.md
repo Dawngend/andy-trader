@@ -106,6 +106,22 @@ ratio divides by zero. The report flags this as `degenerate` rather than returni
 rank a perfect predictor and a useless one identically. With few settled calls, an all-up run is
 common, and it means *not enough evidence*, not *no skill*.
 
+## Long-term mix
+
+This separate $10,000 practice account holds US stocks (SPY), world stocks (EFA), US government
+bonds (IEF) and gold (GLD). It counts dividends and gives more weight to funds with steadier
+returns. It adjusts the mix at the first trading close of each month using the previous month's
+last close. Each purchase and sale costs 0.10%. It never borrows or places real orders.
+
+Run `python run_grow_book.py` once to start at the latest finished US close. Later runs catch up
+on missed days. To schedule it daily at 06:30 Manila time on a PC set to Manila time:
+
+```powershell
+$action = New-ScheduledTaskAction -Execute "C:\Windows\System32\conhost.exe" -Argument '--headless "C:\Python314\python.exe" run_grow_book.py' -WorkingDirectory "D:\Andy Trader"
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable
+Register-ScheduledTask -TaskName "AndyTrader-Grow" -Action $action -Trigger (New-ScheduledTaskTrigger -Daily -At 6:30AM) -Settings $settings
+```
+
 ## Daily Opus decisions
 
 `run_opus_trader.py` asks Claude Opus 5.6 once a day for a direction, a conviction and a 5-day probability on
