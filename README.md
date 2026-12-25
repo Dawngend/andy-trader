@@ -95,7 +95,7 @@ python -m andy_trader.portfolio --predictor baseline:momentum --instrument BTC-U
 python -m andy_trader.dashboard
 ```
 
-No API keys. Every venue is a keyless public endpoint, and nothing here can place an order.
+No API keys. Every venue is a keyless public endpoint, and none of the commands above can place an order.
 
 Bybit remains an OHLCV/reference-data venue for the directional prediction harness. It is not an
 execution destination: every current Bybit predictor/instrument pair is blocked by the statistical
@@ -123,11 +123,14 @@ When Bybit is backed off, its three per-instrument positioning requests are skip
 independent Fear and Greed signal continues to collect.
 
 ```powershell
-git clone https://github.com/Mathieu2301/TradingView-API D:\TradingView-API
-Set-Location D:\TradingView-API
+git clone https://github.com/Mathieu2301/TradingView-API ../TradingView-API
+Set-Location ../TradingView-API
+# The upstream project was rewritten in December 2026; this is the last version the adapter works with
+git fetch origin 5baea86c8c7e576f13464919c86c3b4c4b0ecf4c
+git checkout FETCH_HEAD
 npm ci --ignore-scripts
 
-Set-Location 'D:\Andy Trader'
+Set-Location ../andy-trader
 python -m andy_trader.tradingview --symbol BINANCE:BTCUSDT --timeframe 60 --bars 100
 python -m andy_trader.collector --venues tradingview --instruments BTC-USD --intervals 1h
 ```
@@ -233,7 +236,7 @@ columns filled in. Any other update to that table is a bug.
 | Copy book | paper; one copy per wallet per token, no edge shown per event |
 | Wallet scout | built; rebate label rule removed, `bigggggggg` and `lpgb` paused |
 
-337 tests. `python -m pytest tests/ -q`.
+2,000+ tests. `python -m pytest tests/ -q`. They run offline and take about three minutes.
 
 ## Walk-forward result
 

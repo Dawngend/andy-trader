@@ -1,9 +1,12 @@
-# Runtime has no third-party dependencies. Collectors use urllib and the store
-# uses sqlite3, both from the standard library, which keeps the project runnable
-# anywhere Python 3.11+ is installed.
+# The crypto collectors, store, scorer and backtests use only the standard
+# library (Python 3.11+). The forex research modules need numpy, and Windows
+# has no built-in time zone data, so it needs tzdata.
+numpy>=1.26
+tzdata; platform_system == "Windows"
 
-# Development only.
+# Development only. One research test builds a pandas DataFrame.
 pytest>=8.0
+pandas>=2.0
 
 # Optional CT-05 model. Every collector, store, scorer, and baseline backtest
 # remains importable and runnable when PyTorch is not installed.
