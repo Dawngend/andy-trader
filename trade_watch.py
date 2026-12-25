@@ -32,6 +32,7 @@ ERROR_LOGS = {
     "Copy book": ".copy-book.jsonl",
     "Trend book": ".trend-book.jsonl",
     "Opus decisions": ".opus-book.jsonl",
+    "Long-term mix": ".grow-book.jsonl",
     "Profit report": ".total-pnl-errors.jsonl",
     "Forex loop": ".fx-loop-errors.jsonl",
 }

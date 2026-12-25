@@ -8,6 +8,7 @@ from urllib.error import URLError
 import pytest
 
 import run_grow_book
+import trade_watch
 from andy_trader import grow_book
 from andy_trader.store import connect
 
@@ -355,6 +356,7 @@ def test_daily_command_reports_saved_current_and_missing_prices(tmp_path, monkey
     charts = opening_prices(monkeypatch)
     monkeypatch.setenv("CRYPTO_DB_PATH", str(tmp_path / "mix.db"))
     monkeypatch.setattr(run_grow_book, "run_once", lambda db: grow_book.run_once(db, now=WINTER))
+    monkeypatch.setattr(run_grow_book, "JOURNAL_PATH", tmp_path / ".grow-book.jsonl")
     assert run_grow_book.main() == 0
     assert capsys.readouterr().out.splitlines() == ["Long-term mix saved through 2026-01-14, worth $9,990.01."]
     assert run_grow_book.main() == 0
@@ -363,3 +365,5 @@ def test_daily_command_reports_saved_current_and_missing_prices(tmp_path, monkey
     assert run_grow_book.main() == 1
     line, = capsys.readouterr().out.splitlines()
     assert "unchanged" in line and "GLD" in line
+    alert, = trade_watch.health_alerts({}, tmp_path, tmp_path / "mix.db", datetime.now(UTC))
+    assert "Long-term mix" in alert["message"] and "GLD" in alert["message"]
