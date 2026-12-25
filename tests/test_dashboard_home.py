@@ -10,7 +10,7 @@ from urllib.request import urlopen
 
 import pytest
 
-from andy_trader import fx_learner, fx_loop, opus_trader
+from andy_trader import fx_learner, fx_loop, grow_book, opus_trader, total_pnl
 from andy_trader.dashboard import _Handler
 from andy_trader.dashboard_home import home_state
 from andy_trader.store import connect
@@ -100,6 +100,58 @@ def test_crypto_counts_from_the_zero_point_and_explains_the_correction(paths):
     assert crypto["counting_fixed"] == {"time": last.timestamp(), "change": -60}
 
 
+def _first_grow_day(connection):
+    connection.execute("INSERT INTO grow_book_days VALUES ('2026-11-30', 9990.01, 2000, 3000, 4000, 990.01, 9.99)")
+    connection.executemany("INSERT INTO grow_book_trades VALUES ('2026-11-30', ?, ?, ?)", [
+        ("SPY", 2000, 2), ("EFA", 3000, 3), ("IEF", 4000, 4), ("GLD", 990.01, .99),
+    ])
+
+
+def test_grow_shows_each_holdings_result_after_fees_and_rebalancing(paths):
+    with closing(sqlite3.connect(paths[0])) as connection:
+        grow_book.initialize_grow_book(connection)
+        _first_grow_day(connection)
+        connection.executemany("INSERT INTO grow_book_days VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            ("2026-12-01", 10039.01, 1600, 2950, 4010, 1479.01, 1),
+            ("2026-12-02", 10019.01, 1580, 2950, 4010, 1479.01, 0),
+        ])
+        connection.executemany("INSERT INTO grow_book_trades VALUES (?, ?, ?, ?)", [
+            ("2026-12-01", "SPY", -500, .50), ("2026-12-01", "GLD", 499, .50),
+        ])
+        connection.commit()
+
+    grow = home_state(*paths, NOW)["grow"]
+    assert grow["times"] == [(datetime(2026, 11, 30, tzinfo=UTC) + timedelta(days=i)).timestamp() for i in range(3)]
+    assert grow["total"] == [-9.99, 39.01, 19.01]
+    assert {part["name"]: part["values"] for part in grow["parts"]} == {
+        "US stocks": [-2, 97.50, 77.50], "World stocks": [-3, -53, -53],
+        "Government bonds": [-4, 6, 6], "Gold": [-.99, -11.49, -11.49],
+    }
+
+
+def test_grow_is_separate_from_crypto_profit_report_and_zero_point(paths):
+    zero = NOW - timedelta(days=1)
+    with closing(sqlite3.connect(paths[0])) as connection:
+        connection.row_factory = sqlite3.Row
+        total_pnl.set_baseline(connection, total_pnl=-40, recorded_at=zero.isoformat())
+        _snapshot(connection, zero, trend40=-40, TOTAL=-40)
+        _snapshot(connection, NOW, trend40=-60, TOTAL=-60)
+        grow_book.initialize_grow_book(connection)
+        connection.commit()
+        before = home_state(*paths, NOW)
+        assert "Nothing is saved yet" in before["grow"]["message"]
+        report = total_pnl.collect_all_groups(connection, read_books=None)
+
+        _first_grow_day(connection)
+        connection.commit()
+        after = home_state(*paths, NOW)
+        assert after["grow"]["total"] == [-9.99]
+        assert after["crypto"] == before["crypto"]
+        assert after["crypto"]["total"] == [0, -20]
+        assert total_pnl.collect_all_groups(connection, read_books=None) == report
+        assert total_pnl.get_baseline(connection) == (zero.isoformat(), -40)
+
+
 def test_the_newest_opus_decisions_are_told_in_plain_words(paths):
     with closing(sqlite3.connect(paths[0])) as crypto, closing(sqlite3.connect(paths[1])) as forex:
         crypto.execute("INSERT INTO total_pnl_baseline (id, recorded_at, total_pnl) VALUES (1, ?, 0)", (NOW.isoformat(),))
@@ -153,6 +205,7 @@ def test_empty_and_missing_databases_give_a_plain_sentence(paths, tmp_path):
     state = home_state(*paths, NOW)
     assert "Nothing is saved yet" in state["forex"]["message"]
     assert "Nothing is saved yet" in state["crypto"]["message"]
+    assert "Nothing is saved yet" in state["grow"]["message"]
     assert home_state(paths[0], tmp_path / "gone.db", NOW)["forex"] == {"message": "Its database is missing."}
 
 
@@ -171,7 +224,7 @@ def test_server_has_the_simple_page_the_details_page_and_the_font(paths):
             assert b'href="/details"' in get("/")[1]
             assert b"Live Monitor" in get("/details")[1]
             assert get("/figtree.woff2")[0] == "font/woff2"
-            assert set(json.loads(get("/api/home")[1])) == {"now", "forex", "crypto"}
+            assert set(json.loads(get("/api/home")[1])) == {"now", "forex", "crypto", "grow"}
         finally:
             server.shutdown()
             worker.join()
