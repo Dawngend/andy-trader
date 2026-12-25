@@ -49,6 +49,7 @@ class _Pick:
     target: int
     close: float
     daily_move: float
+    problem: str | None = None  # why nothing may open
 
 
 @dataclass(frozen=True)
@@ -218,15 +219,34 @@ def _pick(connection, instrument, config, now):
                  pstdev(returns[-240:]) * sqrt(24) * closes[-1])
 
 
-def _opus_pick(connection, instrument, pick, now):
-    """Opus's newest target, at the prices of the strategy pick. An old decision opens and closes nothing."""
-    decision = opus_trader.newest_decision(connection, instrument, now)
+def _opus_pick(connection, instrument, config, now, shadows):
+    """Opus's newest target, at the prices of the strategy pick. An old decision opens and closes nothing.
+
+    Without fresh prices an open trade can still be closed, because a close needs no price or size from here.
+    """
     calendar_id = get_instrument(instrument).calendar_id
+    try:
+        pick = shadows[instrument] = _pick(connection, instrument, config, now)
+    except _Skip as exc:
+        if not market_calendar.is_open(calendar_id, now):
+            raise
+        pick = _Pick("", 0.0, 0, 0, _last_close(connection, instrument, config["venue"]), 0.0, problem=str(exc))
+    decision = opus_trader.newest_decision(connection, instrument, now)
     if decision is None or market_calendar.trading_age_minutes(
             calendar_id, decision.decided_at, now) > _OPUS_MAX_AGE_MINUTES:
         raise _Skip("no Opus decision in the last 30 market hours")
     target = {"long": 1, "short": -1, "flat": 0}[decision.target] if decision.conviction > 0 else 0
     return replace(pick, label=opus_trader.BOOK, score=decision.conviction, trade_count=0, target=target)
+
+
+def _last_close(connection, instrument, venue):
+    """The newest stored close, however old. It is only the reference a finished close is compared with."""
+    row = connection.execute("""
+        SELECT close FROM crypto_observations
+        WHERE instrument = ? AND interval = '1h' AND venue = ? AND degraded = 0 AND close > 0
+        ORDER BY open_time DESC, last_seen_at DESC LIMIT 1
+    """, (instrument, venue)).fetchone()
+    return row[0] if row else 0.0
 
 
 def _position_owner(connection, position):
@@ -418,6 +438,8 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
         raise _Skip("unmapped position with demo magic on symbol")
     if not pick.target:
         return "flat", "nonpositive best score" if pick.score <= 0 else "strategy target is flat"
+    if pick.problem:
+        raise _Skip(pick.problem)
     if not allow_opens:
         raise _Skip("broker clock mismatch")
     if _has_sending_open(connection, instrument):
@@ -472,11 +494,8 @@ def run_once(connection, config, now, server_utc_offset_hours):
     skips = {}
     for name in config["instruments"]:
         try:
-            pick = _pick(connection, name, config, now)
-            if opus_decides:
-                shadows[name] = pick
-                pick = _opus_pick(connection, name, pick, now)
-            picks[name] = pick
+            picks[name] = _opus_pick(connection, name, config, now, shadows) if opus_decides \
+                else _pick(connection, name, config, now)
         except _Skip as exc:
             skips[name] = str(exc)
 
