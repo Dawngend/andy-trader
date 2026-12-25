@@ -442,10 +442,10 @@ def _plan(connection, config, now, account, instrument, pick, positions, blocked
         raise _Skip("unmapped position with demo magic on symbol")
     if not pick.target:
         return "flat", "nonpositive best score" if pick.score <= 0 else "strategy target is flat"
-    if pick.problem:
-        raise _Skip(pick.problem)
     if not allow_opens:
         raise _Skip("broker clock mismatch")
+    if pick.problem:
+        raise _Skip(pick.problem)
     if _has_sending_open(connection, instrument):
         raise _Skip("previous open order is awaiting confirmation")
 

@@ -106,6 +106,7 @@ def test_the_newest_opus_decisions_are_told_in_plain_words(paths):
         _snapshot(crypto, NOW, trend40=0, TOTAL=0)
         _forex_run(forex, NOW, 100, 100, [])
         opus_trader.create_decisions_table(crypto)
+        opus_trader.create_decisions_table(forex)
         yesterday, today = NOW - timedelta(days=1), NOW - timedelta(hours=2)
         for connection, name, when, target, reason in (
             (forex, "EUR-USD", yesterday, "long", "old"), (forex, "EUR-USD", today, "short", "The <b>dollar</b> is strong."),
