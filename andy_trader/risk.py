@@ -41,6 +41,7 @@ _ONE_HOUR = timedelta(hours=1)
 # The prefix every daily-loss trip reason is written with, and the marker
 # check_and_enforce recognises one by when deciding it has expired.
 _DAILY_LOSS_REASON_PREFIX = "daily loss "
+_DRAWDOWN_REASON_PREFIX = "drawdown from peak "
 
 DEFAULT_MAX_DAILY_LOSS_PCT = 5.0
 DEFAULT_MAX_DRAWDOWN_PCT = 25.0
@@ -175,6 +176,9 @@ def rearm_kill_switch(
     )
     connection.commit()
     _record_event(connection, predictor=predictor, instrument=instrument, event="rearmed", reason=note, now_iso=now_iso)
+    if str(state["tripped_reason"]).startswith(_DRAWDOWN_REASON_PREFIX):
+        # The next fall counts from here. Against the old peak the book would stop again on the next pass.
+        _record_event(connection, predictor=predictor, instrument=instrument, event="peak_reset", reason=note, now_iso=now_iso)
     return True
 
 
@@ -285,7 +289,11 @@ def check_and_enforce(
             reason="equity is not a finite number; refusing this pass",
             tripped_now=False,
         )
-    historical_peak = max((float(row["equity"]) for row in curve), default=latest_equity)
+    peak_from = connection.execute(
+        "SELECT MAX(recorded_at) FROM risk_events WHERE predictor = ? AND instrument = ? AND event = 'peak_reset'",
+        (predictor, instrument),
+    ).fetchone()[0] or ""
+    historical_peak = max((float(row["equity"]) for row in curve if row["recorded_at"] >= peak_from), default=latest_equity)
     peak_equity = max(historical_peak, latest_equity)
     todays_points = [row for row in curve if row["recorded_at"] >= day_start]
     if day_open_equity is None:
@@ -310,7 +318,7 @@ def check_and_enforce(
         return RiskDecision(allowed=False, reason=reason, tripped_now=True, severity="hard", **common)
 
     if drawdown_pct >= limits.max_drawdown_pct:
-        reason = f"drawdown from peak {drawdown_pct:.2f}% >= limit {limits.max_drawdown_pct:.2f}%"
+        reason = f"{_DRAWDOWN_REASON_PREFIX}{drawdown_pct:.2f}% >= limit {limits.max_drawdown_pct:.2f}%"
         _trip(connection, predictor=predictor, instrument=instrument, severity="soft", reason=reason, now_iso=now_iso)
         return RiskDecision(allowed=False, reason=reason, tripped_now=True, severity="soft", **common)
 

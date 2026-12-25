@@ -803,6 +803,15 @@ sales, the mix earned 6.9% a year against 1.8% for cash. Its worst fall from a p
 It finished ahead in 86% of rolling one-year periods and every rolling five-year period.
 These are historical test results, not a promise about the paper account.
 
+## The daily loss stop of the trend books, tested on eight new coins
+
+The trend rule had done better without its 5% daily loss stop on every part of the old history, but those years had been seen
+before. On 26 December 2026 the same rule ran on eight coins never used here (February 2021 to December 2026), with the pass
+marks fixed first. Without the stop it made 161% instead of 58%, but the difference could be chance (p = 0.16, and only 5 of 8
+coins were better). Two of four marks failed, so `trend40` keeps its stop. The stop halves the worst day and barely changes
+the worst fall. The same work showed that a book restarted by hand after a 25% fall stopped again on the next pass. The fall
+now counts from the restart. The total loss limit still counts from the start.
+
 ## Daily Opus decisions
 
 The hourly forex learner showed no edge (a one-year replay lost 13%) and no direction rule for coins was

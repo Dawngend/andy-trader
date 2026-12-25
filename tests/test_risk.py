@@ -295,6 +295,50 @@ def test_yesterdays_drawdown_trip_still_needs_a_human() -> None:
     assert fetch_kill_switch_state(connection, predictor="p", instrument="BTC-USD")["tripped"] == 1
 
 
+def _equity(connection: sqlite3.Connection, value: float, at: str) -> None:
+    connection.execute(
+        "INSERT INTO paper_equity_curve (predictor, instrument, cash, position_qty, mark_price, position_value, equity, recorded_at) "
+        "VALUES ('p', 'BTC-USD', ?, 0.0, 100.0, 0.0, ?, ?)", (value, value, at),
+    )
+
+
+def _check(connection: sqlite3.Connection, equity: float, at: str):
+    decision = check_and_enforce(connection, predictor="p", instrument="BTC-USD", starting_cash=10_000.0, now_iso=at,
+                                 current_equity=equity, day_open_equity=equity)
+    _equity(connection, equity, at)
+    return decision
+
+
+def test_after_a_restart_by_hand_the_fall_counts_from_that_moment() -> None:
+    connection = _conn()
+    _equity(connection, 12_000.0, "2026-09-01T00:00:00+00:00")
+    assert "drawdown" in _check(connection, 8_900.0, "2026-09-05T01:00:00+00:00").reason
+    assert not _check(connection, 8_900.0, "2026-09-06T01:00:00+00:00").allowed  # nobody restarted it yet
+    assert rearm_kill_switch(connection, predictor="p", instrument="BTC-USD", now_iso="2026-09-06T02:00:00+00:00", note="checked")
+
+    assert _check(connection, 8_900.0, "2026-09-06T03:00:00+00:00").allowed
+    assert _check(connection, 9_500.0, "2026-09-07T03:00:00+00:00").allowed
+    again = _check(connection, 7_100.0, "2026-09-08T03:00:00+00:00")  # 25.3% under the new peak of 9,500
+    assert not again.allowed and "drawdown" in again.reason
+    assert not _check(connection, 7_100.0, "2026-09-09T03:00:00+00:00").allowed
+
+
+def test_the_total_loss_limit_ignores_a_restart() -> None:
+    connection = _conn()
+    _equity(connection, 12_000.0, "2026-09-01T00:00:00+00:00")
+    _check(connection, 8_900.0, "2026-09-05T01:00:00+00:00")
+    rearm_kill_switch(connection, predictor="p", instrument="BTC-USD", now_iso="2026-09-06T02:00:00+00:00", note="checked")
+    assert _check(connection, 5_900.0, "2026-09-06T03:00:00+00:00").severity == "hard"
+
+
+def test_restarting_a_daily_stop_keeps_the_old_peak() -> None:
+    connection = _conn()
+    _equity(connection, 12_000.0, "2026-09-01T00:00:00+00:00")
+    _trip_switch(connection, severity="soft", reason="daily loss 6.00% >= limit 5.00%", at="2026-09-05T01:00:00+00:00")
+    rearm_kill_switch(connection, predictor="p", instrument="BTC-USD", now_iso="2026-09-05T02:00:00+00:00", note="checked")
+    assert "drawdown" in _check(connection, 8_900.0, "2026-09-05T03:00:00+00:00").reason
+
+
 def test_yesterdays_hard_halt_never_expires() -> None:
     connection = _conn()
     _seed_flat_equity(connection)
