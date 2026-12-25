@@ -16,6 +16,7 @@ from typing import Callable
 
 from andy_trader import acct500_copy
 from andy_trader.bond_book import DATA_ERRORS
+from andy_trader.cheap_ask_book import bet_profit
 from andy_trader.complete_set import CLOB_BOOKS_URL, _http_json_post
 from andy_trader.copy_bids import best_bid, load_last_bids, save_last_bids
 from andy_trader.opus_trader import BOOK as OPUS_BOOK
@@ -399,19 +400,27 @@ def collect_polymarket_books(
             )
             continue
 
+        first_copy_only = ""
+        if book_name == COPY_BOOK:
+            first_copy_only = (
+                " AND rowid IN (SELECT MIN(rowid) FROM copy_book_positions GROUP BY wallet_name, token_id)"
+            )
         open_copies = []
         # One snapshot, so a copy closing meanwhile is counted once. Prices are fetched after it.
         with connection:
             connection.execute("BEGIN")
             settled_res = connection.execute(
                 f"SELECT COUNT(*), SUM(pnl), MAX(settled_at) FROM {table_name} WHERE settled_at IS NOT NULL"
+                + first_copy_only
             ).fetchone()
             open_res = connection.execute(
                 f"SELECT COUNT(*), SUM(fill_price * shares + fee), MAX(opened_at) FROM {table_name} WHERE settled_at IS NULL"
+                + first_copy_only
             ).fetchone()
             if book_name == COPY_BOOK:
                 open_copies = connection.execute(
                     f"SELECT token_id, shares, fill_price * shares + fee FROM {table_name} WHERE settled_at IS NULL"
+                    + first_copy_only
                 ).fetchall()
 
         settled_count = int(settled_res[0]) if settled_res else 0
@@ -433,7 +442,7 @@ def collect_polymarket_books(
             open_pnl = value - open_cost
             note = (
                 f"settled {format_money(pnl, show_sign=True)}, "
-                f"open {format_money(open_pnl, show_sign=True)} at best bid"
+                f"open {format_money(open_pnl, show_sign=True)} at best bid; one copy per bet"
             )
             if price_note:
                 note += f"; {price_note}"
@@ -453,6 +462,45 @@ def collect_polymarket_books(
             )
         )
     return results
+
+
+def _collect_cheap_asks(connection: sqlite3.Connection) -> GroupResult:
+    pnl = open_cost = 0.0
+    settled_count = open_count = 0
+    newest_time = None
+    for ask, win, source, decided_at, settled_at in connection.execute("""
+        SELECT ask, win, result_source, decided_at, settled_at
+        FROM cheap_ask_decisions WHERE decision = 'bet'
+    """):
+        if source == "polymarket":
+            pnl += bet_profit(win, ask)
+            settled_count += 1
+            stamp = settled_at
+        else:
+            open_cost -= bet_profit(0, ask)
+            open_count += 1
+            stamp = decided_at
+        if stamp is not None and (newest_time is None or stamp > newest_time):
+            newest_time = stamp
+    return GroupResult(
+        name="cheap_ask_book", starting_cash=None, value=open_cost, pnl=pnl,
+        open_cost=open_cost, settled_count=settled_count, open_count=open_count,
+        newest_time=newest_time,
+    )
+
+
+def _collect_weather_bets(connection: sqlite3.Connection) -> GroupResult:
+    settled, opened, pnl, open_cost, newest_time = connection.execute("""
+        SELECT COUNT(settled_at), COUNT(*) - COUNT(settled_at),
+               COALESCE(SUM(CASE WHEN settled_at IS NOT NULL THEN pnl END), 0.0),
+               COALESCE(SUM(CASE WHEN settled_at IS NULL THEN cost + fee END), 0.0),
+               MAX(COALESCE(settled_at, opened_at))
+        FROM weather_paper_trades
+    """).fetchone()
+    return GroupResult(
+        name="weather_book", starting_cash=None, value=open_cost, pnl=pnl,
+        open_cost=open_cost, settled_count=settled, open_count=opened, newest_time=newest_time,
+    )
 
 
 def collect_copy_account(connection: sqlite3.Connection) -> GroupResult:
@@ -577,6 +625,10 @@ def collect_all_groups(
     groups.extend(collect_crypto_portfolios(connection))
     groups.append(collect_complete_set(connection))
     groups.extend(collect_polymarket_books(connection, read_books))
+    if _table_exists(connection, "cheap_ask_decisions"):
+        groups.append(_collect_cheap_asks(connection))
+    if _table_exists(connection, "weather_paper_trades"):
+        groups.append(_collect_weather_bets(connection))
     groups.append(collect_copy_account(connection))
     groups.append(collect_total(groups))
     return groups

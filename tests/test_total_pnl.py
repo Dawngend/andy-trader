@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import pytest
 
-from andy_trader import acct500_copy
+from andy_trader import acct500_copy, cheap_ask_book, weather
 from andy_trader.store import connect
 from andy_trader.total_pnl import (
     GroupResult,
@@ -224,7 +224,7 @@ def test_group_sums_and_total_row(tmp_path):
     cb = by_name["copy_book"]
     assert cb.starting_cash is None
     assert cb.value == 0.0
-    assert cb.note == "settled -$5.00, open $0.00 at best bid"
+    assert cb.note == "settled -$5.00, open $0.00 at best bid; one copy per bet"
     assert cb.pnl == -5.0
     assert cb.open_cost == 0.0
     assert cb.settled_count == 1
@@ -239,6 +239,7 @@ def test_group_sums_and_total_row(tmp_path):
     assert pt.settled_count == 0
     assert pt.open_count == 0
     assert pt.note == "no table yet"
+    assert {"cheap_ask_book", "weather_book"}.isdisjoint(by_name)
 
     # Verify TOTAL row:
     # Groups with starting cash: probe (2000), trend40 (500), complete_set (200) -> 2700.0
@@ -748,9 +749,75 @@ def test_open_copy_loss_lowers_the_total(tmp_path):
     assert copy.open_cost == 100.0
     assert copy.value == pytest.approx(90.0)
     assert copy.pnl == pytest.approx(-15.0)
-    assert copy.note == "settled -$5.00, open -$10.00 at best bid"
+    assert copy.note == "settled -$5.00, open -$10.00 at best bid; one copy per bet"
     # 70.0 with the open position at cost, minus the 10.0 open loss
     assert by_name["TOTAL"].pnl == pytest.approx(60.0)
+
+
+def test_total_counts_first_copy_per_wallet_and_token(tmp_path):
+    with connect(tmp_path / "repeats.db") as conn:
+        setup_test_database(conn)
+        stamp = NOW.isoformat()
+        conn.executemany("""
+            INSERT INTO copy_book_positions VALUES
+            (?, ?, ?, ?, 'c1', 'T', 'Yes', 0.5, 100, ?, 1.0, ?, ?, 2.0, ?, NULL, ?)
+        """, [
+            ("w1", "0x1", "tx2", "tok", 0.5, 100, stamp, stamp, 80.0),
+            ("w1", "0x1", "tx3", "tok", 0.5, 100, stamp, None, None),
+            ("w1", "0x1", "tx4", "open", 0.5, 100, stamp, None, None),
+            ("w1", "0x1", "tx5", "open", 0.8, 200, stamp, None, None),
+            ("w1", "0x1", "tx6", "open", 0.8, 200, stamp, stamp, 90.0),
+            ("w2", "0x2", "tx7", "open", 0.7, 100, stamp, None, None),
+            ("w2", "0x2", "tx8", "tok", 0.5, 100, stamp, stamp, 7.0),
+        ])
+        conn.commit()
+        groups = {g.name: g for g in collect_all_groups(conn, books_with_bids({"open": 0.6, "tok": 0.9}))}
+        assert conn.execute("SELECT COUNT(*) FROM copy_book_positions").fetchone()[0] == 8
+
+    copy = groups["copy_book"]
+    assert (copy.settled_count, copy.open_count) == (2, 2)
+    assert copy.open_cost == pytest.approx(122.0)
+    assert copy.value == pytest.approx(120.0)
+    assert copy.pnl == pytest.approx(0.0)  # -5 + 7 settled, -2 open
+    assert groups["TOTAL"].pnl == pytest.approx(75.0)
+
+
+def test_total_includes_cheap_asks_and_weather_with_waiting_bets_at_cost(tmp_path):
+    with connect(tmp_path / "new_books.db") as conn:
+        setup_test_database(conn)
+        cheap_ask_book.initialize_cheap_ask_book(conn)
+        weather.initialize(conn)
+        stamp = NOW.isoformat()
+        conn.executemany("""
+            INSERT INTO cheap_ask_decisions (prediction_id, decided_at, ask, decision, win, settled_at, result_source)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, [
+            (1, stamp, 0.40, "bet", 1, stamp, "polymarket"),
+            (2, stamp, 0.60, "bet", 0, stamp, "polymarket"),
+            (3, stamp, 0.30, "bet", None, None, None),
+            (4, stamp, 0.50, "bet", 1, stamp, "local"),
+            (5, stamp, 0.20, "thin_book", 1, stamp, "polymarket"),
+        ])
+        conn.executemany("""
+            INSERT INTO weather_paper_trades (market_slug, city, side, token_id, opened_at,
+                   seconds_after_receipt, shares, cost, fee, settled_at, pnl)
+            VALUES (?, 'city', 'yes', 'tok', ?, 0, 10, 6.0, 0.2, ?, ?)
+        """, [("settled", stamp, stamp, 3.8), ("waiting", stamp, None, None)])
+        conn.commit()
+        groups = {g.name: g for g in collect_all_groups(conn)}
+
+    cheap = groups["cheap_ask_book"]
+    assert cheap.pnl == pytest.approx(-0.4)
+    assert cheap.value == cheap.open_cost == pytest.approx(8.4)
+    assert (cheap.settled_count, cheap.open_count) == (2, 2)
+    weather_bets = groups["weather_book"]
+    assert weather_bets.pnl == pytest.approx(3.8)
+    assert weather_bets.value == weather_bets.open_cost == pytest.approx(6.2)
+    assert (weather_bets.settled_count, weather_bets.open_count) == (1, 1)
+    total = groups["TOTAL"]
+    assert total.pnl == pytest.approx(73.4)
+    assert total.open_cost == pytest.approx(54.6)
+    assert (total.settled_count, total.open_count) == (6, 5)
 
 
 def test_unreadable_price_keeps_last_known_bid_and_is_counted(tmp_path):

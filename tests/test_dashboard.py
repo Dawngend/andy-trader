@@ -12,6 +12,7 @@ from urllib.request import urlopen
 import pytest
 
 from andy_trader import fx_learner, fx_loop, fx_orders, learning_rule, mt5_collector, mt5_demo_sender
+from andy_trader import cheap_ask_book, weather
 
 from andy_trader.dashboard import (
     _Handler,
@@ -532,6 +533,27 @@ def test_crypto_overview_uses_zero_point_and_only_cuts_still_in_force() -> None:
         "time": "25 Dec 2026, 01:12",
         "decision": "Stopped betting: 234 results, average -4.64",
     }]
+
+
+def test_dashboard_shows_cheap_asks_and_weather_bets() -> None:
+    with closing(_conn()) as connection:
+        cheap_ask_book.initialize_cheap_ask_book(connection)
+        weather.initialize(connection)
+        connection.execute("""
+            INSERT INTO cheap_ask_decisions (prediction_id, decided_at, ask, decision)
+            VALUES (1, '2026-12-25T00:00:00+00:00', 0.50, 'bet')
+        """)
+        connection.execute("""
+            INSERT INTO weather_paper_trades (market_slug, city, side, token_id, opened_at,
+                   seconds_after_receipt, shares, cost, fee, settled_at, pnl)
+            VALUES ('weather', 'city', 'yes', 'tok', '2026-12-25T00:00:00+00:00',
+                    0, 10, 6.0, 0.2, '2026-12-25T01:00:00+00:00', 3.8)
+        """)
+        connection.commit()
+        books = build_dashboard_state(connection)["crypto_overview"]["books"]
+
+    assert {"name": "Cheap asks", "profit": "$0.00", "positions": 1} in books
+    assert {"name": "Weather bets", "profit": "+$3.80", "positions": 0} in books
 
 
 def _request_state(path):
