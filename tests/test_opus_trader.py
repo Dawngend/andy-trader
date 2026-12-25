@@ -548,7 +548,9 @@ def test_the_stop_and_target_close_at_2_and_4_daily_moves_and_wait_for_a_new_dec
         quote(crypto, 100, NOW + hours * HOUR, [BTC])
         opus_trader.run_book(crypto, NOW + hours * HOUR)
         assert [side for side, _ in book_trades(crypto)] == [target, "flat"]
-    assert crypto.execute("SELECT price FROM paper_trades ORDER BY id DESC").fetchone()[0] == pytest.approx(exit_price, rel=1e-4)
+    price, closed_at = crypto.execute("SELECT price, executed_at FROM paper_trades ORDER BY id DESC").fetchone()
+    assert price == pytest.approx(exit_price, rel=1e-4)
+    assert closed_at == (NOW + 2 * HOUR + (MINUTE if bar[0] == 100 else timedelta(0))).isoformat()
 
     save(crypto, paths, answer(target, 1), NOW + DAY)
     quote(crypto, 100, NOW + DAY, [BTC])
