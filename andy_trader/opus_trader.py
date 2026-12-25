@@ -355,14 +355,17 @@ def claude_environment():
 def ask_claude(evidence):
     """Ask once. The evidence goes through stdin, because Windows refuses very long command lines."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty_folder:
+        process = subprocess.Popen(claude_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, encoding="utf-8", cwd=empty_folder, env=claude_environment())
         try:
-            result = subprocess.run(claude_command(), input=evidence, capture_output=True, text=True, encoding="utf-8",
-                                    timeout=TIMEOUT_SECONDS, cwd=empty_folder, env=claude_environment())
+            output, errors = process.communicate(evidence, timeout=TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
+            # A child that Claude started can hold the output open, so end them all and wait for nothing.
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, timeout=60)
             raise TimeoutError(f"Claude did not answer in {TIMEOUT_SECONDS // 60} minutes") from None
-    if not result.stdout.strip():
-        raise RuntimeError(f"Claude gave no answer: {result.stderr.strip()[:500]}")
-    return result.stdout
+    if not output.strip():
+        raise RuntimeError(f"Claude gave no answer: {errors.strip()[:500]}")
+    return output
 
 
 def read_answer(raw):

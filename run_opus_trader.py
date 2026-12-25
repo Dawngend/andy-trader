@@ -4,10 +4,11 @@ With --book-only it asks nothing. It charges funding, checks the loss limits, tr
 was no fresh price before, and saves what the book is worth.
 """
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 import json
 from pathlib import Path
+import sys
 import time
 import uuid
 
@@ -15,30 +16,42 @@ from andy_trader.env import REPO_ROOT, load_env_file
 from andy_trader.opus_trader import TIMEOUT_SECONDS, decide, run_book
 from andy_trader.store import connect, default_database_path
 
-LOCK_PATH = REPO_ROOT / ".opus-book.lock"
 JOURNAL_PATH = REPO_ROOT / ".opus-book.jsonl"
-LOCK_SECONDS = TIMEOUT_SECONDS + 600
+# Two locks, so that --book-only can run while Claude is thinking.
+QUESTION_LOCK = REPO_ROOT / ".opus-question.lock"
+BOOK_LOCK = REPO_ROOT / ".opus-book.lock"
+QUESTION_LOCK_SECONDS = TIMEOUT_SECONDS + 600
+BOOK_LOCK_SECONDS = 300
 
 
 def journal(event, **details):
-    with JOURNAL_PATH.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"at": datetime.now(UTC).isoformat(), "event": event, **details}) + "\n")
+    try:
+        with JOURNAL_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"at": datetime.now(UTC).isoformat(), "event": event, **details}) + "\n")
+    except OSError as exc:
+        print(f"Could not write the journal: {exc}", file=sys.stderr)
 
 
-def acquire_lock():
+@contextmanager
+def lock(path, seconds):
+    """Tell if this run got the lock. One older than `seconds` was left behind by a run that died."""
     token = uuid.uuid4().hex
     try:
-        if time.time() - LOCK_PATH.stat().st_mtime < LOCK_SECONDS:
-            return None
-        LOCK_PATH.unlink()
+        if time.time() - path.stat().st_mtime > seconds:
+            path.unlink()
     except FileNotFoundError:
         pass
     try:
-        with LOCK_PATH.open("x") as handle:
+        with path.open("x") as handle:
             handle.write(token)
     except FileExistsError:
-        return None
-    return token
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        if path.exists() and path.read_text() == token:
+            path.unlink()
 
 
 def succeeds(step):
@@ -50,9 +63,21 @@ def succeeds(step):
         return False
 
 
+def ask(database, forex_database):
+    with lock(QUESTION_LOCK, QUESTION_LOCK_SECONDS) as free:
+        if free:
+            decide(database, forex_database, journal)
+
+
 def trade_book(database):
-    with closing(connect(database)) as connection:
-        unpriced = run_book(connection, datetime.now(UTC))
+    unpriced = None
+    while unpriced is None:
+        with lock(BOOK_LOCK, BOOK_LOCK_SECONDS) as free:
+            if free:
+                with closing(connect(database)) as connection:
+                    unpriced = run_book(connection, datetime.now(UTC))
+            else:
+                time.sleep(1)
     if unpriced:
         raise RuntimeError(f"no fresh price for {', '.join(unpriced)}; run again with --book-only to trade them today")
 
@@ -65,17 +90,10 @@ def main(argv=None):
     parser.add_argument("--book-only", action="store_true")
     args = parser.parse_args(argv)
     forex_database = args.forex_database or args.database.with_name("fx_demo.db")
-    token = acquire_lock()
-    if token is None:
-        return 0
-    try:
-        # A failed decision keeps the old positions, and the book is still looked after.
-        decided = args.book_only or succeeds(lambda: decide(args.database, forex_database, journal))
-        traded = succeeds(lambda: trade_book(args.database))
-        return 0 if decided and traded else 1
-    finally:
-        if LOCK_PATH.exists() and LOCK_PATH.read_text() == token:
-            LOCK_PATH.unlink()
+    # A failed decision keeps the old positions, and the book is still looked after.
+    asked = args.book_only or succeeds(lambda: ask(args.database, forex_database))
+    traded = succeeds(lambda: trade_book(args.database))
+    return 0 if asked and traded else 1
 
 
 if __name__ == "__main__":

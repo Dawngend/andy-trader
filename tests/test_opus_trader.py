@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 import json
 import sqlite3
 import subprocess
+import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +28,7 @@ def no_claude(monkeypatch):
         pytest.fail("a test tried to call Claude")
 
     monkeypatch.setattr(opus_trader, "subprocess",
-                        SimpleNamespace(run=refuse, TimeoutExpired=subprocess.TimeoutExpired))
+                        SimpleNamespace(run=refuse, Popen=refuse, PIPE=subprocess.PIPE))
 
 
 @pytest.fixture
@@ -221,24 +223,43 @@ def test_anything_but_the_strict_json_is_refused(bad):
         opus_trader.read_answer(bad)
 
 
-def test_the_personal_login_is_used_and_a_timeout_is_short(monkeypatch):
+@pytest.fixture
+def stand_in(monkeypatch):
+    """Let ask_claude start a small Python program instead of Claude."""
+    def use(program, timeout=30):
+        monkeypatch.setattr(opus_trader, "subprocess", subprocess)
+        monkeypatch.setattr(opus_trader, "claude_command", lambda: [sys.executable, "-c", program])
+        monkeypatch.setattr(opus_trader, "TIMEOUT_SECONDS", timeout)
+    return use
+
+
+def test_the_question_goes_to_the_personal_login(stand_in, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "C:/work-profile")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "someone-else")
-    calls = []
+    stand_in("import json, os, sys; print(json.dumps([sys.stdin.read(), list(os.environ)]))")
+    question, names = json.loads(opus_trader.ask_claude("the evidence"))
+    assert question == "the evidence"
+    assert not {"CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"} & set(names)
 
-    def slow(command, **options):
-        calls.append(options)
-        raise subprocess.TimeoutExpired(command, options["timeout"])
 
-    monkeypatch.setattr(opus_trader.subprocess, "run", slow)
+def test_a_missing_program_is_named(monkeypatch):
     monkeypatch.setenv("OPUS_CLAUDE_PATH", "Z:/nothing-here.exe")
     with pytest.raises(FileNotFoundError, match="nothing-here"):
         opus_trader.ask_claude("the evidence")
-    monkeypatch.setenv("OPUS_CLAUDE_PATH", __file__)
-    with pytest.raises(TimeoutError, match="^Claude did not answer in 45 minutes$"):
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="taskkill is a Windows program")
+def test_a_timeout_ends_the_children_too_and_does_not_wait_for_them(stand_in, tmp_path):
+    pid_file = tmp_path / "child.txt"
+    stand_in("import subprocess, sys, time; "
+             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(25)']); "
+             f"open({str(pid_file)!r}, 'w').write(str(child.pid)); time.sleep(25)", timeout=3)
+    start = time.monotonic()
+    with pytest.raises(TimeoutError, match="Claude did not answer in"):
         opus_trader.ask_claude("the evidence")
-    assert calls[0]["input"] == "the evidence"
-    assert not {"CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"} & set(calls[0]["env"])
+    assert time.monotonic() - start < 15
+    running = subprocess.run(["tasklist", "/FI", f"PID eq {pid_file.read_text()}"], capture_output=True, text=True).stdout
+    assert "python" not in running
 
 
 # One set of decisions a day
@@ -249,7 +270,8 @@ def program(paths, tmp_path, monkeypatch):
     questions = []
     journal = tmp_path / "journal.jsonl"
     monkeypatch.setattr(run_opus_trader, "JOURNAL_PATH", journal)
-    monkeypatch.setattr(run_opus_trader, "LOCK_PATH", tmp_path / "opus.lock")
+    monkeypatch.setattr(run_opus_trader, "QUESTION_LOCK", tmp_path / "question.lock")
+    monkeypatch.setattr(run_opus_trader, "BOOK_LOCK", tmp_path / "book.lock")
     monkeypatch.setattr(run_opus_trader, "load_env_file", lambda _path: None)
     real_decide = opus_trader.decide
 
@@ -263,7 +285,7 @@ def program(paths, tmp_path, monkeypatch):
             questions.append(evidence)
             if isinstance(reply, Exception):
                 raise reply
-            return reply
+            return reply() if callable(reply) else reply
 
         monkeypatch.setattr(opus_trader, "datetime", Clock)
         monkeypatch.setattr(run_opus_trader, "datetime", Clock)
@@ -347,13 +369,37 @@ def test_missing_prices_are_reported_and_book_only_catches_up_the_same_day(progr
     assert len(program.questions) == 1
 
 
-def test_book_only_asks_nothing_and_a_running_program_is_left_alone(program, crypto):
+def test_the_book_can_run_while_the_question_is_asked(program, crypto, monkeypatch):
     quote(crypto, 100, NOW)
-    assert program.run(NOW, raw(answer()), "--book-only") == 0
-    run_opus_trader.LOCK_PATH.write_text("another run")
-    assert program.run(NOW, raw(answer())) == 0
-    assert program.questions == []
-    assert run_opus_trader.LOCK_PATH.read_text() == "another run"
+    marks = "SELECT COUNT(*) FROM paper_equity_curve"
+
+    def reply():
+        assert program.run(NOW, raw(answer()), "--book-only") == 0
+        assert crypto.execute(marks).fetchone()[0] == 8
+        assert program.run(NOW, raw(answer())) == 0  # a second full run does not ask again
+        assert len(program.questions) == 1
+        return raw(answer())
+
+    assert program.run(NOW, reply) == 0
+    assert len(program.questions) == 1
+    assert crypto.execute(marks).fetchone()[0] == 24
+
+
+def test_a_book_pass_waits_for_the_one_before_it(program, crypto, monkeypatch):
+    quote(crypto, 100, NOW)
+    run_opus_trader.BOOK_LOCK.write_text("another pass")
+    monkeypatch.setattr(run_opus_trader.time, "sleep", lambda _: run_opus_trader.BOOK_LOCK.unlink())
+    assert program.run(NOW, None, "--book-only") == 0
+    assert crypto.execute("SELECT COUNT(*) FROM paper_equity_curve").fetchone()[0] == 8
+    assert not run_opus_trader.BOOK_LOCK.exists()
+
+
+def test_a_journal_that_cannot_be_written_stops_nothing(program, crypto, monkeypatch, tmp_path):
+    seed_history(crypto, BTC)
+    quote(crypto, 100, NOW)
+    monkeypatch.setattr(run_opus_trader, "JOURNAL_PATH", tmp_path)  # a folder
+    assert program.run(NOW, raw(answer("long"))) == 0
+    assert [side for side, _ in book_trades(crypto)] == ["long"]
 
 
 # The paper book

@@ -58,6 +58,7 @@ desktop.ini
 .DS_Store
 .pytest-scaling*/
 .sender.lock
+.opus-question.lock
 
 .probe-watch.lock
 .probe-watch.jsonl
