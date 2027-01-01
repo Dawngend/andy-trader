@@ -204,6 +204,51 @@ def test_settlement_reads_the_recorded_outcome_and_never_infers_it() -> None:
     assert payout == 10 and pnl == pytest.approx(10 - 9.0 - 0.09)
 
 
+def test_pass_frees_database_before_each_web_request(tmp_path) -> None:
+    path = tmp_path / "weather.db"
+    conn = sqlite3.connect(path)
+    blocked: list[str] = []
+
+    class LockCheckingNetwork(FakeNetwork):
+        def __call__(self, url: str) -> object:
+            probe = sqlite3.connect(path, timeout=0)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.rollback()
+            except sqlite3.OperationalError:
+                blocked.append(url)
+            finally:
+                probe.close()
+            return super().__call__(url)
+
+    net = LockCheckingNetwork(
+        reports=[_metar(11, 21)],
+        markets=[
+            _market("Will the highest temperature in London be 19°C on September 30?",
+                    "london-19c", "Y19", "N19"),
+            _market("Will the highest temperature in London be 18°C on September 30?",
+                    "london-18c", "Y18", "N18"),
+        ],
+        books={
+            "N19": {"asks": [{"price": "0.90", "size": "50"}]},
+            "N18": {"asks": [{"price": "0.90", "size": "50"}]},
+        },
+    )
+    try:
+        summary = run_once(conn, ["london"], now=NOW, fetch=net)
+        assert summary.trades_opened == 2
+        net.resolutions["london-19c"] = ["0", "1"]
+        net.resolutions["london-18c"] = ["0", "1"]
+        run_once(conn, ["london"], now=NOW + 86_400, fetch=net)
+        assert blocked == []
+        settled = conn.execute(
+            "SELECT count(*) FROM weather_paper_trades WHERE settled_at IS NOT NULL"
+        ).fetchone()[0]
+        assert settled == 2
+    finally:
+        conn.close()
+
+
 def test_gate_blocks_until_200_settled_profitable_trades() -> None:
     conn = _conn()
     weather.initialize(conn)

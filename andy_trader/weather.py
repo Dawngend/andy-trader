@@ -367,6 +367,7 @@ def run_once(connection: sqlite3.Connection, cities: Sequence[str] = DEFAULT_CIT
                  market.bucket.hi, market.bucket.unit, int(verdict), decision.running_high,
                  decision.obs_time, decision.receipt_time, _now_iso(now)),
             ).rowcount
+            connection.commit()
             newly_decided += inserted
             if not market.accepting_orders:
                 continue
@@ -401,6 +402,7 @@ def run_once(connection: sqlite3.Connection, cities: Sequence[str] = DEFAULT_CIT
                      TARGET_SHARES, fill.fill_cost, fill.fee_cost),
                 )
                 opened += 1
+            connection.commit()
     connection.commit()
     settled = settle_due(connection, now=now, fetch=fetch)
     return PassSummary(seen, newly_decided, checked, opened, settled)
@@ -424,6 +426,7 @@ def settle_due(connection: sqlite3.Connection, *, now: float,
             "WHERE id = ?",
             (_now_iso(now), int(yes_won), payout, payout - cost - fee, trade_id),
         )
+        connection.commit()
         settled += 1
     connection.commit()
     return settled
