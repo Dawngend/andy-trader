@@ -20,6 +20,8 @@ from andy_trader.store import connect, default_database_path
 _VALID_IMPACTS = ("low", "medium", "high")
 _MAX_STALE_DAYS = 5
 _MT5_DEMO_VENUE = "mt5_demo"
+# Standard FX triple-swap rollover falls on Wednesday (Python weekday 2) for the weekend.
+_TRIPLE_SWAP_WEEKDAY = 2
 _SPREAD_NOTE = (
     "Fills use an assumed half-spread built around daily mid prices "
     "because ECB daily closes have no bid or ask."
@@ -593,7 +595,9 @@ def _charge_swaps(connection, book_id: str, as_of: str, account: MarginAccount,
                 f"missing swap rate for {pos.instrument}; swap not charged", counts,
             )
             continue
-        account.charge_swap(pos.id, rates[0], rates[1], now)
+        account.charge_swap(
+            pos.id, rates[0], rates[1], now, triple_swap_weekday=_TRIPLE_SWAP_WEEKDAY,
+        )
 
 
 def _build_mark_quotes(connection, book_id: str, as_of: str, account: MarginAccount,

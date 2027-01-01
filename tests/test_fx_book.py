@@ -385,14 +385,14 @@ def test_swap_accrues_over_weekday_rollovers_and_missing_rate_blocks_open_only(d
     ).fetchone()
     assert gbp_log[0] == "refused" and "swap" in gbp_log[1]
 
-    # Advance to Wednesday 23:00 UTC (18:00 NY): Monday, Tuesday, Wednesday rollovers = 3 rollovers.
+    # Advance to Wednesday 23:00 UTC (18:00 NY): Monday (1), Tuesday (1), Wednesday (3) = 5 swap days.
     record_close(db, "EUR-USD", DAY3, 1.0)
     record_close(db, "GBP-USD", DAY3, 1.25)
     fx_book.run_cycle(
         db, cfg, at_utc(DAY3, 23), [LABEL],
         instruments=["EUR-USD", "GBP-USD"], calendar_check=always_open,
     )
-    expected_swap = 0.10 * 100_000 * 1.0 * 2.0 * 3 / 10_000  # $6.00
+    expected_swap = 0.10 * 100_000 * 1.0 * 2.0 * 5 / 10_000  # $10.00
     accrued_swap, charged_through = db.execute(
         "SELECT accrued_swap, swap_charged_through FROM fx_book_positions WHERE instrument = 'EUR-USD'"
     ).fetchone()
@@ -416,6 +416,33 @@ def test_swap_accrues_over_weekday_rollovers_and_missing_rate_blocks_open_only(d
     ).fetchall()
     assert any(action == "refused" and "swap not charged" in reason for action, reason in day4_logs)
     assert any(action == "hold" for action, _ in day4_logs)
+
+
+def test_week_long_hold_accrues_seven_swap_days_with_wednesday_triple_swap(db):
+    cfg = make_config(
+        assumed_half_spread_bps={"EUR-USD": 0.0},
+        swap_bps_per_day={"EUR-USD": {"long": 2.0, "short": -1.0}},
+        books=[{"id": "flat_x10", "mode": "flat", "leverage": 10, "margin_budget_per_slot": 1000}],
+    )
+    record_close(db, "EUR-USD", DAY1, 1.0)
+    insert_signal(db, "EUR-USD", LABEL, DAY1, 1, 1.0)
+    fx_book.run_cycle(
+        db, cfg, at_utc(DAY1, 18), [LABEL],
+        instruments=["EUR-USD"], calendar_check=always_open,
+    )
+
+    next_monday = date(2026, 1, 12)
+    record_close(db, "EUR-USD", next_monday, 1.0)
+    insert_signal(db, "EUR-USD", LABEL, next_monday, 1, 1.0)
+    fx_book.run_cycle(
+        db, cfg, at_utc(next_monday, 18), [LABEL],
+        instruments=["EUR-USD"], calendar_check=always_open,
+    )
+
+    accrued_swap = db.execute(
+        "SELECT accrued_swap FROM fx_book_positions WHERE instrument = 'EUR-USD' AND closed = 0"
+    ).fetchone()[0]
+    assert accrued_swap == pytest.approx(14.0)
 
 
 def test_blackout_exposure_cap_and_gold_unknown_spec(db):
