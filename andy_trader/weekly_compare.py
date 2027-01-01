@@ -46,12 +46,9 @@ def read_btc(connection):
     return {open_time[:10]: close for open_time, close in rows}
 
 
-def common_days(books):
-    """The days every book has a value for, oldest first."""
-    days = None
-    for values in books.values():
-        days = set(values) if days is None else days & set(values)
-    return sorted(days or [])
+def common_days(first, second):
+    """The days both books have a value for, oldest first."""
+    return sorted(set(first) & set(second))
 
 
 def return_pct(values):
@@ -82,17 +79,39 @@ def _table(rows):
 
 
 def _days_line(days):
+    if not days:
+        return "Common days: 0."
     span = (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days + 1
     return f"Common days: {len(days)} (first {days[0]}, last {days[-1]}, {span} calendar days)."
 
 
-def _verdict(returns):
-    calm = returns.pop(CALM_MIX)
-    lines = []
-    for book, value in returns.items():
-        side = "ahead of" if value > calm else "behind"
-        lines.append(f"- {book} is {side} the calm mix by {abs(value - calm):.1f} percentage points.")
-    return "\n".join(lines)
+def _verdict(book, book_return, calm_return):
+    gap = round(book_return - calm_return, 1)
+    if gap == 0:
+        return f"- {book} is level with the calm mix (under 0.05 percentage points apart)."
+    side = "ahead of" if gap > 0 else "behind"
+    return f"- {book} is {side} the calm mix by {abs(gap):.1f} percentage points."
+
+
+def _pair_section(book, book_values, calm_values, btc):
+    """One trend book against the calm mix, on the days only these two share."""
+    days = common_days(book_values, calm_values)
+    lines = [f"## {book} against the calm mix", "", _days_line(days), ""]
+    if len(days) < 2:
+        return lines + [f"Too early to tell (fewer than {MIN_DAYS} common days).", ""]
+    book_series = [book_values[day] for day in days]
+    calm_series = [calm_values[day] for day in days]
+    rows = [_row(book, book_series), _row(CALM_MIX, calm_series)]
+    if all(day in btc for day in days):
+        rows.append(_row("Holding BTC", [btc[day] for day in days]))
+    else:
+        rows.append("| Holding BTC | not available | not available | not available |")
+    if len(days) < MIN_DAYS:
+        lines += [f"Too early to tell (fewer than {MIN_DAYS} common days).", ""]
+    lines.append(_table(rows))
+    if len(days) >= MIN_DAYS:
+        lines += ["", _verdict(book, return_pct(book_series), return_pct(calm_series))]
+    return lines + [""]
 
 
 def build_report(database_path):
@@ -101,27 +120,15 @@ def build_report(database_path):
         return "\n".join(lines + ["", "The database is missing, so there is nothing to compare."]) + "\n"
     with closing(dashboard._read_only(Path(database_path))) as connection:
         books = {book: read_crypto_book(connection, book) for book in CRYPTO_BOOKS}
-        books[CALM_MIX] = read_calm_mix(connection)
+        calm = read_calm_mix(connection)
         btc = read_btc(connection)
 
-    empty = [name for name, values in books.items() if not values]
-    books = {name: values for name, values in books.items() if values}
-    days = common_days(books)
-    lines += [""] + [f"No data for {name}: it is left out." for name in empty]
-    if len(days) < 2:
-        return "\n".join(lines + ["There are not enough common days to compare anything."]) + "\n"
-
-    series = {name: [values[day] for day in days] for name, values in books.items()}
-    rows = [_row(name, values) for name, values in series.items()]
-    if all(day in btc for day in days):
-        rows.append(_row("Holding BTC", [btc[day] for day in days]))
-    else:
-        rows.append("| Holding BTC | not available | not available | not available |")
-
-    lines += ["", _days_line(days), ""]
-    if len(days) < MIN_DAYS:
-        lines += [f"Too early to tell (fewer than {MIN_DAYS} common days).", ""]
-    lines.append(_table(rows))
-    if len(days) >= MIN_DAYS and CALM_MIX in series:
-        lines += ["", _verdict({name: return_pct(values) for name, values in series.items()})]
-    return "\n".join(lines) + "\n"
+    lines += [""] + [f"No data for {name}: it is left out." for name, values in books.items() if not values]
+    if not calm:
+        lines.append(f"No data for {CALM_MIX}: there is nothing to compare the books with.")
+        return "\n".join(lines) + "\n"
+    lines.append("")
+    for book, values in books.items():
+        if values:
+            lines += _pair_section(book, values, calm, btc)
+    return "\n".join(lines).rstrip("\n") + "\n"

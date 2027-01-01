@@ -18,6 +18,8 @@ def main(argv=None):
 
     database = Path(args.database) if args.database else default_database_path()
     output = Path(args.output) if args.output else DEFAULT_OUTPUT_PATH
+    if output.exists() and database.exists() and output.samefile(database):
+        parser.error("--output must not be the database file")
     report = build_report(database)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(report, encoding="utf-8")

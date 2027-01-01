@@ -70,15 +70,42 @@ def test_known_return_and_worst_fall():
     assert share_of_days_up_pct(values) == pytest.approx(200 / 3)
 
 
-def test_only_the_common_days_are_compared(database):
-    _fill_all(database, 10)
-    with closing(connect(database)) as connection:
-        connection.execute("DELETE FROM grow_book_days WHERE day < ?", (_day(2),))  # the calm mix starts on day 2
-        connection.execute(
-            "DELETE FROM total_pnl_snapshots WHERE group_name = 'trend40' AND recorded_at LIKE ?", (_day(5) + "%",))
-        connection.commit()  # trend40 has no value on day 5
+def test_each_pair_uses_only_its_own_common_days(database):
+    # The calm mix starts on day 2. trend40 has no day 5 and wild values on days 0 and 1. opus has a crash on day 0.
+    _add_calm_mix(database, {n: 10_000 + n for n in range(2, 10)})
+    _add_book(database, "trend40", {0: 5000, 1: 1} | {n: 1000 + n for n in range(2, 10) if n != 5})
+    _add_book(database, "opus", {0: 1} | {n: 2000 for n in range(1, 10)})
     report = build_report(database)
-    assert "Common days: 7 (first 2026-10-03, last 2026-10-10, 8 calendar days)" in report
+    trend_part = report.split("## trend40")[1].split("## opus")[0]
+    opus_part = report.split("## opus")[1]
+    assert "Common days: 7 (first 2026-10-03, last 2026-10-10, 8 calendar days)" in trend_part
+    assert "| trend40 | +0.7% | 0.0% |" in trend_part  # 1002 to 1009 only
+    assert "| calm mix | +0.1% | 0.0% |" in trend_part
+    assert "Common days: 8 (first 2026-10-03, last 2026-10-10, 8 calendar days)" in opus_part
+    assert "| opus | +0.0% | 0.0% | 0% |" in opus_part  # the day 0 crash is outside the window
+
+
+def test_no_shared_day_still_says_too_early(database):
+    _add_calm_mix(database, {0: 10_000})
+    _add_book(database, "trend40", {5: 1000})
+    report = build_report(database)
+    assert "Common days: 0." in report and "Too early to tell" in report
+
+
+def test_one_shared_day_shows_the_count_and_no_metrics(database):
+    _add_calm_mix(database, {3: 10_000})
+    _add_book(database, "trend40", {3: 1000})
+    report = build_report(database)
+    assert "Common days: 1 (first 2026-10-04, last 2026-10-04, 1 calendar days)" in report
+    assert "Too early to tell" in report and "| trend40 |" not in report
+
+
+def test_a_tie_is_not_called_ahead_or_behind(database):
+    _add_calm_mix(database, {n: 10_000 + 10 * n for n in range(60)})
+    _add_book(database, "trend40", {n: 1000 + n for n in range(60)})
+    report = build_report(database)
+    assert "trend40 is level with the calm mix" in report
+    assert "by 0.0 percentage points" not in report
 
 
 def test_the_last_value_of_the_day_is_used(database):
@@ -103,7 +130,7 @@ def test_missing_tables_give_a_clear_line(tmp_path):
         connection.commit()
     report = build_report(path)
     assert "No data for trend40" in report
-    assert "not enough common days" in report
+    assert "No data for calm mix" in report
 
 
 def test_missing_database_gives_a_clear_line(tmp_path):
@@ -134,3 +161,10 @@ def test_btc_not_available_when_a_day_has_no_candle(database):
     _fill_all(database, 5)
     _add_btc(database, {number: 100 for number in (0, 1, 2, 4)})
     assert "| Holding BTC | not available |" in build_report(database)
+
+
+def test_output_cannot_be_the_database(database):
+    from run_weekly_compare import main
+    with pytest.raises(SystemExit):
+        main(["--database", str(database), "--output", str(database)])
+    assert database.stat().st_size > 0 and database.read_bytes().startswith(b"SQLite format 3")
