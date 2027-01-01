@@ -168,3 +168,31 @@ def test_output_cannot_be_the_database(database):
     with pytest.raises(SystemExit):
         main(["--database", str(database), "--output", str(database)])
     assert database.stat().st_size > 0 and database.read_bytes().startswith(b"SQLite format 3")
+
+
+def test_a_zero_start_is_not_available_and_does_not_stop_the_report(database):
+    _add_calm_mix(database, {n: 10_000 + n for n in range(60)})
+    _add_book(database, "trend40", {n: n for n in range(60)})
+    _add_book(database, "opus", {n: 1000 + n for n in range(60)})
+    report = build_report(database)
+    assert "| trend40 | not available | not available |" in report
+    assert "No verdict for trend40" in report
+    assert "opus is ahead of the calm mix" in report
+    assert return_pct([0, 5]) is None and worst_fall_pct([0, 5]) is None
+
+
+def test_a_drop_to_zero_after_a_peak_is_a_full_fall():
+    assert worst_fall_pct([100, 200, 0]) == pytest.approx(-100)
+    assert return_pct([100, 200, 0]) == pytest.approx(-100)
+
+
+def test_btc_is_reported_for_short_windows(database):
+    _add_calm_mix(database, {3: 10_000})
+    _add_book(database, "trend40", {3: 1000})
+    assert "Holding BTC: not available" in build_report(database)
+    _add_btc(database, {3: 100})
+    report = build_report(database)
+    assert "Holding BTC: covered, but one common day" in report and "Too early to tell" in report
+    _add_book(database, "opus", {9: 1000})  # shares no day with the calm mix
+    no_days = build_report(database).split("## opus")[1]
+    assert "Common days: 0." in no_days and "Holding BTC: not available" in no_days

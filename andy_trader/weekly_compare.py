@@ -5,6 +5,7 @@ Paper money only. This only reads the database.
 
 from contextlib import closing
 from datetime import date
+from itertools import islice
 import sqlite3
 from pathlib import Path
 
@@ -52,10 +53,16 @@ def common_days(first, second):
 
 
 def return_pct(values):
+    """None when the first value is zero: there is no starting point to measure from."""
+    if values[0] == 0:
+        return None
     return (values[-1] / values[0] - 1) * 100
 
 
 def worst_fall_pct(values):
+    """None when the first value is zero, so the peak has no size to fall from."""
+    if values[0] == 0:
+        return None
     worst, peak = 0.0, values[0]
     for value in values:
         peak = max(peak, value)
@@ -65,12 +72,20 @@ def worst_fall_pct(values):
 
 def share_of_days_up_pct(values):
     """Of the days after the first, how many ended higher than the day before."""
-    steps = list(zip(values, values[1:]))
-    return 100 * sum(after > before for before, after in steps) / len(steps)
+    up = sum(after > before for before, after in zip(values, islice(values, 1, None)))
+    return 100 * up / (len(values) - 1)
+
+
+def _format(number, template):
+    return "not available" if number is None else template.format(number)
 
 
 def _row(name, values):
-    return f"| {name} | {return_pct(values):+.1f}% | {worst_fall_pct(values):.1f}% | {share_of_days_up_pct(values):.0f}% |"
+    """The table line and the return, so the verdict can reuse the return."""
+    book_return = return_pct(values)
+    line = (f"| {name} | {_format(book_return, '{:+.1f}%')} | {_format(worst_fall_pct(values), '{:.1f}%')} "
+            f"| {share_of_days_up_pct(values):.0f}% |")
+    return line, book_return
 
 
 def _table(rows):
@@ -93,24 +108,35 @@ def _verdict(book, book_return, calm_return):
     return f"- {book} is {side} the calm mix by {abs(gap):.1f} percentage points."
 
 
+def _btc_line(days, btc):
+    """Said even for a short window, so a reader knows why BTC has no row."""
+    if not days or not all(day in btc for day in days):
+        return "Holding BTC: not available (the stored candles do not cover these days)."
+    return "Holding BTC: covered, but one common day gives no return yet."
+
+
 def _pair_section(book, book_values, calm_values, btc):
     """One trend book against the calm mix, on the days only these two share."""
     days = common_days(book_values, calm_values)
     lines = [f"## {book} against the calm mix", "", _days_line(days), ""]
-    if len(days) < 2:
-        return lines + [f"Too early to tell (fewer than {MIN_DAYS} common days).", ""]
-    book_series = [book_values[day] for day in days]
-    calm_series = [calm_values[day] for day in days]
-    rows = [_row(book, book_series), _row(CALM_MIX, calm_series)]
-    if all(day in btc for day in days):
-        rows.append(_row("Holding BTC", [btc[day] for day in days]))
-    else:
-        rows.append("| Holding BTC | not available | not available | not available |")
     if len(days) < MIN_DAYS:
         lines += [f"Too early to tell (fewer than {MIN_DAYS} common days).", ""]
+    if len(days) < 2:
+        return lines + [_btc_line(days, btc), ""]
+    book_series = [book_values[day] for day in days]
+    calm_series = [calm_values[day] for day in days]
+    book_row, book_return = _row(book, book_series)
+    calm_row, calm_return = _row(CALM_MIX, calm_series)
+    rows = [book_row, calm_row]
+    if all(day in btc for day in days):
+        rows.append(_row("Holding BTC", [btc[day] for day in days])[0])
+    else:
+        rows.append("| Holding BTC | not available | not available | not available |")
     lines.append(_table(rows))
-    if len(days) >= MIN_DAYS:
-        lines += ["", _verdict(book, return_pct(book_series), return_pct(calm_series))]
+    if len(days) >= MIN_DAYS and book_return is not None and calm_return is not None:
+        lines += ["", _verdict(book, book_return, calm_return)]
+    elif len(days) >= MIN_DAYS:
+        lines += ["", f"No verdict for {book}: a book starts at zero, so its return is not available."]
     return lines + [""]
 
 
