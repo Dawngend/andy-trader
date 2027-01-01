@@ -222,7 +222,7 @@ def _step_collect(context: dict[str, object]) -> str | tuple[bool, str]:
         mt5.symbol_select(symbol, True)
         try:
             mt5_collector.check_server_offset(
-                mt5, symbol, mt5_config["server_utc_offset_hours"], now,
+                mt5, symbol, context["server_offset_hours"], now,
                 get_instrument(instrument).calendar_id,
             )
         except mt5_collector.ServerOffsetMismatch as exc:
@@ -327,11 +327,9 @@ def _step_book(context: dict[str, object]) -> str:
 
 
 def _step_learner(context: dict[str, object]) -> str:
-    mt5_config = context["mt5_config"]
-    assert isinstance(mt5_config, Mapping)
     return fx_learner.run_once(
         context["connection"], context["config"], context["now"],
-        server_utc_offset_hours=None if context["clock_mismatch"] else mt5_config["server_utc_offset_hours"],
+        server_utc_offset_hours=None if context["clock_mismatch"] else context["server_offset_hours"],
     )
 
 
@@ -371,9 +369,7 @@ def _step_sender(context: dict[str, object]) -> str:
     assert isinstance(connection, sqlite3.Connection)
     assert isinstance(config, Mapping)
     assert isinstance(now, datetime)
-    mt5_config = context["mt5_config"]
-    assert isinstance(mt5_config, Mapping)
-    offset = None if context["clock_mismatch"] else mt5_config["server_utc_offset_hours"]
+    offset = None if context["clock_mismatch"] else context["server_offset_hours"]
     counts = mt5_demo_sender.run_once(connection, config, now, offset)
     return (
         f"filled={counts['filled']} failed={counts['failed']} "
@@ -449,6 +445,7 @@ def run_loop(
         "connection": connection,
         "config": config,
         "mt5_config": mt5_config,
+        "server_offset_hours": mt5_collector.server_offset_hours(mt5_config, now_dt),
         "now": now_dt,
         "eligible": [],
         "failed_pairs": [],

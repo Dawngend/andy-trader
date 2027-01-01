@@ -924,7 +924,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             connection.execute("SELECT COALESCE(MAX(id), 0) FROM fx_demo_fills").fetchone()[0]
         )
         try:
-            counts = _run_once_validated(connection, config, now, mt5_config["server_utc_offset_hours"])
+            offset = mt5_collector.server_offset_hours(mt5_config, now)
+            counts = _run_once_validated(connection, config, now, offset)
         except (ImportError, RuntimeError) as exc:
             print(f"mt5_demo_sender failed: {exc}", file=sys.stderr)
             return 1

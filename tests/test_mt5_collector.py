@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tokenize
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -14,6 +15,7 @@ from andy_trader.store import Candle, connect, record_observations
 
 
 pytestmark = pytest.mark.usefixtures("mt5_processes")
+SERVER_CLOCK = ZoneInfo("America/New_York"), timedelta(hours=7)
 
 
 class StructuredRow:
@@ -63,7 +65,8 @@ def full_symbol_info(symbol: str = "EURUSD", **overrides) -> SimpleNamespace:
 def make_config(**overrides) -> dict[str, object]:
     config: dict[str, object] = {
         "venue": "mt5_demo",
-        "server_utc_offset_hours": 2,
+        "server_timezone": "America/New_York",
+        "server_timezone_shift_hours": 7,
         "symbol_map": {"EUR-USD": "EURUSD", "XAU-USD": "XAUUSD"},
         "intervals": ["1h", "1d"],
         "history_days": 7,
@@ -252,11 +255,11 @@ def test_check_server_offset_matches_mismatches_and_skips():
     assert mt5_collector.check_server_offset(gold_matching, "XAUUSD", 2, open_now, "xau_ny_close") == 2.0
 
     two_hours_off = FakeMT5(ticks={"EURUSD": SimpleNamespace(time=server_epoch("2026-01-12T10:00:00+00:00", 4))})
-    with pytest.raises(ValueError, match=r"server_utc_offset_hours.*4"):
+    with pytest.raises(ValueError, match=r"server_timezone.*4"):
         mt5_collector.check_server_offset(two_hours_off, "EURUSD", 2, open_now, "fx_ny_close")
 
     half_hour_off = FakeMT5(ticks={"EURUSD": SimpleNamespace(time=server_epoch("2026-01-12T09:58:00+00:00", 5.5))})
-    with pytest.raises(ValueError, match=r"server_utc_offset_hours.*5\.5"):
+    with pytest.raises(ValueError, match=r"server_timezone.*5\.5"):
         mt5_collector.check_server_offset(half_hour_off, "EURUSD", 2, open_now, "fx_ny_close")
 
     assert mt5_collector.check_server_offset(two_hours_off, "EURUSD", 2, closed_now, "fx_ny_close") is None
@@ -350,7 +353,7 @@ def test_rates_to_candles_math_zero_spread_gold_and_row_types():
         ),
     ]
     candles, skipped = mt5_collector.rates_to_candles(
-        eur_rows, "EUR-USD", "mt5_demo", "1h", 2, 0.00001, "fx_ny_close", now_utc=now
+        eur_rows, "EUR-USD", "mt5_demo", "1h", SERVER_CLOCK, 0.00001, "fx_ny_close", now_utc=now
     )
     assert skipped == 0
     assert len(candles) == 2
@@ -377,7 +380,7 @@ def test_rates_to_candles_math_zero_spread_gold_and_row_types():
         RateTuple(bar_time, 2648.0, 2652.0, 2647.5, 2650.0, 910, 25, 0),
     ]
     gold_candles, gold_skipped = mt5_collector.rates_to_candles(
-        gold_rows, "XAU-USD", "mt5_demo", "1h", 2, 0.01, "xau_ny_close", now_utc=now
+        gold_rows, "XAU-USD", "mt5_demo", "1h", SERVER_CLOCK, 0.01, "xau_ny_close", now_utc=now
     )
     assert gold_skipped == 0
     assert len(gold_candles) == 1
@@ -411,7 +414,7 @@ def test_closure_handling_for_h1_and_d1():
         bar("2026-01-11T22:00:00+00:00"),  # Sunday open -> keep
     ]
     h1_candles, h1_skipped = mt5_collector.rates_to_candles(
-        h1_rows, "EUR-USD", "mt5_demo", "1h", 2, 0.00001, "fx_ny_close", now_utc=now
+        h1_rows, "EUR-USD", "mt5_demo", "1h", SERVER_CLOCK, 0.00001, "fx_ny_close", now_utc=now
     )
     assert h1_skipped == 2
     assert [c.open_time for c in h1_candles] == [
@@ -427,7 +430,7 @@ def test_closure_handling_for_h1_and_d1():
         bar("2026-01-12T22:00:00+00:00"),  # Tuesday 00:00 server -> keep
     ]
     d1_candles, d1_skipped = mt5_collector.rates_to_candles(
-        d1_rows, "EUR-USD", "mt5_demo", "1d", 2, 0.00001, "fx_ny_close", now_utc=now
+        d1_rows, "EUR-USD", "mt5_demo", "1d", SERVER_CLOCK, 0.00001, "fx_ny_close", now_utc=now
     )
     assert d1_skipped == 2
     assert [c.open_time for c in d1_candles] == [
@@ -438,7 +441,7 @@ def test_closure_handling_for_h1_and_d1():
 
     # Saturday D1 bars are skipped regardless of calendar_id.
     sat_candles, sat_skipped = mt5_collector.rates_to_candles(
-        [bar("2026-01-09T22:00:00+00:00")], "BTC-USD", "mt5_demo", "1d", 2, 0.01, "24x7", now_utc=now
+        [bar("2026-01-09T22:00:00+00:00")], "BTC-USD", "mt5_demo", "1d", SERVER_CLOCK, 0.01, "24x7", now_utc=now
     )
     assert sat_candles == []
     assert sat_skipped == 1
@@ -617,7 +620,78 @@ def test_full_collect_idempotence_and_preserves_crypto_and_ecb(tmp_path, monkeyp
     assert [dict(row) for row in before_other] == [dict(row) for row in after_other]
 
 
-@pytest.mark.parametrize("missing_key", ["venue", "server_utc_offset_hours", "symbol_map", "intervals", "history_days"])
+@pytest.mark.parametrize("mode", ["collect", "backfill"])
+def test_history_keeps_correct_utc_across_both_clock_changes(tmp_path, mode):
+    config_path = Path(mt5_collector.__file__).resolve().parents[1] / "config" / "mt5_demo.json"
+    config = mt5_collector.load_config(config_path)
+    config.update(symbol_map={"EUR-USD": "EURUSD"}, history_days=370)
+    hourly = [
+        ("2026-01-12T10:00:00+00:00", 2),
+        ("2026-03-06T21:00:00+00:00", 2),
+        ("2026-03-08T21:00:00+00:00", 3),
+        ("2026-07-13T10:00:00+00:00", 3),
+        ("2026-10-30T20:00:00+00:00", 3),
+        ("2026-11-01T22:00:00+00:00", 2),
+    ]
+    daily = [
+        ("2026-01-11T22:00:00+00:00", 2),
+        ("2026-03-08T21:00:00+00:00", 3),
+        ("2026-11-01T22:00:00+00:00", 2),
+    ]
+    fake = FakeMT5(rates={
+        ("EURUSD", FakeMT5.TIMEFRAME_H1): [
+            {"time": server_epoch(stamp, offset), "close": 1.1} for stamp, offset in hourly
+        ],
+        ("EURUSD", FakeMT5.TIMEFRAME_D1): [
+            {"time": server_epoch(stamp, offset), "close": 1.1} for stamp, offset in daily
+        ],
+    })
+    options = (
+        {"start_year": 2026, "intervals": ["1h", "1d"], "sleeper": lambda _: None}
+        if mode == "backfill" else {}
+    )
+    run = getattr(mt5_collector, mode)
+    now = datetime(2026, 11, 4, 12, tzinfo=UTC)
+
+    with closing(connect(tmp_path / "seasonal.db")) as connection:
+        run(connection, fake, config, now, **options)
+        _, (_, _, start, end) = next(call for call in fake.calls if call[0] == "copy_rates_range")
+        assert end == datetime(2026, 11, 4, 14, tzinfo=UTC)
+        if mode == "collect":
+            assert start == now - timedelta(days=370) + timedelta(hours=3)
+
+        run(connection, fake, config, now + timedelta(days=1), **options)
+        rows = connection.execute(
+            "SELECT interval, open_time, times_seen FROM crypto_observations ORDER BY interval, open_time"
+        ).fetchall()
+
+    assert [tuple(row) for row in rows] == [
+        (interval, stamp, 2)
+        for interval, bars in [("1d", daily), ("1h", hourly)]
+        for stamp, _ in bars
+    ]
+
+
+@pytest.mark.parametrize(("day", "wall_hours", "utc_hours"), [
+    ("2026-03-08", (8, 9, 10), (6, 7)),
+    ("2026-11-01", (7, 8, 8, 9), (4, 7)),
+])
+def test_history_does_not_guess_at_missing_or_repeated_wall_hours(tmp_path, day, wall_hours, utc_hours):
+    midnight = datetime.fromisoformat(day).replace(tzinfo=UTC)
+    rates = [{"time": midnight.replace(hour=hour).timestamp(), "close": 1.1} for hour in wall_hours]
+    fake = FakeMT5(rates={("BTCUSD", FakeMT5.TIMEFRAME_H1): rates})
+    config = make_config(symbol_map={"BTC-USD": "BTCUSD"}, intervals=["1h"])
+    # A 24h calendar isolates wall-time conversion from the FX weekend filter.
+    with closing(connect(tmp_path / "transition.db")) as connection:
+        mt5_collector.collect(connection, fake, config, midnight + timedelta(days=1))
+        rows = connection.execute("SELECT open_time FROM crypto_observations ORDER BY open_time").fetchall()
+
+    assert [row["open_time"] for row in rows] == [midnight.replace(hour=hour).isoformat() for hour in utc_hours]
+
+
+@pytest.mark.parametrize("missing_key", [
+    "venue", "server_timezone", "server_timezone_shift_hours", "symbol_map", "intervals", "history_days",
+])
 def test_config_validation_names_missing_key(tmp_path, capsys, missing_key):
     bad = make_config()
     del bad[missing_key]
@@ -632,6 +706,11 @@ def test_config_validation_names_missing_key(tmp_path, capsys, missing_key):
 def test_config_validation_rejects_bad_interval():
     with pytest.raises(ValueError, match="4h"):
         mt5_collector.validate_config(make_config(intervals=["1h", "4h"]))
+
+
+def test_config_validation_rejects_unknown_timezone():
+    with pytest.raises(ValueError, match="server_timezone"):
+        mt5_collector.validate_config(make_config(server_timezone="Not/A_Zone"))
 
 
 def test_cli_missing_package_initialize_failure_and_all_failed_exit(tmp_path, monkeypatch, capsys):

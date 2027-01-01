@@ -139,7 +139,8 @@ class FakeMT5:
 def _sample_mt5_config() -> dict[str, object]:
     return {
         "venue": "mt5_demo",
-        "server_utc_offset_hours": 0.0,
+        "server_timezone": "UTC",
+        "server_timezone_shift_hours": 0,
         "symbol_map": {"EUR-USD": "EURUSD"},
         "intervals": ["1h", "1d"],
         "history_days": 5,
@@ -357,7 +358,7 @@ def test_volatility_failure_does_not_skip_sender(tmp_path):
 def test_learner_failure_is_audited_without_blocking_sender(tmp_path, monkeypatch):
     _, _, db_path, cfg, mt5_cfg = _write_configs_and_db(tmp_path)
     cfg["learner"] = _learner_config()
-    mt5_cfg["server_utc_offset_hours"] = 2.0
+    mt5_cfg.update(server_timezone="America/New_York", server_timezone_shift_hours=7)
 
     def fail(connection, config, now, server_utc_offset_hours):
         raise RuntimeError(f"unavailable at broker offset {server_utc_offset_hours}")
@@ -371,7 +372,7 @@ def test_learner_failure_is_audited_without_blocking_sender(tmp_path, monkeypatc
         row = conn.execute(
             "SELECT ok, detail FROM fx_loop_runs WHERE step = 'learner'"
         ).fetchone()
-        assert tuple(row) == (0, "unavailable at broker offset 2.0")
+        assert tuple(row) == (0, "unavailable at broker offset 3.0")
     assert order[-2:] == ["intents", "sender"]
 
 
@@ -502,7 +503,7 @@ def test_clock_mismatch_blocks_bars_and_opens_but_allows_closes(tmp_path, monkey
     cfg["books"] = cfg["books"][:1]
     cfg["learner"] = _learner_config()
     cfg_path, mt5_path, db_path, _, mt5_cfg = _write_configs_and_db(tmp_path, cfg)
-    mt5_cfg["server_utc_offset_hours"] = 2
+    mt5_cfg.update(server_timezone="America/New_York", server_timezone_shift_hours=7)
     mt5_path.write_text(json.dumps(mt5_cfg), encoding="utf-8")
     monkeypatch.setenv("FX_PRICE_VENUE", cfg["venue"])
 
@@ -511,7 +512,7 @@ def test_clock_mismatch_blocks_bars_and_opens_but_allows_closes(tmp_path, monkey
 
     def tick(symbol):
         ticks.append(symbol)
-        return SimpleNamespace(time=(now + timedelta(hours=3, seconds=-5)).timestamp())
+        return SimpleNamespace(time=(now + timedelta(hours=2, seconds=-5)).timestamp())
 
     monkeypatch.setattr(fake, "symbol_info_tick", tick)
     monkeypatch.setattr(fake, "copy_rates_range", lambda *_: pytest.fail("requested bars with a wrong clock"))
@@ -555,10 +556,10 @@ def test_clock_mismatch_blocks_bars_and_opens_but_allows_closes(tmp_path, monkey
     }) == 0
     assert ticks == ["EURUSD"]
     assert sent == ["close"]
-    assert capsys.readouterr().out.count("Change server_utc_offset_hours") == 1
+    assert capsys.readouterr().out.count("Check server_timezone") == 1
     error_line, = fx_loop.ERROR_LOG.read_text(encoding="utf-8").splitlines()
-    assert "observed 3h" in json.loads(error_line)["error"]
-    assert json.loads(mt5_path.read_text(encoding="utf-8"))["server_utc_offset_hours"] == 2
+    assert "configured 3h, observed 2h" in json.loads(error_line)["error"]
+    assert json.loads(mt5_path.read_text(encoding="utf-8")) == mt5_cfg
     with closing(sqlite3.connect(db_path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM crypto_observations").fetchone() == (1,)
         assert conn.execute("SELECT side, closed FROM fx_book_positions").fetchall() == [("long", 1)]

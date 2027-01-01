@@ -7,12 +7,12 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 import json
-from math import isfinite
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from andy_trader.instruments import get_instrument
 from andy_trader.market_calendar import is_open
@@ -26,7 +26,8 @@ from andy_trader.store import (
 
 _REQUIRED_CONFIG_KEYS = (
     "venue",
-    "server_utc_offset_hours",
+    "server_timezone",
+    "server_timezone_shift_hours",
     "symbol_map",
     "intervals",
     "history_days",
@@ -143,9 +144,17 @@ def validate_config(config: Mapping[str, object]) -> dict[str, object]:
     if not isinstance(venue, str) or not venue.strip():
         raise ValueError("Config key 'venue' must be a non-empty string")
 
-    offset = config["server_utc_offset_hours"]
-    if isinstance(offset, bool) or not isinstance(offset, (int, float)) or not isfinite(offset):
-        raise ValueError("Config key 'server_utc_offset_hours' must be a finite number")
+    zone_name = config["server_timezone"]
+    if not isinstance(zone_name, str) or not zone_name.strip():
+        raise ValueError("Config key 'server_timezone' must name an IANA time zone")
+    try:
+        ZoneInfo(zone_name)
+    except (ValueError, ZoneInfoNotFoundError) as exc:
+        raise ValueError(f"Invalid server_timezone: {zone_name!r}") from exc
+
+    shift = config["server_timezone_shift_hours"]
+    if isinstance(shift, bool) or not isinstance(shift, (int, float)) or not -24 < shift < 24:
+        raise ValueError("Config key 'server_timezone_shift_hours' must be a number between -24 and 24")
 
     symbol_map = config["symbol_map"]
     if not isinstance(symbol_map, Mapping) or not symbol_map:
@@ -175,7 +184,8 @@ def validate_config(config: Mapping[str, object]) -> dict[str, object]:
 
     return {
         "venue": venue.strip(),
-        "server_utc_offset_hours": float(offset),
+        "server_timezone": zone_name,
+        "server_timezone_shift_hours": shift,
         "symbol_map": {inst: sym.strip() for inst, sym in symbol_map.items()},
         "intervals": list(intervals),
         "history_days": history_days,
@@ -188,13 +198,34 @@ def load_config(path: Path) -> dict[str, object]:
 
 
 def to_utc(server_epoch: int | float, offset_hours: float) -> datetime:
-    """Convert an MT5 server-time epoch to an aware UTC datetime.
-
-    MT5 encodes broker server local time as Unix epoch seconds. Daylight saving
-    shifts (such as EET UTC+2 vs EEST UTC+3) are supplied in config by the
-    human rather than computed here.
-    """
+    """Convert a server-time epoch using a known offset."""
     return datetime.fromtimestamp(float(server_epoch), UTC) - timedelta(hours=offset_hours)
+
+
+def _server_clock(config: Mapping[str, object]) -> tuple[ZoneInfo, timedelta]:
+    return (
+        ZoneInfo(str(config["server_timezone"])),
+        timedelta(hours=float(config["server_timezone_shift_hours"])),  # type: ignore[arg-type]
+    )
+
+
+def _utc_to_server_time(moment: datetime, clock: tuple[ZoneInfo, timedelta]) -> datetime:
+    zone, shift = clock
+    return moment.astimezone(zone).replace(tzinfo=UTC) + shift
+
+
+def _server_time_to_utc(moment: datetime, clock: tuple[ZoneInfo, timedelta]) -> datetime | None:
+    zone, shift = clock
+    local = (moment - shift).replace(tzinfo=zone, fold=0)
+    # MT5 has no fold marker. The repeated and missing hours are outside the FX session.
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        return None
+    return local.astimezone(UTC)
+
+
+def server_offset_hours(config: Mapping[str, object], now: datetime) -> float:
+    now_utc = _as_utc(now)
+    return (_utc_to_server_time(now_utc, _server_clock(config)) - now_utc) / timedelta(hours=1)
 
 
 def check_demo(mt5) -> tuple[object, object]:
@@ -215,7 +246,7 @@ def check_server_offset(
     now: datetime,
     calendar_id: str,
 ) -> float | None:
-    """Check server_utc_offset_hours against the latest tick while the market is open."""
+    """Check the expected broker offset against the latest tick while the market is open."""
     now_utc = _as_utc(now)
     if not is_open(calendar_id, now_utc):
         return None
@@ -231,7 +262,7 @@ def check_server_offset(
         return None  # an old tick, not a wrong clock: broker offsets are whole or half hours
     if observed_offset != offset_hours:
         raise ServerOffsetMismatch(
-            f"Change server_utc_offset_hours in the MT5 config: configured {offset_hours:g}h, "
+            f"Check server_timezone and server_timezone_shift_hours: configured {offset_hours:g}h, "
             f"observed {observed_offset:g}h"
         )
     return observed_offset
@@ -310,10 +341,9 @@ def _bar_is_open(
     calendar_id: str,
     interval: str,
     bar_start: datetime,
-    offset_hours: float,
+    server_start: datetime,
 ) -> bool:
     if interval == "1d":
-        server_start = bar_start + timedelta(hours=offset_hours)
         return bar_start.weekday() != 5 and server_start.weekday() != 5
     bar_end = bar_start + horizon_delta(interval) - timedelta(microseconds=1)
     return is_open(calendar_id, bar_start) and is_open(calendar_id, bar_end)
@@ -324,7 +354,7 @@ def rates_to_candles(
     instrument: str,
     venue: str,
     interval: str,
-    offset_hours: float,
+    clock: tuple[ZoneInfo, timedelta],
     point: float | None,
     calendar_id: str,
     *,
@@ -339,10 +369,14 @@ def rates_to_candles(
     candles: list[Candle] = []
     skipped_closed = 0
     for row in rates:
-        bar_start = to_utc(_field(row, "time"), offset_hours)
+        server_start = datetime.fromtimestamp(float(_field(row, "time")), UTC)
+        bar_start = _server_time_to_utc(server_start, clock)
+        if bar_start is None:
+            skipped_closed += 1
+            continue
         if bar_start > latest_start:
             continue
-        if not _bar_is_open(calendar_id, interval, bar_start, offset_hours):
+        if not _bar_is_open(calendar_id, interval, bar_start, server_start):
             skipped_closed += 1
             continue
 
@@ -460,14 +494,14 @@ def collect(
     """
     now_utc = _as_utc(now)
     venue = str(config["venue"])
-    offset_hours = float(config["server_utc_offset_hours"])  # type: ignore[arg-type]
+    clock = _server_clock(config)
     symbol_map = config["symbol_map"]
     intervals = config["intervals"]
     history_days = int(config["history_days"])  # type: ignore[arg-type]
     timeframes = {"1h": mt5.TIMEFRAME_H1, "1d": mt5.TIMEFRAME_D1}
 
-    end = now_utc + timedelta(hours=offset_hours)
-    start = end - timedelta(days=history_days)
+    end = _utc_to_server_time(now_utc, clock)
+    start = _utc_to_server_time(now_utc - timedelta(days=history_days), clock)
 
     if sleeper is None:
         sleeper = time.sleep
@@ -510,7 +544,7 @@ def collect(
                     instrument_name,
                     venue,
                     interval,
-                    offset_hours,
+                    clock,
                     point,
                     calendar_id,
                     now_utc=now_utc,
@@ -542,7 +576,7 @@ def backfill(
     """Backfill historical bid/ask candles in calendar-year chunks."""
     now_utc = _as_utc(now)
     venue = str(config["venue"])
-    offset_hours = float(config["server_utc_offset_hours"])  # type: ignore[arg-type]
+    clock = _server_clock(config)
     symbol_map = config["symbol_map"]
     configured_intervals = config["intervals"]
     if isinstance(intervals, (str, bytes)) or not intervals:
@@ -556,7 +590,7 @@ def backfill(
             )
 
     timeframes = {"1h": mt5.TIMEFRAME_H1, "1d": mt5.TIMEFRAME_D1}
-    end = now_utc + timedelta(hours=offset_hours)
+    end = _utc_to_server_time(now_utc, clock)
     chunks = year_chunks(start_year, end)
     year_range = f"{start_year}-{end.year}"
 
@@ -582,7 +616,10 @@ def backfill(
                 rates = mt5.copy_rates_range(symbol, timeframes[interval], chunk_start, chunk_end)
                 if rates is None or len(rates) == 0:
                     if has_data:
-                        chunk_open_utc = chunk_start - timedelta(hours=offset_hours)
+                        failed += 1
+                        chunk_open_utc = _server_time_to_utc(chunk_start, clock)
+                        if chunk_open_utc is None:
+                            continue
                         _record_degraded_candle(
                             connection,
                             mt5,
@@ -594,7 +631,6 @@ def backfill(
                             now_utc,
                             str(chunk_start.year),
                         )
-                        failed += 1
                     continue
 
                 candles, chunk_skipped = rates_to_candles(
@@ -602,7 +638,7 @@ def backfill(
                     instrument_name,
                     venue,
                     interval,
-                    offset_hours,
+                    clock,
                     point,
                     calendar_id,
                     now_utc=now_utc,
@@ -706,11 +742,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             first_instrument, first_symbol = next(iter(symbol_map.items()))  # type: ignore[union-attr]
             first_calendar = get_instrument(first_instrument).calendar_id
             mt5.symbol_select(first_symbol, True)
+            configured_offset = server_offset_hours(config, now)
             try:
                 observed_offset = check_server_offset(
                     mt5,
                     first_symbol,
-                    float(config["server_utc_offset_hours"]),  # type: ignore[arg-type]
+                    configured_offset,
                     now,
                     first_calendar,
                 )
@@ -722,7 +759,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             if observed_offset is None:
                 print(f"server offset check skipped for {first_symbol} (market closed or tick missing)")
             else:
-                configured_offset = float(config["server_utc_offset_hours"])  # type: ignore[arg-type]
                 print(
                     f"server offset ok: configured {configured_offset:g}h, "
                     f"observed {observed_offset:g}h"

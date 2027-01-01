@@ -83,7 +83,7 @@ def test_backfill_chunks_are_at_most_one_year_and_sleeps_between_requests(tmp_pa
         ("EURUSD", FakeMT5.TIMEFRAME_D1, 2023): [_bar("2023-01-03T00:00:00+00:00")],
         ("EURUSD", FakeMT5.TIMEFRAME_D1, 2024): [_bar("2024-02-29T00:00:00+00:00")],
         ("EURUSD", FakeMT5.TIMEFRAME_D1, 2025): [_bar("2025-01-02T00:00:00+00:00")],
-        ("EURUSD", FakeMT5.TIMEFRAME_D1, 2026): [_bar("2026-03-09T00:00:00+00:00")],
+        ("EURUSD", FakeMT5.TIMEFRAME_D1, 2026): [_bar("2026-03-09T00:00:00+00:00", offset_hours=3)],
     }
     fake = RangeFakeMT5(
         specs={"EURUSD": full_symbol_info("EURUSD")},
@@ -123,7 +123,7 @@ def test_backfill_chunks_are_at_most_one_year_and_sleeps_between_requests(tmp_pa
         (datetime(2023, 1, 1, tzinfo=UTC), datetime(2023, 12, 31, 23, 59, 59, tzinfo=UTC)),
         (datetime(2024, 1, 1, tzinfo=UTC), datetime(2024, 12, 31, 23, 59, 59, tzinfo=UTC)),
         (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 12, 31, 23, 59, 59, tzinfo=UTC)),
-        (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 3, 10, 14, tzinfo=UTC)),
+        (datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 3, 10, 15, tzinfo=UTC)),
     ]
 
 

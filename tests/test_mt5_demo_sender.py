@@ -65,7 +65,8 @@ def write_mt5_config(tmp_path: Path) -> Path:
     path = tmp_path / "mt5.json"
     path.write_text(json.dumps({
         "venue": "mt5_demo",
-        "server_utc_offset_hours": 2,
+        "server_timezone": "America/New_York",
+        "server_timezone_shift_hours": 7,
         "symbol_map": {"EUR-USD": "EURUSD"},
         "intervals": ["1h"],
         "history_days": 5,

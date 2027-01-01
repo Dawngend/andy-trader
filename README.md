@@ -159,8 +159,9 @@ arithmetic over a SQLite table. Real orders are off: the live senders in the rep
 until they are switched on by hand with their own credentials and flags. A separate forex loop sends
 orders to a MetaTrader 5 demo account only, and stops if the account is not a demo.
 If the broker clock differs from the MT5 config, the loop stops collecting bars and opening
-positions but still allows exits. Update `server_utc_offset_hours` in the MT5 config named by
-`--mt5-config` before resuming; the loop never changes it.
+positions but still allows exits. The MT5 config named by `--mt5-config` uses New York time plus
+seven hours (UTC+2 in winter, UTC+3 in summer). The collector applies that rule to each bar,
+and the loop never changes the config.
 
 Position sizes are held at a stake the author would genuinely risk rather than a large round number,
 because scale-invariant percentage returns hide a real constraint: live venues enforce a minimum
