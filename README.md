@@ -1,5 +1,7 @@
 # Andy Trader
 
+[![tests](https://github.com/Dawngend/andy-trader/actions/workflows/tests.yml/badge.svg)](https://github.com/Dawngend/andy-trader/actions/workflows/tests.yml)
+
 A calibrated-forecast harness for short-horizon crypto directional prediction.
 
 The point of this project is not the model. It is the measurement.
@@ -150,7 +152,10 @@ Register-ScheduledTask -TaskName "AndyTrader-OpusBook" -Action $action -Trigger 
 
 ## Tests
 
-2,000+ tests. `python -m pytest tests/ -q`. They run offline and take about three minutes.
+2,000+ tests. `python -m pytest tests/ -q`. They run offline and take three to six minutes.
+
+GitHub runs the full suite on a clean Windows machine on every push to `main`. It uses Windows because
+`run_opus_trader.py` locks a file with `msvcrt`, which only Windows has, so the full suite does not run on Linux.
 
 ## Scope
 
