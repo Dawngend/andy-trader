@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
+import sqlite3
 
 from andy_trader.store import Candle, connect, record_observations
 import run_cycle
@@ -407,3 +408,194 @@ def test_cycle_leaves_probe_trades_and_ai_to_watcher(monkeypatch, tmp_path: Path
     assert result == 0
     entries = [json.loads(line) for line in journal.read_text().splitlines()]
     assert not any(entry["event"] in ("probe_trade_completed", "probe_x10_trade_completed") for entry in entries)
+
+
+class _FakeCursor:
+    def __init__(self, row: dict[str, object] | None) -> None:
+        self._row = row
+
+    def fetchone(self) -> dict[str, object] | None:
+        return self._row
+
+
+class _FakeConnection:
+    def __init__(self, *, query_error: Exception | None = None) -> None:
+        self._query_error = query_error
+        self.entered = False
+        self.exited = False
+
+    def __enter__(self) -> "_FakeConnection":
+        self.entered = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.exited = True
+        return False
+
+    def execute(self, sql: str, params=()):
+        del sql, params
+        if self._query_error is not None:
+            raise self._query_error
+        return _FakeCursor({"latest_attempt": None, "latest_success": None})
+
+
+def _mocked_cycle_env(monkeypatch, tmp_path: Path) -> tuple[Path, Path]:
+    journal = tmp_path / "cycle.jsonl"
+    db_path = tmp_path / "unused.db"
+    monkeypatch.setattr(run_cycle, "CYCLE_LOG_PATH", journal)
+    monkeypatch.setattr(run_cycle, "default_database_path", lambda: db_path)
+    monkeypatch.setattr(run_cycle, "load_env_file", lambda _path: None)
+    for var in (
+        "CRYPTO_VENUE_STALE_HOURS",
+        "CRYPTO_VENUE_PROBE_INTERVAL_MINUTES",
+        "CRYPTO_MAX_DATA_AGE_MINUTES",
+        "CRYPTO_PAPER_TRADE_PAIRS",
+        "CRYPTO_RETRAIN_INSTRUMENTS",
+        "CRYPTO_FAST_INSTRUMENTS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    return journal, db_path
+
+
+def test_initial_database_connect_failure_journals_cycle_failed(
+    monkeypatch, tmp_path: Path, capsys,
+) -> None:
+    journal, db_path = _mocked_cycle_env(monkeypatch, tmp_path)
+    collect_calls: list[tuple[str, ...]] = []
+
+    def fail_connect(_path):
+        raise sqlite3.OperationalError("database is locked")
+
+    def fake_collect(*, instruments, intervals, venues, settings):
+        del instruments, intervals, settings
+        collect_calls.append(tuple(venues))
+        return [], []
+
+    monkeypatch.setattr(run_cycle, "connect", fail_connect)
+    monkeypatch.setattr(run_cycle, "collect", fake_collect)
+    monkeypatch.setattr(
+        run_cycle,
+        "collect_signals",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not collect signals")),
+    )
+
+    result = run_cycle.main(
+        ["--instruments", "BTC-USD", "--intervals", "1h", "--horizons", "1h",
+         "--skip-signals", "--quiet"]
+    )
+
+    assert result == 1
+    assert collect_calls == []
+    assert not db_path.exists()
+    entries = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    failed = [entry for entry in entries if entry["event"] == "cycle_failed"]
+    assert len(failed) == 1
+    assert [entry["event"] for entry in entries] == ["cycle_failed"]
+    assert isinstance(failed[0]["run_id"], str) and failed[0]["run_id"]
+    assert failed[0]["error_type"] == "OperationalError"
+    assert failed[0]["error"] == "database is locked"
+    assert "CYCLE FAILED OperationalError: database is locked" in capsys.readouterr().err
+
+
+def test_initial_backoff_query_failure_journals_cycle_failed(
+    monkeypatch, tmp_path: Path, capsys,
+) -> None:
+    journal, db_path = _mocked_cycle_env(monkeypatch, tmp_path)
+    collect_calls: list[tuple[str, ...]] = []
+    long_message = "database is locked: " + ("x" * 500)
+    fake_conn = _FakeConnection(query_error=sqlite3.OperationalError(long_message))
+
+    def fake_collect(*, instruments, intervals, venues, settings):
+        del instruments, intervals, settings
+        collect_calls.append(tuple(venues))
+        return [], []
+
+    monkeypatch.setattr(run_cycle, "connect", lambda _path: fake_conn)
+    monkeypatch.setattr(run_cycle, "collect", fake_collect)
+    monkeypatch.setattr(
+        run_cycle,
+        "collect_signals",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not collect signals")),
+    )
+
+    result = run_cycle.main(
+        ["--instruments", "BTC-USD", "--intervals", "1h", "--horizons", "1h",
+         "--skip-signals", "--quiet"]
+    )
+
+    assert result == 1
+    assert fake_conn.entered and fake_conn.exited
+    assert collect_calls == []
+    assert not db_path.exists()
+    entries = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    failed = [entry for entry in entries if entry["event"] == "cycle_failed"]
+    assert len(failed) == 1
+    assert [entry["event"] for entry in entries] == ["cycle_failed"]
+    assert isinstance(failed[0]["run_id"], str) and failed[0]["run_id"]
+    assert failed[0]["error_type"] == "OperationalError"
+    assert failed[0]["error"] == long_message[:400]
+    assert "CYCLE FAILED OperationalError:" in capsys.readouterr().err
+
+
+def test_healthy_default_venue_run_preserves_event_sequence_without_real_db(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    journal, db_path = _mocked_cycle_env(monkeypatch, tmp_path)
+    collect_calls: list[tuple[str, ...]] = []
+
+    def fake_collect(*, instruments, intervals, venues, settings):
+        del settings
+        collect_calls.append(tuple(venues))
+        stamp = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+        return [
+            Candle(
+                instrument=instruments[0],
+                venue="tradingview",
+                interval=intervals[0],
+                open_time=stamp,
+                open=100.0,
+                high=101.0,
+                low=99.0,
+                close=100.0,
+                volume=1.0,
+            )
+        ], []
+
+    monkeypatch.setattr(run_cycle, "connect", lambda _path: _FakeConnection())
+    monkeypatch.setattr(run_cycle, "collect", fake_collect)
+    monkeypatch.setattr(
+        run_cycle,
+        "collect_signals",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("must not collect signals")),
+    )
+    monkeypatch.setattr(run_cycle, "initialize_ledger", lambda _conn: None)
+    monkeypatch.setattr(run_cycle, "record_observations", lambda _conn, rows: (len(rows), len(rows)))
+    monkeypatch.setattr(run_cycle, "predict_once", lambda *a, **k: {"written": 1, "skipped": []})
+    monkeypatch.setattr(run_cycle, "settle_due_predictions", lambda *a, **k: {"due": 0, "settled": 0})
+    monkeypatch.setattr(
+        run_cycle, "check_live_performance_and_demote", lambda *a, **k: {"demoted": False}
+    )
+    monkeypatch.setattr(
+        run_cycle, "predict_with_promoted_model", lambda *a, **k: {"predicted": False}
+    )
+
+    result = run_cycle.main(
+        ["--instruments", "BTC-USD", "--intervals", "1h", "--horizons", "1h",
+         "--skip-signals", "--quiet"]
+    )
+
+    assert result == 0
+    assert collect_calls == [("tradingview", "bybit")]
+    assert not db_path.exists()
+    entries = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    assert [entry["event"] for entry in entries] == [
+        "cycle_started",
+        "primary_prices_collected",
+        "signals_collected",
+        "store_updated",
+        "cycle_completed",
+    ]
+    run_ids = {entry["run_id"] for entry in entries}
+    assert len(run_ids) == 1
+    run_id = next(iter(run_ids))
+    assert isinstance(run_id, str) and run_id
