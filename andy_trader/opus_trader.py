@@ -401,7 +401,7 @@ def _results_line(name, trades, scored):
         scores = f"{predicted:.1%} average chance up vs {actual:.1%} went up, Brier {brier:.4f} vs 0.25 for a coin toss"
     else:
         scores = "no scores yet"
-    small_sample = " (too few to judge)" if len(scored) < 20 else ""
+    small_sample = " (too few to judge)" if len({day for day, _, _ in scored}) < SCORED_DAYS_NEEDED else ""
     trade_label = "trade" if count == 1 else "trades"
     return f"{name} record: {count} closed {trade_label}, {results}. {len(scored)} scored decisions: {scores}{small_sample}."
 

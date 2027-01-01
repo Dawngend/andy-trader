@@ -274,6 +274,22 @@ def test_evidence_calibrates_only_mature_decisions_with_prices_known_by_now(cryp
             "Brier 0.5000 vs 0.25 for a coin toss (too few to judge).") in evidence.split("Forex record:")[1]
 
 
+def test_evidence_counts_scored_days_not_decisions(crypto, forex, paths):
+    first = NOW.replace(minute=0) - 8 * DAY
+    for day in range(3):
+        at = first + day * DAY
+        save(crypto, paths, answer(probability_up=0.6), at)
+        for coin in COINS:
+            store(crypto, coin, "1h", at, 100, at + HOUR)
+            store(crypto, coin, "1h", at + 5 * DAY, 105, at + 5 * DAY + HOUR)
+
+    evidence = opus_trader.build_evidence(crypto, forex, NOW)
+    coins = evidence.split("Coins record:")[1].splitlines()[0]
+    assert ("24 scored decisions: 60.0% average chance up vs 100.0% went up, "
+            "Brier 0.1600 vs 0.25 for a coin toss") in coins
+    assert coins.endswith("(too few to judge).")
+
+
 # Answers
 
 def test_a_good_answer_is_read_and_its_text_cleaned():
