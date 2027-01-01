@@ -41,6 +41,8 @@ ERROR_LOGS = {
     "Long-term mix": ".grow-book.jsonl",
     "Profit report": ".total-pnl-errors.jsonl",
     "Forex loop": ".fx-loop-errors.jsonl",
+    "15-minute cycle": ".cycle-run.jsonl",
+    "Fast pass": ".fast-run.jsonl",
 }
 
 
@@ -298,10 +300,11 @@ def latest_logged_error(path, positions, offline, now):
                     entry = json.loads(raw)
                     if not isinstance(entry, dict):
                         continue
-                    if entry.get("event") == "pass" and entry.get("errors") == 0:
+                    event = entry.get("event")
+                    if event == "pass" and entry.get("errors") == 0:
                         offline.pop(path.name, None)
                         outage = None
-                    if entry.get("event") == "error":
+                    if isinstance(event, str) and (event == "error" or event.endswith("_failed")):
                         at = datetime.fromisoformat(entry["at"])
                         if now - at < HEALTH_INTERVAL:
                             if CONNECTION_ERROR.search(entry["error"]):

@@ -487,6 +487,26 @@ def test_watch_alerts_on_logged_failures_not_missed_passes(watch, tmp_path, monk
     assert calls[1:] == [["Copy book: database is locked"]]
 
 
+def test_watch_alerts_on_failed_cycle_and_fast_passes(watch, tmp_path):
+    at = datetime.now(UTC)
+    (tmp_path / ".cycle-run.jsonl").write_text(
+        json.dumps({"at": at.isoformat(), "event": "cycle_failed",
+                    "error_type": "OperationalError", "error": "database is locked"}) + "\n" +
+        json.dumps({"at": at.isoformat(), "event": "cycle_completed", "degraded": 3}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".fast-run.jsonl").write_text(
+        json.dumps({"at": at.isoformat(), "event": "fast_pass_failed",
+                    "error_type": "OperationalError", "error": "database is locked"}) + "\n" +
+        json.dumps({"at": at.isoformat(), "event": "fast_pass"}) + "\n",
+        encoding="utf-8",
+    )
+    fresh_bar(watch[0], at)
+    calls = []
+    run(watch, at, notifier=calls.append)
+    assert calls == [["15-minute cycle: database is locked", "Fast pass: database is locked"]]
+
+
 def test_watch_reports_a_connection_problem_only_after_three_hours(watch, tmp_path):
     def log(event, at, **details):
         with (tmp_path / ".copy-book.jsonl").open("a", encoding="utf-8") as handle:
