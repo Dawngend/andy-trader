@@ -150,7 +150,6 @@ def run_once(
 ) -> tuple[int, int]:
     """Perform one collection pass over all instruments and venues."""
     fetcher = fetch or default_fetch
-    initialize_database(connection)
     if now is None:
         observed_at = datetime.now(UTC).isoformat()
     elif isinstance(now, datetime):
@@ -158,7 +157,7 @@ def run_once(
     else:
         observed_at = str(now)
 
-    rows_written = 0
+    rows: list[tuple[str, str, str, float, float, float]] = []
     venues_failed = 0
 
     for instrument in INSTRUMENTS:
@@ -172,21 +171,26 @@ def run_once(
             try:
                 raw = _to_json(fetcher(url))
                 rate, interval = parser(raw)
-                annualized = rate * (HOURS_PER_YEAR / interval)
-                connection.execute(
-                    """
-                    INSERT INTO funding_gap_observations
-                    (observed_at, instrument, venue, funding_rate, interval_hours, annualized)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (observed_at, instrument, venue, rate, interval, annualized),
-                )
-                rows_written += 1
             except Exception:
                 venues_failed += 1
+                continue
+            annualized = rate * (HOURS_PER_YEAR / interval)
+            rows.append((observed_at, instrument, venue, rate, interval, annualized))
 
-    connection.commit()
-    return rows_written, venues_failed
+    # Keep all SQLite writes after requests finish so the write lock is never held during network I/O.
+    initialize_database(connection)
+    if rows:
+        with connection:
+            connection.executemany(
+                """
+                INSERT INTO funding_gap_observations
+                (observed_at, instrument, venue, funding_rate, interval_hours, annualized)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+    return len(rows), venues_failed
 
 
 def compute_instrument_report(

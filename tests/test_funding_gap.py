@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import urllib.error
 import pytest
 
@@ -431,3 +432,114 @@ def test_prompt_btc_funding_gap_example(db):
     # Gap is 0.049275 - (-0.009855) = 0.05913 (~5.91% / year)
     assert report["latest_gap"] == pytest.approx(0.05913, abs=1e-4)
 
+
+def _three_venue_payload(url: str) -> dict[str, object]:
+    if "binance" in url:
+        return {"lastFundingRate": "0.0001"}
+    if "bybit" in url:
+        return {"retCode": 0, "result": {"list": [{"fundingRate": "0.0002", "fundingIntervalHour": 8}]}}
+    if "okx" in url:
+        return {"code": "0", "data": [{"fundingRate": "0.0003"}]}
+    raise ValueError(f"Unexpected url {url}")
+
+
+def _can_begin_immediate(db_path) -> bool:
+    other = sqlite3.connect(db_path, timeout=0, isolation_level=None)
+    try:
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("ROLLBACK")
+            return True
+        except sqlite3.OperationalError:
+            return False
+    finally:
+        other.close()
+
+
+def test_sqlite_remains_writable_during_requests(tmp_path, monkeypatch):
+    """Requests must not hold SQLite's write lock between venue fetches."""
+    monkeypatch.setattr(funding_gap, "INSTRUMENTS", ("BTC-USD",))
+    db_path = tmp_path / "unlocked.db"
+    blocked_requests = 0
+    requests_seen = 0
+
+    def fetch_and_probe_lock(url: str):
+        nonlocal blocked_requests, requests_seen
+        requests_seen += 1
+        if not _can_begin_immediate(db_path):
+            blocked_requests += 1
+        return _three_venue_payload(url)
+
+    with connect(db_path) as connection:
+        written, failed = funding_gap.run_once(
+            connection,
+            fetch=fetch_and_probe_lock,
+            now="2026-10-25T00:00:00+00:00",
+        )
+        stored = connection.execute("SELECT COUNT(*) FROM funding_gap_observations").fetchone()[0]
+
+    assert requests_seen == 3
+    assert blocked_requests == 0
+    assert written == 3
+    assert failed == 0
+    assert stored == 3
+
+
+def test_sqlite_remains_writable_with_one_failed_venue(tmp_path, monkeypatch):
+    """One failed venue still leaves SQLite unlocked and stores the other two rows."""
+    monkeypatch.setattr(funding_gap, "INSTRUMENTS", ("BTC-USD",))
+    db_path = tmp_path / "one_failure.db"
+    blocked_requests = 0
+
+    def fetch_with_one_failure(url: str):
+        nonlocal blocked_requests
+        if not _can_begin_immediate(db_path):
+            blocked_requests += 1
+        if "bybit" in url:
+            raise urllib.error.URLError("Bybit unavailable")
+        return _three_venue_payload(url)
+
+    with connect(db_path) as connection:
+        written, failed = funding_gap.run_once(
+            connection,
+            fetch=fetch_with_one_failure,
+            now="2026-10-25T00:00:00+00:00",
+        )
+        venues = {
+            row["venue"]
+            for row in connection.execute("SELECT venue FROM funding_gap_observations").fetchall()
+        }
+
+    assert blocked_requests == 0
+    assert written == 2
+    assert failed == 1
+    assert venues == {"binance", "okx"}
+
+
+def test_runner_returns_1_when_database_rejects_inserts(tmp_path, capsys, monkeypatch):
+    """Database write failures must reach the runner error handler instead of counting as venue failures."""
+    monkeypatch.setattr(funding_gap, "INSTRUMENTS", ("BTC-USD",))
+    fake_lock = tmp_path / ".funding-gap.lock"
+    monkeypatch.setattr(run_funding_gap, "LOCK_PATH", fake_lock)
+
+    db_path = tmp_path / "reject_inserts.db"
+    with connect(db_path) as connection:
+        funding_gap.initialize_database(connection)
+        connection.execute(
+            """
+            CREATE TRIGGER reject_funding_gap_inserts
+            BEFORE INSERT ON funding_gap_observations
+            BEGIN
+                SELECT RAISE(ABORT, 'inserts rejected');
+            END
+            """
+        )
+
+    ret = run_funding_gap.main(["--database", str(db_path)], fetch=_three_venue_payload)
+    captured = capsys.readouterr()
+
+    assert ret == 1
+    assert "Rows written:" not in captured.out
+    assert "Error:" in captured.err
+    assert "inserts rejected" in captured.err
+    assert not fake_lock.exists()
