@@ -171,7 +171,7 @@ def test_portfolio_without_equity_curve_falls_back_to_cash() -> None:
     connection.execute(
         """
         UPDATE paper_portfolio_state
-        SET cash = 6_500.0, position_qty = 3.0
+        SET cash = 6500.0, position_qty = 3.0
         WHERE predictor = 'baseline:momentum' AND instrument = 'LINK-USD'
         """
     )
