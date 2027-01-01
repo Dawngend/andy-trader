@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import re
 from shutil import disk_usage
 import sqlite3
 import subprocess
@@ -27,6 +28,11 @@ LOG = ROOT / ".trade-watch.jsonl"
 ALERT = ROOT / "research" / "watch_alert.md"
 SYSTEM_DRIVE = Path("C:/") if sys.platform == "win32" else None
 HEALTH_INTERVAL = timedelta(hours=6)
+OFFLINE_ALERT_AFTER = timedelta(hours=3)
+OFFLINE_GAP = timedelta(hours=2)  # the books run at most an hour apart, so a longer gap means it recovered
+CONNECTION_ERROR = re.compile(
+    r"URLError|TimeoutError|(handshake|read) operation timed out|"
+    r"Connection(Reset|Aborted|Refused)?Error|RemoteDisconnected|HTTP Error 5\d\d")
 MIN_FREE_BYTES = 5_000_000_000
 ERROR_LOGS = {
     "Copy book": ".copy-book.jsonl",
@@ -207,7 +213,7 @@ def launch_fixer(command):
 
 def send_phone_alert(token, chat_id, messages, silent=False):
     text = "\n".join(messages)[:500]
-    fields = {"chat_id": chat_id, "text": text}
+    fields = {"chat_id": chat_id, "text": text, "disable_web_page_preview": "true"}
     if silent:
         fields["disable_notification"] = "true"
     body = urllib.parse.urlencode(fields).encode("utf-8")
@@ -265,8 +271,18 @@ def trade_notices(db, trade_ids, mode):
     return [notice for notice in notices if mode != "closes" or not notice[1]]
 
 
-def latest_logged_error(path, positions, now):
-    error = None
+def connection_error(offline, name, at):
+    """Plain words once the connection has kept failing for hours, else None: a short outage fixes itself."""
+    seen = offline.get(name)
+    if seen is None or at - datetime.fromisoformat(seen["last"]) > OFFLINE_GAP:
+        seen = offline[name] = {"since": at.isoformat()}
+    seen["last"] = at.isoformat()
+    if at - datetime.fromisoformat(seen["since"]) >= OFFLINE_ALERT_AFTER:
+        return "its data website has not answered for 3 hours. It keeps trying by itself."
+
+
+def latest_logged_error(path, positions, offline, now):
+    error = outage = None
     try:
         with path.open("rb") as handle:
             end = handle.seek(0, os.SEEK_END)
@@ -280,15 +296,23 @@ def latest_logged_error(path, positions, now):
                 positions[path.name] = handle.tell()
                 try:
                     entry = json.loads(raw)
-                    if isinstance(entry, dict) and entry.get("event") == "error":
-                        age = now - datetime.fromisoformat(entry["at"])
-                        if age < HEALTH_INTERVAL:
-                            error = entry["error"]
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("event") == "pass" and entry.get("errors") == 0:
+                        offline.pop(path.name, None)
+                        outage = None
+                    if entry.get("event") == "error":
+                        at = datetime.fromisoformat(entry["at"])
+                        if now - at < HEALTH_INTERVAL:
+                            if CONNECTION_ERROR.search(entry["error"]):
+                                outage = connection_error(offline, path.name, at)
+                            else:
+                                error = entry["error"]
                 except (ValueError, KeyError, TypeError):
                     continue
     except OSError:
         pass
-    return error
+    return error or outage
 
 
 def check_disk_space(db_path):
@@ -312,11 +336,12 @@ def check_disk_space(db_path):
 
 def health_alerts(state, folder, db_path, now):
     positions = state.setdefault("error_log_positions", {})
+    offline = state.setdefault("offline_since", {})
     alerted = state.setdefault("health_alerted_at", {})
     disk = check_disk_space(db_path)
     candidates = [disk] if disk else []
     for name, filename in ERROR_LOGS.items():
-        error = latest_logged_error(folder / filename, positions, now)
+        error = latest_logged_error(folder / filename, positions, offline, now)
         if error:
             candidates.append(problem(filename, message=f"{name}: {error}"))
 

@@ -487,6 +487,48 @@ def test_watch_alerts_on_logged_failures_not_missed_passes(watch, tmp_path, monk
     assert calls[1:] == [["Copy book: database is locked"]]
 
 
+def test_watch_reports_a_connection_problem_only_after_three_hours(watch, tmp_path):
+    def log(event, at, **details):
+        with (tmp_path / ".copy-book.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"at": at.isoformat(), "event": event, **details}) + "\n")
+
+    def pass_at(minutes, *errors):
+        at = start + timedelta(minutes=minutes)
+        for error in errors:
+            log("error", at, error=error)
+        log("pass", at, errors=len(errors))
+        fresh_bar(watch[0], at)
+        run(watch, at, notifier=calls.append)
+
+    start = datetime.now(UTC)
+    calls = []
+    timeout = ("GET https://gamma-api.polymarket.com/markets?condition_ids=0x3db failed: "
+               "URLError: <urlopen error _ssl.c:1064: The handshake operation timed out>")
+    for minutes in range(0, 180, 30):
+        pass_at(minutes, timeout, timeout)
+    pass_at(180)
+    for minutes in range(210, 390, 30):
+        pass_at(minutes, timeout)
+    assert calls == []
+
+    pass_at(390, timeout)
+    assert calls == [["Copy book: its data website has not answered for 3 hours. It keeps trying by itself."]]
+
+
+@pytest.mark.parametrize("error", [
+    "database disk image is malformed", "TimeoutExpired: claude timed out after 900 seconds"])
+def test_watch_reports_another_error_before_a_later_outage(watch, tmp_path, error):
+    at = datetime.now(UTC)
+    with (tmp_path / ".copy-book.jsonl").open("a", encoding="utf-8") as handle:
+        for hours, text in ((4, "TimeoutError"), (3, "TimeoutError"), (2, error), (1, "TimeoutError"), (0, "TimeoutError")):
+            handle.write(json.dumps({"at": (at - timedelta(hours=hours)).isoformat(),
+                                     "event": "error", "error": text}) + "\n")
+    fresh_bar(watch[0], at)
+    calls = []
+    run(watch, at, notifier=calls.append)
+    assert calls == [[f"Copy book: {error}"]]
+
+
 def test_watch_low_disk_space_checks_both_drives_with_one_cooldown(watch, tmp_path, monkeypatch):
     system = tmp_path / "system-drive"
     folder = watch[1]["db_path"].resolve().parent
@@ -662,6 +704,7 @@ def test_send_phone_alert_can_be_silent(monkeypatch):
     monkeypatch.setattr(trade_watch.urllib.request, "urlopen",
                         lambda request, timeout=None: captured.update(body=request.data) or FakeResponse())
     assert trade_watch.send_phone_alert("tok", "chat", ["quiet"], silent=True) is True
+    assert "disable_web_page_preview=true" in captured["body"].decode("utf-8")
     assert "disable_notification=true" in captured["body"].decode("utf-8")
 
 
