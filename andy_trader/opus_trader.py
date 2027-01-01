@@ -689,7 +689,7 @@ def _score_line(name, scored):
     calls = [(probability > 0.5) == up for _, probability, up in scored if probability != 0.5]
     hits = f"{fmean(calls):.1%} of {len(calls)} calls right" if calls else "no call away from 50%"
     copies = flipped_briers(scored)
-    share = fmean(value <= brier for value in copies)
+    share = fmean(value <= brier + 1e-12 for value in copies)  # an equal copy can differ in the last digit
     return (f"{name}: {len(scored)} scored, {hits}. Brier {brier:.4f}, always 50% {0.25:.4f}, "
             f"base rate ({base:.0%} up) {base * (1 - base):.4f}. Lower is better. "
             f"{share:.0%} of {FLIPS:,} copies with each day's answers mirrored by chance did at least as well.")
