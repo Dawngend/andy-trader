@@ -867,32 +867,61 @@ def test_shutdown_always_called_including_on_exception_and_init_failure(db, tmp_
     assert fake.shutdown_called == 1
 
 
-def test_never_invents_fill_price_or_volume_in_send_or_reconcile(db, tmp_path):
-    cfg = make_config(tmp_path, reconcile_after_seconds=60)
-
-    # 1. order_send returns DONE with zero/missing price and no matching deal -> failed, no fill row.
-    no_price_intent = add_intent(db, slot="noprice|EUR-USD")
-    fake_no_price = FakeMT5(
+@pytest.mark.parametrize(
+    ("sent_volume", "sent_price", "missing"),
+    [(0.10, 0.0, "price"), (0.0, 1.10011, "volume")],
+)
+def test_confirmed_send_with_missing_fill_details_stays_sending_until_reconcile(
+    db, tmp_path, sent_volume, sent_price, missing,
+):
+    cfg = make_config(tmp_path, reconcile_after_seconds=600)
+    intent = add_intent(db, slot=f"no{missing}|EUR-USD")
+    fake = FakeMT5(
         send_result=SimpleNamespace(
             retcode=FakeMT5.TRADE_RETCODE_DONE,
             order=5201,
             deal=6201,
-            volume=0.10,
-            price=0.0,
-            comment="done without price",
+            volume=sent_volume,
+            price=sent_price,
+            comment=f"done without {missing}",
         ),
         deals=[],
     )
-    assert mt5_demo_sender.send_one(db, fake_no_price, no_price_intent, cfg, NOW) == "failed"
-    row = db.execute(
-        "SELECT status, retcode, note FROM fx_demo_orders WHERE intent_id = ?", (no_price_intent["id"],)
-    ).fetchone()
-    assert row[0] == "failed"
-    assert row[1] == FakeMT5.TRADE_RETCODE_DONE
-    assert "no fill recorded" in row[2].lower()
-    assert db.execute("SELECT 1 FROM fx_demo_fills WHERE intent_id = ?", (no_price_intent["id"],)).fetchone() is None
 
-    # 2. reconcile finds deal/position with invalid price or volume -> failed, no fill row.
+    # order_send confirms the order but its fill details are not available yet -> stays sending, no fill row.
+    assert mt5_demo_sender.send_one(db, fake, intent, cfg, NOW) == "sending"
+    status, note = db.execute(
+        "SELECT status, note FROM fx_demo_orders WHERE intent_id = ?", (intent["id"],)
+    ).fetchone()
+    assert status == "sending"
+    assert f"fill {missing} missing" in note
+    assert db.execute("SELECT 1 FROM fx_demo_fills WHERE intent_id = ?", (intent["id"],)).fetchone() is None
+
+    # The deal shows up later; reconcile records it without sending again.
+    fake._deals = [
+        SimpleNamespace(
+            ticket=6201, order=5201, position_id=5201,
+            symbol="EURUSD", volume=0.10, price=1.10011, comment=f"fxi{intent['id']}",
+        )
+    ]
+    later = NOW + timedelta(seconds=601)
+    assert mt5_demo_sender.reconcile(db, fake, cfg, later, 0) == {"filled": 1, "failed": 0}
+
+    fills = db.execute(
+        "SELECT position_ticket, volume, fill_price FROM fx_demo_fills WHERE intent_id = ?", (intent["id"],)
+    ).fetchall()
+    assert len(fills) == 1
+    assert fills[0][0] == 5201
+    assert fills[0][1] == pytest.approx(0.10)
+    assert fills[0][2] == pytest.approx(1.10011)
+    assert db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (intent["id"],)).fetchone()[0] == "filled"
+    assert [name for name, _ in fake.calls].count("order_send") == 1
+
+
+def test_never_invents_fill_price_or_volume_in_reconcile(db, tmp_path):
+    cfg = make_config(tmp_path, reconcile_after_seconds=60)
+
+    # reconcile finds deal/position with invalid price or volume -> failed, no fill row.
     bad_deal = add_intent(db, slot="bdeal|EUR-USD")
     bad_pos = add_intent(db, slot="bpos|EUR-USD")
     old_ts = (NOW - timedelta(seconds=120)).isoformat()

@@ -670,15 +670,14 @@ def _execute_order_send(
     if retcode in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_DONE_PARTIAL):
         fill_price, filled_volume, tickets = _resolve_fill_details(mt5, request, result, intent["action"])
         if fill_price is None or filled_volume is None:
-            with connection:
-                return _finalize_sending_row(
-                    connection,
-                    intent_id,
-                    "failed",
-                    now_iso,
-                    retcode=int(retcode),
-                    note="fill price or volume missing from MT5 result and deal history; no fill recorded",
-                )
+            missing = " and ".join(
+                name for name, value in (("price", fill_price), ("volume", filled_volume)) if value is None
+            )
+            return _keep_sending(
+                connection, intent_id, now_iso,
+                f"order_send confirmed ({retcode}) but fill {missing} missing from MT5 result and deal history; "
+                "left for reconcile, not resent",
+            )
         with connection:
             _insert_fill_row(
                 connection, intent_id, tickets, symbol, intent["side"], intent["action"],
