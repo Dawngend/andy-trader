@@ -6,7 +6,6 @@ Paper money only. This only reads the database.
 from contextlib import closing
 from datetime import date
 from itertools import islice
-import sqlite3
 from pathlib import Path
 
 from andy_trader import dashboard
@@ -53,15 +52,15 @@ def common_days(first, second):
 
 
 def return_pct(values):
-    """None when the first value is zero: there is no starting point to measure from."""
-    if values[0] == 0:
+    """None when the first value is not above zero: there is no starting point to measure from."""
+    if values[0] <= 0:
         return None
     return (values[-1] / values[0] - 1) * 100
 
 
 def worst_fall_pct(values):
-    """None when the first value is zero, so the peak has no size to fall from."""
-    if values[0] == 0:
+    """None when the first value is not above zero, so the peak has no size to fall from."""
+    if values[0] <= 0:
         return None
     worst, peak = 0.0, values[0]
     for value in values:

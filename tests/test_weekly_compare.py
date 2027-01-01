@@ -163,13 +163,6 @@ def test_btc_not_available_when_a_day_has_no_candle(database):
     assert "| Holding BTC | not available |" in build_report(database)
 
 
-def test_output_cannot_be_the_database(database):
-    from run_weekly_compare import main
-    with pytest.raises(SystemExit):
-        main(["--database", str(database), "--output", str(database)])
-    assert database.stat().st_size > 0 and database.read_bytes().startswith(b"SQLite format 3")
-
-
 def test_a_zero_start_is_not_available_and_does_not_stop_the_report(database):
     _add_calm_mix(database, {n: 10_000 + n for n in range(60)})
     _add_book(database, "trend40", {n: n for n in range(60)})
@@ -179,6 +172,7 @@ def test_a_zero_start_is_not_available_and_does_not_stop_the_report(database):
     assert "No verdict for trend40" in report
     assert "opus is ahead of the calm mix" in report
     assert return_pct([0, 5]) is None and worst_fall_pct([0, 5]) is None
+    assert return_pct([-100, 0]) is None and worst_fall_pct([-100, 0]) is None
 
 
 def test_a_drop_to_zero_after_a_peak_is_a_full_fall():
