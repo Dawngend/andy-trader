@@ -520,13 +520,36 @@ def test_watch_reports_a_connection_problem_only_after_three_hours(watch, tmp_pa
 def test_watch_reports_another_error_before_a_later_outage(watch, tmp_path, error):
     at = datetime.now(UTC)
     with (tmp_path / ".copy-book.jsonl").open("a", encoding="utf-8") as handle:
-        for hours, text in ((4, "TimeoutError"), (3, "TimeoutError"), (2, error), (1, "TimeoutError"), (0, "TimeoutError")):
+        for hours, text in ((4, "TimeoutError: timed out"), (3, "TimeoutError: timed out"),
+                            (2, error), (1, "TimeoutError: timed out"), (0, "TimeoutError: timed out")):
             handle.write(json.dumps({"at": (at - timedelta(hours=hours)).isoformat(),
                                      "event": "error", "error": text}) + "\n")
     fresh_bar(watch[0], at)
     calls = []
     run(watch, at, notifier=calls.append)
     assert calls == [[f"Copy book: {error}"]]
+
+
+def test_watch_alerts_on_first_claude_timeout(watch, tmp_path):
+    at = datetime.now(UTC)
+    error = "TimeoutError: Claude did not answer in 45 minutes"
+    (tmp_path / ".opus-book.jsonl").write_text(
+        json.dumps({"at": at.isoformat(), "event": "error", "error": error}) + "\n", encoding="utf-8")
+    fresh_bar(watch[0], at)
+    calls = []
+    run(watch, at, notifier=calls.append)
+    assert calls == [["Opus decisions: TimeoutError: Claude did not answer in 45 minutes"]]
+
+
+def test_watch_stays_quiet_on_first_network_timeout(watch, tmp_path):
+    at = datetime.now(UTC)
+    error = "GET https://clob.polymarket.com/book?token_id=1 failed: TimeoutError: timed out"
+    (tmp_path / ".copy-book.jsonl").write_text(
+        json.dumps({"at": at.isoformat(), "event": "error", "error": error}) + "\n", encoding="utf-8")
+    fresh_bar(watch[0], at)
+    calls = []
+    run(watch, at, notifier=calls.append)
+    assert calls == []
 
 
 def test_watch_low_disk_space_checks_both_drives_with_one_cooldown(watch, tmp_path, monkeypatch):

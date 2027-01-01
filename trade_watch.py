@@ -31,7 +31,7 @@ HEALTH_INTERVAL = timedelta(hours=6)
 OFFLINE_ALERT_AFTER = timedelta(hours=3)
 OFFLINE_GAP = timedelta(hours=2)  # the books run at most an hour apart, so a longer gap means it recovered
 CONNECTION_ERROR = re.compile(
-    r"URLError|TimeoutError|(handshake|read) operation timed out|"
+    r"URLError|TimeoutError: timed out|(handshake|read) operation timed out|"
     r"Connection(Reset|Aborted|Refused)?Error|RemoteDisconnected|HTTP Error 5\d\d")
 MIN_FREE_BYTES = 5_000_000_000
 ERROR_LOGS = {
