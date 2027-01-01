@@ -290,6 +290,23 @@ def test_evidence_counts_scored_days_not_decisions(crypto, forex, paths):
     assert coins.endswith("(too few to judge).")
 
 
+def test_evidence_warns_when_the_newest_stored_price_is_stale(crypto, forex):
+    seed_history(crypto, BTC)
+    seed_history(forex, "EUR-USD", now=datetime(2026, 12, 11, 21, 30, tzinfo=UTC))
+
+    fresh = opus_trader.build_evidence(crypto, forex, NOW).split("\nBTC-USD\n")[1].split("\n\n")[0]
+    assert "Stale" not in fresh
+
+    stale = opus_trader.build_evidence(crypto, forex, NOW.replace(minute=0) + 9 * HOUR).split("\nBTC-USD\n")[1].split("\n\n")[0]
+    assert stale.splitlines()[:2] == [
+        "Price 100 at 10 Dec 00:00 UTC.",
+        "Stale: the newest stored price is 9 market hours old. Look up the current price.",
+    ]
+
+    sunday = opus_trader.build_evidence(crypto, forex, datetime(2026, 12, 13, 12, tzinfo=UTC)).split("\nEUR-USD\n")[1].split("\n\n")[0]
+    assert "Price 100 at 11 Dec 21:00 UTC." in sunday and "Stale" not in sunday
+
+
 # Answers
 
 def test_a_good_answer_is_read_and_its_text_cleaned():

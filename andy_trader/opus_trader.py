@@ -244,6 +244,9 @@ def _price_lines(connection, instrument, now):
     if len(days) < HISTORY_DAYS or not hours:
         return ["Not enough stored prices to judge."]
     hour, price = list(hours.items())[-1]
+    age = market_calendar.trading_age_minutes(instruments.get_instrument(instrument).calendar_id, hour, now)
+    stale = ([f"Stale: the newest stored price is {age / 60:.0f} market hours old. Look up the current price."]
+             if age > MAX_PRICE_GAP_MINUTES else [])
     closes = list(days.values())[-HISTORY_DAYS:]
     last_days = list(days.items())[-10:]
     recent = ", ".join(f"{end:%d %b} {close:.6g}" for end, close in last_days)
@@ -252,6 +255,7 @@ def _price_lines(connection, instrument, now):
                       for days_back in (20, 60))
     return [
         f"Price {price:.6g} at {hour:%d %b %H:%M} UTC.",
+        *stale,
         f"Daily closes, each at {last_days[-1][0]:%H:%M} UTC on that date: {recent}.",
         f"Change: {changes}. Normal daily move {daily_volatility(closes):.2%}.",
         f"From the 60-day high {price / max(closes) - 1:+.2%}, from the 60-day low {price / min(closes) - 1:+.2%}. "
