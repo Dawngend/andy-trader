@@ -1321,18 +1321,22 @@ def settle_due_paper_trades(
         payout = row["target_notional"]
         pnl = payout - row["total_debit"]
         moment = now_iso or datetime.now(UTC).isoformat()
-        connection.execute(
+        # Another pass may have settled this trade while we waited on the web
+        # request; only the pass whose update changes the row credits the cash.
+        # Commit per trade so no write lock is held during the next request.
+        cursor = connection.execute(
             "UPDATE complete_set_paper_trades "
             "SET settled_at = ?, outcome = ?, payout = ?, pnl = ? "
             "WHERE id = ? AND settled_at IS NULL",
             (moment, outcome, payout, pnl, row["id"]),
         )
-        connection.execute(
-            "UPDATE complete_set_paper_account SET cash = cash + ?, updated_at = ? WHERE id = 1",
-            (payout, moment),
-        )
-        settled += 1
-    connection.commit()
+        if cursor.rowcount == 1:
+            connection.execute(
+                "UPDATE complete_set_paper_account SET cash = cash + ?, updated_at = ? WHERE id = 1",
+                (payout, moment),
+            )
+            settled += 1
+        connection.commit()
     return {"due": len(pending), "settled": settled, "unresolved": unresolved}
 
 

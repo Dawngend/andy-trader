@@ -1,6 +1,7 @@
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+import sqlite3
 from urllib.error import HTTPError
 
 import pytest
@@ -1184,6 +1185,53 @@ def test_settlement_is_idempotent_a_second_pass_does_not_pay_twice(tmp_path: Pat
 
     assert second_result == {"due": 0, "settled": 0, "unresolved": 0}
     assert second_cash == pytest.approx(first_cash)
+
+
+def test_overlapping_settlement_passes_credit_a_payout_only_once(tmp_path: Path) -> None:
+    database = tmp_path / "paper.db"
+    observation = _observation("btc-updown-5m-8", up_price=0.50, down_price=0.44)
+
+    def resolved(_url: str, _timeout: float) -> object:
+        return _event(closed=True, prices=["1", "0"])
+
+    with connect(database) as first, connect(database) as second:
+        get_or_create_paper_account(first, starting_cash=100.0)
+        opened = open_paper_trade(first, observation, _confirmation(observation))
+        second_results = []
+
+        def second_pass_settles_during_request(url: str, timeout: float) -> object:
+            second_results.append(settle_due_paper_trades(second, http=resolved))
+            return resolved(url, timeout)
+
+        first_result = settle_due_paper_trades(first, http=second_pass_settles_during_request)
+        summary = paper_account_summary(first)
+
+    assert summary["cash"] == pytest.approx(100.0 - opened.total_debit + 10.0)
+    assert second_results == [{"due": 1, "settled": 1, "unresolved": 0}]
+    assert first_result == {"due": 1, "settled": 0, "unresolved": 0}
+
+
+def test_settlement_holds_no_write_lock_during_outcome_requests(tmp_path: Path) -> None:
+    database = tmp_path / "paper.db"
+
+    def other_writer_can_start(url: str, timeout: float) -> object:
+        other = sqlite3.connect(database, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+        finally:
+            other.close()
+        return _event(closed=True, prices=["1", "0"])
+
+    with connect(database) as connection:
+        get_or_create_paper_account(connection, starting_cash=100.0)
+        for round_id in ("btc-updown-5m-9", "btc-updown-5m-10"):
+            observation = _observation(round_id, up_price=0.50, down_price=0.44)
+            open_paper_trade(connection, observation, _confirmation(observation))
+
+        result = settle_due_paper_trades(connection, http=other_writer_can_start)
+
+    assert result == {"due": 2, "settled": 2, "unresolved": 0}
 
 
 def test_get_or_create_paper_account_rejects_a_non_positive_starting_balance(
