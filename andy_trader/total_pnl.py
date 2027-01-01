@@ -580,10 +580,8 @@ def collect_total(groups: list[GroupResult]) -> GroupResult:
     ]
     total_start = sum(g.starting_cash for g in covered) if covered else None
 
-    val_groups = [g for g in individual_groups if g.value is not None]
-    total_val = sum(g.value for g in val_groups) if val_groups else None
-
     total_pnl = sum(g.pnl for g in individual_groups)
+    total_val = total_start + total_pnl if total_start is not None else None
     total_open_cost = sum(g.open_cost for g in individual_groups)
 
     settled_counts = [

@@ -244,11 +244,11 @@ def test_group_sums_and_total_row(tmp_path):
     # Verify TOTAL row:
     # Groups with starting cash: probe (2000), trend40 (500), complete_set (200) -> 2700.0
     # Total pnl across ALL groups: 100 (probe) - 50 (trend40) + 10 (cs) + 15 (bb) - 5 (cb) + 0 (pt) = 70.0
-    # Total value across groups with value: 2100 + 450 + 210 = 2760.0
+    # Total value: starting cash + total pnl = 2700.0 + 70.0 = 2770.0
     # Total open cost: 30 (cs) + 10 (bb) = 40.0
     total = by_name["TOTAL"]
     assert total.starting_cash == 2700.0
-    assert total.value == 2760.0
+    assert total.value == 2770.0
     assert total.pnl == 70.0
     assert total.open_cost == 40.0
     assert total.settled_count == 3
@@ -963,3 +963,39 @@ def test_zero_point_without_open_copy_value_says_so_once(tmp_path):
 
     assert report.count("counted open copy positions at cost") == 1
     assert "Result since zero point: +$56.00 (+2.00%)" in report
+
+
+def test_total_value_matches_starting_cash_plus_total_pnl():
+    groups = [
+        GroupResult(
+            name="trend40",
+            starting_cash=10000.00,
+            value=10500.00,
+            pnl=500.00,
+            open_cost=0.0,
+        ),
+        GroupResult(
+            name="copy_book",
+            starting_cash=None,
+            value=811.80,
+            pnl=-235.43,
+            open_cost=1047.23,
+        ),
+        GroupResult(
+            name="bond_book",
+            starting_cash=None,
+            value=None,
+            pnl=-125.88,
+            open_cost=0.0,
+        ),
+    ]
+
+    total = collect_total(groups)
+
+    assert total.starting_cash == pytest.approx(10000.00)
+    assert total.pnl == pytest.approx(138.69)
+    assert total.value == pytest.approx(10138.69)
+
+    no_starting_cash = collect_total(groups[1:])
+    assert no_starting_cash.starting_cash is None
+    assert no_starting_cash.value is None
