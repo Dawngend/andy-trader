@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from andy_trader import fx_orders, mt5_collector, mt5_demo_sender
+from andy_trader import fx_book, fx_orders, mt5_collector, mt5_demo_sender
 from andy_trader.store import Candle, connect, record_observations
 
 
@@ -230,6 +230,7 @@ def db(tmp_path):
 def add_intent(
     connection,
     *,
+    source: str = "fx_book",
     book_id: str = "flat_x10",
     slot: str = f"{LABEL}|EUR-USD",
     action: str = "open",
@@ -251,10 +252,10 @@ def add_intent(
             INSERT INTO fx_order_intents (
                 source, book_id, slot, action, instrument, label, side, lots,
                 leverage, stop_price, target_price, reference_price, created_at, expires_at
-            ) VALUES ('fx_book', ?, ?, ?, ?, ?, ?, ?, 10.0, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 10.0, ?, ?, ?, ?, ?)
             """,
             (
-                book_id, slot, action, instrument, LABEL, side, lots,
+                source, book_id, slot, action, instrument, LABEL, side, lots,
                 stop_price, target_price, reference_price,
                 created_at.isoformat(), exp.isoformat(),
             ),
@@ -1198,3 +1199,134 @@ def test_drift_from_the_reference_refuses_a_new_trade_but_not_a_close(db, tmp_pa
     assert note.startswith("price drift 20.50 bps exceeds max_price_drift_bps 10")
     slippage, = db.execute("SELECT slippage_bps FROM fx_demo_fills WHERE intent_id = ?", (near["id"],)).fetchone()
     assert slippage == pytest.approx((1.10005 - 1.0999) / 1.0999 * 10_000)
+
+
+def _insert_book_position(
+    connection,
+    *,
+    book_id: str = "flat_x10",
+    slot: str = f"{LABEL}|EUR-USD",
+    entry_time: datetime = NOW,
+    lots: float = 0.10,
+    closed: int = 0,
+) -> int:
+    stamp = entry_time.isoformat()
+    with connection:
+        cur = connection.execute(
+            """
+            INSERT INTO fx_book_positions (
+                book_id, slot, instrument, label, side, lots, entry_price, entry_time,
+                leverage, margin, stop_price, target_price, contract_size, pip_size,
+                base_to_account_rate_at_entry, accrued_swap, swap_charged_through, closed
+            ) VALUES (?, ?, 'EUR-USD', ?, 'long', ?, 1.10000, ?, 10.0, 1100.0, 1.0900, 1.1200,
+                      100000.0, 0.0001, 1.1, 0.0, ?, ?)
+            """,
+            (book_id, slot, LABEL, lots, stamp, stamp, closed),
+        )
+    return int(cur.lastrowid)
+
+
+def _close_book_position(
+    connection,
+    position_id: int,
+    *,
+    book_id: str = "flat_x10",
+    slot: str = f"{LABEL}|EUR-USD",
+    entry_time: datetime = NOW,
+    exit_time: datetime,
+    lots: float = 0.10,
+) -> None:
+    with connection:
+        connection.execute("UPDATE fx_book_positions SET closed = 1 WHERE id = ?", (position_id,))
+        connection.execute(
+            """
+            INSERT INTO fx_book_trades (
+                book_id, slot, instrument, label, side, lots, entry_price, entry_time,
+                exit_price, exit_time, exit_reason, gross_pnl, swap, net_pnl,
+                assumed_half_spread_bps
+            ) VALUES (?, ?, 'EUR-USD', ?, 'long', ?, 1.10000, ?, 1.10050, ?, 'signal', 5.0, 0.0, 5.0, 1.0)
+            """,
+            (book_id, slot, LABEL, lots, entry_time.isoformat(), exit_time.isoformat()),
+        )
+
+
+def test_closed_book_position_blocks_old_opening_but_allows_reused_slot(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    fx_book.init_tables(db)
+    slot = f"{LABEL}|EUR-USD"
+    opened_at = NOW  # 14:00 UTC
+    closed_at = NOW + timedelta(minutes=5)  # 14:05 UTC
+    check_at = NOW + timedelta(minutes=6)  # 14:06 UTC
+    reopened_at = NOW + timedelta(minutes=10)  # 14:10 UTC
+
+    old_pos_id = _insert_book_position(db, slot=slot, entry_time=opened_at, lots=0.10, closed=0)
+    old_open = add_intent(
+        db,
+        slot=slot,
+        action="open",
+        instrument="EUR-USD",
+        lots=0.10,
+        created_at=opened_at,
+        expires_at=opened_at + timedelta(hours=1),  # 15:00 UTC
+    )
+    _close_book_position(db, old_pos_id, slot=slot, entry_time=opened_at, exit_time=closed_at, lots=0.10)
+
+    fake = FakeMT5()
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+
+    counts = mt5_demo_sender.run_once(db, cfg, check_at, 0)
+    assert counts == {"filled": 0, "failed": 0, "rejected_at_send": 0, "blocked": 0}
+    assert mt5_demo_sender.send_one(db, fake, old_open, cfg, check_at) is None
+    assert fake.sent_requests == []
+    assert db.execute("SELECT COUNT(*) FROM fx_demo_fills WHERE action = 'open'").fetchone()[0] == 0
+    assert db.execute("SELECT 1 FROM fx_demo_orders WHERE intent_id = ?", (old_open["id"],)).fetchone() is None
+
+    _insert_book_position(db, slot=slot, entry_time=reopened_at, lots=0.10, closed=0)
+    new_open = add_intent(
+        db,
+        slot=slot,
+        action="open",
+        instrument="EUR-USD",
+        lots=0.10,
+        created_at=reopened_at,
+        expires_at=reopened_at + timedelta(hours=1),
+    )
+
+    reopen_counts = mt5_demo_sender.run_once(db, cfg, reopened_at + timedelta(minutes=1), 0)
+    assert reopen_counts == {"filled": 1, "failed": 0, "rejected_at_send": 0, "blocked": 0}
+    assert [req["comment"] for req in fake.sent_requests] == [f"fxi{new_open['id']}"]
+    open_fills = [row[0] for row in db.execute("SELECT intent_id FROM fx_demo_fills WHERE action = 'open'").fetchall()]
+    assert open_fills == [new_open["id"]]
+    assert db.execute("SELECT 1 FROM fx_demo_orders WHERE intent_id = ?", (old_open["id"],)).fetchone() is None
+
+    repeat_counts = mt5_demo_sender.run_once(db, cfg, reopened_at + timedelta(minutes=2), 0)
+    assert repeat_counts == {"filled": 0, "failed": 0, "rejected_at_send": 0, "blocked": 0}
+    assert len(fake.sent_requests) == 1
+
+
+def test_closed_book_check_only_rejects_matching_book_opening(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path)
+    fx_book.init_tables(db)
+    slot = f"{LABEL}|EUR-USD"
+
+    _insert_book_position(db, book_id="flat_x10", slot=slot, entry_time=NOW, closed=1)
+    stale_open = add_intent(db, book_id="flat_x10", slot=slot, created_at=NOW, expires_at=NOW + timedelta(hours=1))
+    other_book_open = add_intent(
+        db, book_id="shared_x20", slot=slot, created_at=NOW, expires_at=NOW + timedelta(hours=1),
+    )
+    learner_open = add_intent(
+        db, source="fx_learner", book_id="flat_x10", slot=slot, created_at=NOW, expires_at=NOW + timedelta(hours=1),
+    )
+
+    fake = FakeMT5()
+    close_intent = add_held_position(db, fake, cfg, slot=slot)
+    monkeypatch.setattr(mt5_collector, "_mt5", lambda: fake)
+
+    counts = mt5_demo_sender.run_once(db, cfg, NOW + timedelta(minutes=1), 0)
+    assert counts == {"filled": 3, "failed": 0, "rejected_at_send": 0, "blocked": 0}
+    assert [req["comment"] for req in fake.sent_requests] == [
+        f"fxi{close_intent['id']}",
+        f"fxi{other_book_open['id']}",
+        f"fxi{learner_open['id']}",
+    ]
+    assert db.execute("SELECT 1 FROM fx_demo_orders WHERE intent_id = ?", (stale_open["id"],)).fetchone() is None

@@ -487,6 +487,47 @@ def build_request(
     }
 
 
+def _same_utc(recorded: object, target_raw: str, target_dt: datetime | None) -> bool:
+    if recorded == target_raw:
+        return True
+    if target_dt is None or not isinstance(recorded, str):
+        return False
+    try:
+        return _as_utc(recorded) == target_dt
+    except (TypeError, ValueError):
+        return False
+
+
+def _book_position_closed(connection: sqlite3.Connection, intent: Mapping) -> bool:
+    if intent.get("source") != "fx_book" or intent.get("action") != "open":
+        return False
+    book_id, slot, created_at = intent.get("book_id"), intent.get("slot"), intent.get("created_at")
+    if not (book_id and slot and created_at):
+        return False
+    try:
+        created_dt = _as_utc(created_at)
+    except (TypeError, ValueError):
+        created_dt = None
+
+    if _table_exists(connection, "fx_book_positions"):
+        rows = connection.execute(
+            "SELECT entry_time FROM fx_book_positions WHERE book_id = ? AND slot = ? AND closed = 1",
+            (book_id, slot),
+        ).fetchall()
+        if any(_same_utc(row[0], created_at, created_dt) for row in rows):
+            return True
+
+    if _table_exists(connection, "fx_book_trades"):
+        rows = connection.execute(
+            "SELECT entry_time FROM fx_book_trades WHERE book_id = ? AND slot = ?",
+            (book_id, slot),
+        ).fetchall()
+        if any(_same_utc(row[0], created_at, created_dt) for row in rows):
+            return True
+
+    return False
+
+
 def _intent_is_authorized(connection: sqlite3.Connection, intent: Mapping, now_dt: datetime) -> bool:
     intent_id = int(intent["id"])
     if connection.execute("SELECT 1 FROM fx_demo_orders WHERE intent_id = ?", (intent_id,)).fetchone() is not None:
@@ -502,9 +543,11 @@ def _intent_is_authorized(connection: sqlite3.Connection, intent: Mapping, now_d
     if not expires_raw:
         return False
     try:
-        return now_dt <= _as_utc(expires_raw)
+        if now_dt > _as_utc(expires_raw):
+            return False
     except (TypeError, ValueError):
         return False
+    return not _book_position_closed(connection, intent)
 
 
 def _check_kill_switch_and_loss_cap(
@@ -838,15 +881,8 @@ def _qualifying_intents(connection: sqlite3.Connection, now_dt: datetime) -> lis
     intents = []
     for row in cursor.fetchall():
         intent = dict(zip(columns, row))
-        expires_raw = intent.get("expires_at")
-        if not expires_raw:
-            continue
-        try:
-            if now_dt > _as_utc(expires_raw):
-                continue
-        except (TypeError, ValueError):
-            continue
-        intents.append(intent)
+        if _intent_is_authorized(connection, intent, now_dt):
+            intents.append(intent)
     intents.sort(key=lambda item: (0 if item["action"] == "close" else 1, _as_utc(item["created_at"]), int(item["id"])))
     return intents
 
