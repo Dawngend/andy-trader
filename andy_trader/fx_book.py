@@ -19,6 +19,7 @@ from andy_trader.store import connect, default_database_path
 
 _VALID_IMPACTS = ("low", "medium", "high")
 _MAX_STALE_DAYS = 5
+_MT5_DEMO_VENUE = "mt5_demo"
 _SPREAD_NOTE = (
     "Fills use an assumed half-spread built around daily mid prices "
     "because ECB daily closes have no bid or ask."
@@ -674,6 +675,12 @@ def _run_exits(connection, book_id: str, as_of: str, account: MarginAccount, met
     return exited_slots
 
 
+def _demo_market_closed(config: Mapping, instrument: str, now: datetime) -> bool:
+    if config.get("venue") != _MT5_DEMO_VENUE:
+        return False
+    return not market_calendar.is_open(get_instrument(instrument).calendar_id, _utc(now))
+
+
 def _process_slot(connection, book: Mapping, account: MarginAccount, meta: dict, config: Mapping,
                   now: datetime, as_of: str, slot: str, label: str, instrument: str,
                   quotes: Mapping, mark_quotes: Mapping, market: Mapping, skipped: Mapping,
@@ -692,6 +699,11 @@ def _process_slot(connection, book: Mapping, account: MarginAccount, meta: dict,
     if open_pos is not None:
         if desired == open_pos.side:
             _log(connection, book_id, as_of, slot, "hold", f"already {open_pos.side}", counts)
+            return
+        # Keep the demo position open until trading resumes; a close intent created while closed
+        # would be rejected by fx_orders and never reconsidered on reopen.
+        if _demo_market_closed(config, instrument, now):
+            _log(connection, book_id, as_of, slot, "hold", "market calendar closed", counts)
             return
         bid, ask, q2a = quotes[instrument]
         account.close_position(open_pos.id, bid, ask, now, q2a, reason="manual")

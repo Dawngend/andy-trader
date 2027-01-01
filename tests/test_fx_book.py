@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from andy_trader import fx_book, fx_calendar, fx_forward, registry
+from andy_trader import fx_book, fx_calendar, fx_forward, fx_orders, registry
 from andy_trader.fx_sizing import lots_for_flat_margin, lots_for_risk, spec_from_registry
 from andy_trader.store import Candle, connect, record_observations
 
@@ -74,8 +74,8 @@ def db(tmp_path):
         yield connection
 
 
-def record_close(connection, instrument: str, day: date, close: float) -> None:
-    candle = Candle(instrument, "ecb", "1d", f"{day.isoformat()}T00:00:00+00:00",
+def record_close(connection, instrument: str, day: date, close: float, venue: str = "ecb") -> None:
+    candle = Candle(instrument, venue, "1d", f"{day.isoformat()}T00:00:00+00:00",
                     None, None, None, close, None)
     record_observations(connection, [candle], observed_at=at_utc(day).isoformat())
 
@@ -707,3 +707,175 @@ def test_open_position_outside_eligible_logs_hold(db):
     ]
     assert ("", "blocked", "no eligible label") in day2_logs
     assert (f"{LABEL}|EUR-USD", "hold", "label not eligible") in day2_logs
+
+
+def make_demo_config(tmp_path, **overrides) -> dict:
+    config = make_config(
+        venue="mt5_demo",
+        assumed_half_spread_bps={"EUR-USD": 0.0},
+        swap_bps_per_day={"EUR-USD": {"long": 0.0, "short": 0.0}},
+        books=[{"id": "flat_x10", "mode": "flat", "leverage": 10, "margin_budget_per_slot": 1000}],
+        kill_switch_path=str(tmp_path / "kill.switch"),
+        max_lots_per_order=1.0,
+        max_leverage=30.0,
+        max_orders_per_hour=5,
+        max_price_drift_bps=10.0,
+        expiry_seconds=300,
+        gate={
+            "round_trip_cost_bps": 2.0,
+            "min_effective_days": 20,
+            "recent_days": 5,
+            "null_labels": ["seeded_random(seed=0)"],
+        },
+    )
+    config.update(overrides)
+    return config
+
+
+@pytest.mark.parametrize(
+    "open_at,closed_at,reopen_at",
+    [
+        (
+            datetime(2026, 12, 18, 18, 0, tzinfo=UTC),
+            datetime(2026, 12, 18, 22, 10, tzinfo=UTC),
+            datetime(2026, 12, 20, 22, 10, tzinfo=UTC),
+        ),
+        (
+            datetime(2026, 12, 24, 18, 0, tzinfo=UTC),
+            datetime(2026, 12, 24, 22, 10, tzinfo=UTC),
+            datetime(2026, 12, 27, 22, 10, tzinfo=UTC),
+        ),
+    ],
+    ids=["weekend", "christmas"],
+)
+def test_mt5_demo_defers_signal_exit_until_market_reopens(
+    db, tmp_path, monkeypatch, open_at, closed_at, reopen_at,
+):
+    monkeypatch.setenv("FX_PRICE_VENUE", "mt5_demo")
+    cfg = make_demo_config(tmp_path)
+    record_close(db, "EUR-USD", open_at.date(), 1.0, venue="mt5_demo")
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), 1, 1.0)
+
+    fx_book.run_cycle(db, cfg, open_at, [LABEL], instruments=["EUR-USD"])
+    assert [tuple(r) for r in db.execute(
+        "SELECT side, lots FROM fx_book_positions WHERE closed = 0"
+    )] == [("long", pytest.approx(0.10))]
+
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), 0, 1.0)
+    fx_book.run_cycle(db, cfg, closed_at, [LABEL], instruments=["EUR-USD"])
+
+    assert db.execute("SELECT COUNT(*) FROM fx_book_positions WHERE closed = 0").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM fx_book_trades").fetchone()[0] == 0
+    closed_log = db.execute(
+        "SELECT action, reason FROM fx_book_log WHERE as_of = ? AND slot = ?",
+        (closed_at.isoformat(), f"{LABEL}|EUR-USD"),
+    ).fetchone()
+    assert tuple(closed_log) == ("hold", "market calendar closed")
+
+    fx_book.run_cycle(db, cfg, reopen_at, [LABEL], instruments=["EUR-USD"])
+    assert db.execute("SELECT COUNT(*) FROM fx_book_positions WHERE closed = 0").fetchone()[0] == 0
+    trades = db.execute(
+        "SELECT side, lots, exit_time, exit_reason FROM fx_book_trades"
+    ).fetchall()
+    assert [tuple(r) for r in trades] == [
+        ("long", pytest.approx(0.10), reopen_at.isoformat(), "manual"),
+    ]
+
+    assert fx_orders.create_intents(db, "flat_x10", reopen_at, expiry_seconds=cfg["expiry_seconds"]) == 1
+    intents = db.execute(
+        "SELECT action, instrument, side, lots, created_at FROM fx_order_intents"
+    ).fetchall()
+    assert [tuple(r) for r in intents] == [
+        ("close", "EUR-USD", "long", pytest.approx(0.10), reopen_at.isoformat()),
+    ]
+    assert fx_orders.run_dry_run(db, cfg, reopen_at) == {"would_send": 1, "rejected": 0}
+
+    later = reopen_at + timedelta(hours=1)
+    fx_book.run_cycle(db, cfg, later, [LABEL], instruments=["EUR-USD"])
+    assert fx_orders.create_intents(db, "flat_x10", later, expiry_seconds=cfg["expiry_seconds"]) == 0
+    assert fx_orders.run_dry_run(db, cfg, later) == {"would_send": 0, "rejected": 0}
+    assert db.execute("SELECT COUNT(*) FROM fx_book_trades").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM fx_order_intents").fetchone()[0] == 1
+    assert db.execute("SELECT COUNT(*) FROM fx_order_decisions").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("reopen_signal", [1, -1], ids=["reverted_to_long", "stays_short"])
+def test_mt5_demo_defers_reversal_while_closed_and_reevaluates_on_reopen(
+    db, tmp_path, monkeypatch, reopen_signal,
+):
+    monkeypatch.setenv("FX_PRICE_VENUE", "mt5_demo")
+    cfg = make_demo_config(tmp_path)
+    open_at = datetime(2026, 12, 18, 18, 0, tzinfo=UTC)
+    closed_at = datetime(2026, 12, 18, 22, 10, tzinfo=UTC)
+    reopen_at = datetime(2026, 12, 20, 22, 10, tzinfo=UTC)
+
+    record_close(db, "EUR-USD", open_at.date(), 1.0, venue="mt5_demo")
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), 1, 1.0)
+    fx_book.run_cycle(db, cfg, open_at, [LABEL], instruments=["EUR-USD"])
+
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), -1, 1.0)
+    fx_book.run_cycle(db, cfg, closed_at, [LABEL], instruments=["EUR-USD"])
+    assert [tuple(r) for r in db.execute(
+        "SELECT side, lots FROM fx_book_positions WHERE closed = 0"
+    )] == [("long", pytest.approx(0.10))]
+    assert db.execute("SELECT COUNT(*) FROM fx_book_trades").fetchone()[0] == 0
+
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), reopen_signal, 1.0)
+    fx_book.run_cycle(db, cfg, reopen_at, [LABEL], instruments=["EUR-USD"])
+    if reopen_signal == 1:
+        assert [tuple(r) for r in db.execute(
+            "SELECT side, lots FROM fx_book_positions WHERE closed = 0"
+        )] == [("long", pytest.approx(0.10))]
+        assert db.execute("SELECT COUNT(*) FROM fx_book_trades").fetchone()[0] == 0
+    else:
+        assert [tuple(r) for r in db.execute(
+            "SELECT side, lots FROM fx_book_positions WHERE closed = 0"
+        )] == [("short", pytest.approx(0.10))]
+        assert db.execute("SELECT COUNT(*) FROM fx_book_trades").fetchone()[0] == 1
+
+
+def test_non_demo_book_and_demo_protective_exits_unchanged_while_market_closed(
+    db, tmp_path, monkeypatch,
+):
+    open_at = datetime(2026, 12, 18, 18, 0, tzinfo=UTC)
+    closed_at = datetime(2026, 12, 18, 22, 10, tzinfo=UTC)
+
+    # Non-demo book still closes immediately on flat signal when market is closed.
+    non_demo_cfg = make_config(
+        assumed_half_spread_bps={"EUR-USD": 0.0},
+        swap_bps_per_day={"EUR-USD": {"long": 0.0, "short": 0.0}},
+    )
+    record_close(db, "EUR-USD", open_at.date(), 1.0)
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), 1, 1.0)
+    fx_book.run_cycle(db, non_demo_cfg, open_at, [LABEL], instruments=["EUR-USD"])
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), 0, 1.0)
+    fx_book.run_cycle(db, non_demo_cfg, closed_at, [LABEL], instruments=["EUR-USD"])
+    assert db.execute(
+        "SELECT COUNT(*) FROM fx_book_positions WHERE book_id = 'flat_x10' AND closed = 0"
+    ).fetchone()[0] == 0
+    assert db.execute(
+        "SELECT COUNT(*) FROM fx_book_trades WHERE book_id = 'flat_x10'"
+    ).fetchone()[0] == 1
+
+    # MT5 demo stop and stop-out exits still run even when market is closed.
+    monkeypatch.setenv("FX_PRICE_VENUE", "mt5_demo")
+    demo_cfg = make_demo_config(
+        tmp_path,
+        starting_equity=1000.0,
+        books=[
+            {"id": "demo_stop", "mode": "shared", "leverage": 50,
+             "risk_fraction": 0.05, "stop_vol_multiple": 1.0, "target_vol_multiple": 2.0},
+            {"id": "demo_x100", "mode": "flat", "leverage": 100, "margin_budget_per_slot": 1000},
+        ],
+    )
+    record_close(db, "EUR-USD", open_at.date(), 1.0, venue="mt5_demo")
+    insert_signal(db, "EUR-USD", LABEL, open_at.date(), 1, 1.0)
+    insert_vol_forecast(db, "EUR-USD", open_at.date(), 0.0001, 1.0)
+    fx_book.run_cycle(db, demo_cfg, open_at, [LABEL], instruments=["EUR-USD"])
+
+    record_close(db, "EUR-USD", date(2026, 12, 19), 0.985, venue="mt5_demo")
+    fx_book.run_cycle(db, demo_cfg, closed_at, [LABEL], instruments=["EUR-USD"])
+    reasons = dict(db.execute(
+        "SELECT book_id, exit_reason FROM fx_book_trades WHERE book_id IN ('demo_stop', 'demo_x100')"
+    ).fetchall())
+    assert reasons == {"demo_stop": "stop", "demo_x100": "stop_out"}
