@@ -894,6 +894,22 @@ def test_the_chance_test_flips_whole_days_and_pays_the_same_costs():
     assert 400 < results.count(18.0) < 600
 
 
+def test_the_brier_chance_test_mirrors_whole_days_around_half():
+    two_days = opus_trader.flipped_briers([("2026-12-10", 0.8, True), ("2026-12-11", 0.8, True)])
+    assert len(two_days) == 1000
+    rounded = [round(value, 6) for value in two_days]
+    assert set(rounded) == {0.04, 0.34, 0.64}
+    assert 150 <= rounded.count(0.04) <= 350
+
+    same_day = opus_trader.flipped_briers([("2026-12-10", 0.8, True), ("2026-12-10", 0.8, True)])
+    assert {round(value, 6) for value in same_day} == {0.04, 0.64}
+
+
+def test_the_brier_chance_test_gives_no_credit_for_always_fifty_percent():
+    line = opus_trader._score_line("Coins", [("2026-12-10", 0.5, True), ("2026-12-11", 0.5, False)])
+    assert "100% of 1,000 copies with each day's answers mirrored by chance did at least as well." in line
+
+
 def test_report_scores_the_probabilities_and_says_too_early_under_60_days(crypto, forex, paths):
     first = NOW - 70 * DAY
     for day in range(70):
@@ -910,6 +926,7 @@ def test_report_scores_the_probabilities_and_says_too_early_under_60_days(crypto
     # 49 of the 65 went up: Brier (49 x 0.2^2 + 16 x 0.8^2) / 65, base rate 49/65 x 16/65.
     assert ("Coins: 65 scored, 75.4% of 65 calls right. Brier 0.1877, always 50% 0.2500, "
             "base rate (75% up) 0.1856.") in late
+    assert "0% of 1,000 copies with each day's answers mirrored by chance did at least as well." in late
     evidence = opus_trader.build_evidence(crypto, forex, NOW)
     record = evidence.split("Coins record:")[1].splitlines()[0]
     assert "65 scored decisions: 80.0% average chance up vs 75.4% went up" in record

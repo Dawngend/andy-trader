@@ -669,14 +669,30 @@ def _probability_scores(scored):
             fmean((probability - up) ** 2 for _, probability, up in scored))
 
 
+def flipped_briers(scored):
+    """The Brier score when a coin flip per day decides if that day's probabilities are mirrored around 50%."""
+    if not scored:
+        return []
+    by_day = defaultdict(lambda: [0.0, 0.0])
+    for day, probability, up in scored:
+        by_day[day][0] += (probability - up) ** 2
+        by_day[day][1] += (1 - probability - up) ** 2
+    days = list(by_day.values())
+    chance = random.Random(0)
+    return sorted(fsum(chance.choice(pair) for pair in days) / len(scored) for _ in range(FLIPS))
+
+
 def _score_line(name, scored):
     if not scored:
         return f"{name}: nothing scored yet."
     _, base, brier = _probability_scores(scored)
     calls = [(probability > 0.5) == up for _, probability, up in scored if probability != 0.5]
     hits = f"{fmean(calls):.1%} of {len(calls)} calls right" if calls else "no call away from 50%"
+    copies = flipped_briers(scored)
+    share = fmean(value <= brier for value in copies)
     return (f"{name}: {len(scored)} scored, {hits}. Brier {brier:.4f}, always 50% {0.25:.4f}, "
-            f"base rate ({base:.0%} up) {base * (1 - base):.4f}. Lower is better.")
+            f"base rate ({base:.0%} up) {base * (1 - base):.4f}. Lower is better. "
+            f"{share:.0%} of {FLIPS:,} copies with each day's answers mirrored by chance did at least as well.")
 
 
 def _funding_rows(connection):
