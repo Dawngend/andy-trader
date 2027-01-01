@@ -278,7 +278,7 @@ def test_trend_books_pay_live_funding_and_show_it_in_profit(db, side, rate):
 
     groups = {group.name: group for group in total_pnl.collect_crypto_portfolios(db)}
     for book, instrument, funding_time, stored_rate, quantity, price, amount in db.execute(
-        "SELECT * FROM paper_funding"
+        "SELECT book, instrument, funding_time, rate, quantity, price, amount FROM paper_funding"
     ):
         trade = opened.pop(book)
         signed_qty = trade.qty if side == "long" else -trade.qty

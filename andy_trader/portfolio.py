@@ -255,10 +255,16 @@ def initialize_portfolio(connection: sqlite3.Connection) -> None:
             slippage_cost REAL NOT NULL,
             cash_after REAL NOT NULL,
             executed_at TEXT NOT NULL,
-            reason TEXT NOT NULL
+            reason TEXT NOT NULL,
+            recorded_at TEXT
         )
         """
     )
+    if "recorded_at" not in {row[1] for row in connection.execute("PRAGMA table_info(paper_trades)")}:
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        if "recorded_at" not in {row[1] for row in connection.execute("PRAGMA table_info(paper_trades)")}:
+            connection.execute("ALTER TABLE paper_trades ADD COLUMN recorded_at TEXT")
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS paper_equity_curve (
@@ -462,6 +468,7 @@ def execute_paper_trade(
     size_fraction: float = 1.0,
     leverage: float | None = None,
     bracket: tuple[float, float] | None = None,
+    recorded_at: str | None = None,
 ) -> Trade | None:
     """Move the paper position to target_side if it is not already there.
 
@@ -477,6 +484,8 @@ def execute_paper_trade(
 
     `bracket` is the stop and target price of a new position. Without it the
     shared percentages are used.
+
+    `recorded_at` is set when a backdated execution is written later than `now_iso`.
     """
 
     if price <= 0 or not price == price:  # noqa: PLR0133 - nan-safe without importing math
@@ -659,12 +668,13 @@ def execute_paper_trade(
     connection.execute(
         """
         INSERT INTO paper_trades
-        (predictor, instrument, side, qty, price, fee_cost, slippage_cost, cash_after, executed_at, reason)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (predictor, instrument, side, qty, price, fee_cost, slippage_cost, cash_after, executed_at, reason, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             trade.predictor, trade.instrument, trade.side, trade.qty, trade.price,
             trade.fee_cost, trade.slippage_cost, trade.cash_after, trade.executed_at, trade.reason,
+            recorded_at,
         ),
     )
     connection.commit()

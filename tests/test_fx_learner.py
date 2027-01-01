@@ -144,10 +144,10 @@ def fill(db, intent, volume=0.08, price=1.06, ticket=81):
     db.commit()
 
 
-def deal(at, entry, volume, price, *, profit=0, swap=0, commission=0, fee=0, ticket=81):
+def deal(at, entry, volume, price, *, profit=0, swap=0, commission=0, fee=0, ticket=81, reason=None):
     return SimpleNamespace(position_id=ticket, time=int((at + OFFSET * HOUR).timestamp()),
                            entry=entry, volume=volume, price=price, profit=profit,
-                           swap=swap, commission=commission, fee=fee)
+                           swap=swap, commission=commission, fee=fee, reason=reason)
 
 
 def test_disabled_learner_needs_no_terminal(db, config, monkeypatch):
@@ -638,8 +638,9 @@ def test_broker_stop_pending_until_fully_closed_then_loss_changes_pick(db, confi
     opened = NOW + timedelta(minutes=2)
     closed = NOW + timedelta(minutes=35)
     entry = deal(opened, 0, 0.08, 1.06, commission=-1)
-    stop = deal(closed, 1, 0.05, 1.05, profit=-50, swap=-2, commission=-1, fee=-0.25)
-    final = deal(closed, 1, 0.03, 1.05, profit=-30, commission=-0.75)
+    stop = deal(closed, 1, 0.05, 1.05, profit=-50, swap=-2, commission=-1, fee=-0.25, reason=3)
+    final = deal(closed, 1, 0.03, 1.05, profit=-30, commission=-0.75, reason=4)
+    stop.time_msc, final.time_msc = stop.time * 1000, final.time * 1000 + 1
 
     run(db, config, NOW + HOUR)  # no history from broker yet
     assert not db.execute("SELECT 1 FROM fx_learner_trades").fetchall()
@@ -648,7 +649,7 @@ def test_broker_stop_pending_until_fully_closed_then_loss_changes_pick(db, confi
     run(db, config, NOW + 1.5 * HOUR)
     assert not db.execute("SELECT 1 FROM fx_learner_trades").fetchall()
     assert decision(db)["label"] == order["label"]
-    broker.history[81] = (entry, stop, final)
+    broker.history[81] = (entry, final, stop)
     # Keep the very same scoreable bars; only new evidence can change this pick.
     run(db, config, NOW + 2 * HOUR)
     result, = db.execute("SELECT * FROM fx_learner_trades").fetchall()
@@ -658,10 +659,28 @@ def test_broker_stop_pending_until_fully_closed_then_loss_changes_pick(db, confi
     assert datetime.fromisoformat(result["closed_at"]) == closed
     assert result["net_pnl"] == -85
     assert result["net_return"] == pytest.approx(-85 / (100_000 * 0.08 * 1.06))
+    assert (result["gross_pnl"], result["swap"], result["commission"]) == (-80, -2, -3)
+    assert result["exit_reason"] == "stop"
+    assert result["recorded_at"] == (NOW + 2 * HOUR).isoformat()
     picked = decision(db)
     assert picked["label"] != order["label"] and picked["target"] == 1
     run(db, config, NOW + 3 * HOUR)
     assert db.execute("SELECT count(*) FROM fx_learner_trades").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("code, reason", [
+    (0, "by hand"), (1, "by hand"), (2, "by hand"), (3, "own close"),
+    (4, "stop"), (5, "target"), (6, "other"), (None, "other"),
+])
+def test_trade_exit_reason_comes_from_the_closing_deal(db, config, broker, code, reason):
+    seed(db)
+    run(db, config)
+    order, = intents(db)
+    fill(db, order)
+    broker.history[81] = (deal(NOW, 0, 0.08, 1.06, reason=3),
+                          deal(NOW + HOUR, 1, 0.08, 1.06, reason=code))
+    run(db, config, NOW + 2 * HOUR)
+    assert db.execute("SELECT exit_reason FROM fx_learner_trades").fetchone()[0] == reason
 
 
 @pytest.mark.parametrize("duration", [0.5, 1.5])
@@ -816,6 +835,9 @@ def test_forced_closes_stay_in_the_report_but_not_in_learning(config):
         old.executemany("INSERT INTO fx_learner_trades VALUES (?, ?, 'strategy A', 'long', 0.1, ?, ?, 1, 0.001)",
                         [(i, EUR, (NOW - 2 * HOUR).isoformat(), (NOW - HOUR).isoformat()) for i in range(11, 21)])
         fx_learner.init_tables(old)
+        fx_learner.init_tables(old)
+        details = old.execute("SELECT gross_pnl, swap, commission, exit_reason, recorded_at FROM fx_learner_trades")
+        assert set(details) == {(None, None, None, None, None)}
         forced = [row[0] for row in old.execute("SELECT intent_id FROM fx_learner_trades WHERE counts = 0")]
         assert forced == list(range(12, 20))
         assert fx_learner._trade_evidence(old, EUR, NOW, config["learner"])["strategy A"][2] == 2

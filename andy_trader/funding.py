@@ -6,17 +6,21 @@ from andy_trader.signals import FUNDING_RATE, initialize_signals
 
 def initialize_funding(connection):
     initialize_signals(connection)
-    if _table_exists(connection, "paper_funding"):
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(paper_funding)")}
+    if "recorded_at" in columns:
         return
     with connection:
         if not connection.in_transaction:
             connection.execute("BEGIN IMMEDIATE")
-        if _table_exists(connection, "paper_funding"):
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(paper_funding)")}
+        if columns:
+            if "recorded_at" not in columns:
+                connection.execute("ALTER TABLE paper_funding ADD COLUMN recorded_at TEXT")
             return
         connection.execute("""
             CREATE TABLE paper_funding (
                 book TEXT NOT NULL, instrument TEXT NOT NULL, funding_time TEXT NOT NULL,
-                rate REAL NOT NULL, quantity REAL NOT NULL, price REAL NOT NULL, amount REAL NOT NULL,
+                rate REAL NOT NULL, quantity REAL NOT NULL, price REAL NOT NULL, amount REAL NOT NULL, recorded_at TEXT,
                 PRIMARY KEY (book, instrument, funding_time)
             )
         """)
@@ -71,9 +75,10 @@ def charge_funding(connection, book, coin, now):
         amount = -quantity * price * rate
         with connection:
             inserted = connection.execute("""
-                INSERT INTO paper_funding VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO paper_funding (book, instrument, funding_time, rate, quantity, price, amount, recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (book, instrument, funding_time) DO NOTHING
-            """, (book, coin, funding_time, rate, quantity, price, amount)).rowcount
+            """, (book, coin, funding_time, rate, quantity, price, amount, now)).rowcount
             if inserted:
                 connection.execute("""
                     UPDATE paper_portfolio_state SET cash = cash + ? WHERE predictor = ? AND instrument = ?

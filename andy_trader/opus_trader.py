@@ -15,6 +15,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import hashlib
+from heapq import nlargest
 from itertools import pairwise
 import json
 from math import fsum, log
@@ -101,6 +102,8 @@ What to keep in mind:
 - Costs matter and changing often is expensive. A coin costs about 0.15% to open and 0.15% to close, plus
   funding. A forex trade pays the spread and a holding cost each night. Keep a position unless something
   that matters has changed.
+- Compare your trade record with the new decision and lower your conviction where the record is bad.
+  Do not chase a loss or change a good rule because of one trade.
 - A trade closes by itself at a loss of 2 normal daily moves or a gain of 4, counted from its entry price and
   fixed when it opens. A coin then stays closed until your next decision.
 - The coins move almost as one, and most of the forex instruments are bets on the dollar. The same idea in
@@ -118,6 +121,15 @@ class Decision:
     target: str
     conviction: float
     traded_at: str | None
+
+
+@dataclass(frozen=True)
+class _ClosedTrade:
+    side: str
+    opened_at: str
+    closed_at: str
+    net_return: float
+    exit_reason: str | None
 
 
 def create_decisions_table(connection):
@@ -208,13 +220,21 @@ def price_after(connection, instrument, when, now):
 def build_evidence(crypto, forex, now):
     lines = [f"Evidence at {now:%A %d %B %Y %H:%M} UTC. All prices are from finished bars.", "",
              "HIGH-IMPACT EVENTS, NEXT 7 DAYS", *_event_lines(forex, now), "", "COINS"]
+    coin_trades = {}
+    cutoff = now.isoformat()
+    funding_rows = _funding_rows(crypto)
     for coin in COINS:
+        position, trades = _coin_trade_evidence(crypto, coin, cutoff, funding_rows)
+        coin_trades[coin] = trades
         lines += ["", coin, *_price_lines(crypto, coin, now), _funding_line(crypto, coin, now),
-                  _coin_position_line(crypto, coin), _record_line(crypto, coin, now)]
-    lines += ["", "FOREX AND GOLD"]
+                  position, _record_line(crypto, coin, now), _closed_trades_line(trades)]
+    lines += ["", _results_line("Coins", coin_trades, scored_decisions(crypto, COINS, now)), "", "FOREX AND GOLD"]
+    forex_trades = _forex_closed_trades(forex, now)
     for pair in PAIRS:
         lines += ["", pair, *_price_lines(forex, pair, now), _holding_cost_line(forex, pair, now),
-                  _forex_position_line(forex, pair, now), _record_line(forex, pair, now)]
+                  _forex_position_line(forex, pair, now), _record_line(forex, pair, now),
+                  _closed_trades_line(forex_trades.get(pair, ()))]
+    lines += ["", _results_line("Forex", forex_trades, scored_decisions(forex, PAIRS, now))]
     return "\n".join(lines)
 
 
@@ -282,15 +302,6 @@ def _holding_cost_line(connection, pair, now):
             f"{short:+.4%}. A minus means it receives.")
 
 
-def _coin_position_line(connection, coin):
-    trade = connection.execute("""
-        SELECT side, price, executed_at FROM paper_trades WHERE predictor = ? AND instrument = ? ORDER BY id DESC LIMIT 1
-    """, (BOOK, coin)).fetchone()
-    if trade is None or trade[0] == "flat":
-        return "Position now: flat."
-    return f"Position now: {trade[0]} from {trade[1]:.6g} since {trade[2][:10]}."
-
-
 def _forex_position_line(connection, pair, now):
     # Every run saves the account, but only open positions, so the newest run says what is open.
     rows = connection.execute("""
@@ -314,6 +325,85 @@ def _record_line(connection, instrument, now):
         since = f"{price / start - 1:+.2%}" if price and start else "unknown"
         past.append(f"{decided_at[:10]} {target}, conviction {conviction:.2f}, chance up {probability:.2f}, price since {since}")
     return "Your last decisions: " + ("; ".join(past) or "none yet") + "."
+
+
+def _forex_closed_trades(connection, now):
+    trades = defaultdict(list)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(fx_learner_trades)")}
+    if "counts" not in columns:
+        return trades  # No trade history yet, or the learner has not migrated it.
+    reason_column = "exit_reason" if "exit_reason" in columns else "NULL"
+    recorded_column = "recorded_at" if "recorded_at" in columns else "NULL"
+    # Old rows only have the close time. Leave the missing recording time unknown.
+    rows = connection.execute(f"""
+        SELECT instrument, side, opened_at, closed_at, net_return, {reason_column}
+        FROM fx_learner_trades
+        WHERE label = :book AND counts = 1 AND closed_at <= :now
+          AND ({recorded_column} IS NULL OR {recorded_column} <= :now)
+        ORDER BY closed_at DESC, intent_id DESC
+    """, {"book": BOOK, "now": now.isoformat()})
+    for pair, side, opened_at, closed_at, result, reason in rows:
+        if pair in PAIRS:
+            reason = reason if reason in ("stop", "target", "own close", "by hand", "other") else None
+            trades[pair].append(_ClosedTrade(side, opened_at, closed_at, result, reason))
+    return trades
+
+
+def _coin_trade_evidence(connection, coin, cutoff, funding_rows):
+    trades = []
+    position = "Position now: flat."
+    for opened, closed in _coin_trades(connection, coin, cutoff):
+        side, quantity, entry_price, _, opened_at, _ = opened
+        if closed is None:
+            position = f"Position now: {side} from {entry_price:.6g} since {opened_at[:10]}."
+            continue
+        _, _, price, cost, closed_at, reason = closed
+        _, move, costs = _trade_result(connection, coin, opened, price, cost, closed_at, funding_rows, cutoff)
+        result = (move - costs) / (quantity * entry_price)
+        trades.append(_ClosedTrade(side, opened_at, closed_at, result, _coin_exit_reason(reason)))
+    return position, trades
+
+
+def _coin_exit_reason(reason):
+    if reason in ("stop", "target", "stop or target reached"):
+        return reason
+    if reason.startswith("Opus: "):
+        return "own close"
+    if reason.startswith("risk limit: "):
+        return "risk limit"
+    if reason == "no decision for 3 days":
+        return "no recent decision"
+    return None
+
+
+def _closed_trades_line(trades):
+    recent = nlargest(5, trades, key=lambda trade: trade.closed_at)
+    past = []
+    for trade in recent:
+        elapsed = datetime.fromisoformat(trade.closed_at) - datetime.fromisoformat(trade.opened_at)
+        hours, minutes = divmod(elapsed // timedelta(minutes=1), 60)
+        reason = f", {trade.exit_reason}" if trade.exit_reason else ""
+        past.append(f"{trade.side} closed {trade.closed_at[:10]}, held {hours}h {minutes}m, "
+                    f"{trade.net_return:+.2%} after costs{reason}")
+    return "Your last closed trades: " + ("; ".join(past) or "none yet") + "."
+
+
+def _results_line(name, trades, scored):
+    count = sum(len(history) for history in trades.values())
+    if count:
+        wins = sum(trade.net_return > 0 for history in trades.values() for trade in history)
+        average = fsum(trade.net_return for history in trades.values() for trade in history) / count
+        results = f"{wins / count:.1%} won, {average:+.2%} average after costs"
+    else:
+        results = "win rate and average unavailable"
+    if scored:
+        predicted, actual, brier = _probability_scores(scored)
+        scores = f"{predicted:.1%} average chance up vs {actual:.1%} went up, Brier {brier:.4f} vs 0.25 for a coin toss"
+    else:
+        scores = "no scores yet"
+    small_sample = " (too few to judge)" if len(scored) < 20 else ""
+    trade_label = "trade" if count == 1 else "trades"
+    return f"{name} record: {count} closed {trade_label}, {results}. {len(scored)} scored decisions: {scores}{small_sample}."
 
 
 # One question to Claude, and a strict reading of the answer.
@@ -488,7 +578,8 @@ def close_at_stop(connection, coin, now):
         else:
             price = state.target_price
         _give_back_funding(connection, coin, closed_at)
-        _trade(connection, coin, "flat", price, closed_at.isoformat(), "stop or target reached")
+        reason = "stop" if (price - state.stop_price) * state.position_qty <= 0 else "target"
+        _trade(connection, coin, "flat", price, closed_at.isoformat(), reason, recorded_at=now.isoformat())
         return
 
 
@@ -545,9 +636,9 @@ def stop_and_target(side, price, volatility):
     return price * (1 - direction * STOP_MOVES * volatility), price * (1 + direction * TARGET_MOVES * volatility)
 
 
-def _trade(connection, coin, side, price, now_iso, reason, size=1.0, bracket=None):
+def _trade(connection, coin, side, price, now_iso, reason, size=1.0, bracket=None, recorded_at=None):
     execute_paper_trade(connection, predictor=BOOK, instrument=coin, target_side=side, price=price, now_iso=now_iso,
-                        reason=reason, size_fraction=size, bracket=bracket)
+                        reason=reason, size_fraction=size, bracket=bracket, recorded_at=recorded_at)
 
 
 # The report.
@@ -555,9 +646,11 @@ def _trade(connection, coin, side, price, now_iso, reason, size=1.0, bracket=Non
 def scored_decisions(connection, names, now):
     """(day, chance up, went up) for every decision that is 5 days old."""
     scored = []
+    cutoff = (now - HORIZON).isoformat()
     for name in names:
-        for day, decided_at, probability in connection.execute(
-                "SELECT day, decided_at, probability_up FROM opus_decisions WHERE instrument = ?", (name,)).fetchall():
+        for day, decided_at, probability in connection.execute("""
+                SELECT day, decided_at, probability_up FROM opus_decisions WHERE instrument = ? AND decided_at <= ?
+                """, (name, cutoff)):
             decided = datetime.fromisoformat(decided_at)
             start = price_after(connection, name, decided, now)
             end = price_after(connection, name, decided + HORIZON, now)
@@ -566,11 +659,16 @@ def scored_decisions(connection, names, now):
     return scored
 
 
+def _probability_scores(scored):
+    return (fmean(probability for _, probability, _ in scored),
+            fmean(up for _, _, up in scored),
+            fmean((probability - up) ** 2 for _, probability, up in scored))
+
+
 def _score_line(name, scored):
     if not scored:
         return f"{name}: nothing scored yet."
-    base = fmean(up for _, _, up in scored)
-    brier = fmean((probability - up) ** 2 for _, probability, up in scored)
+    _, base, brier = _probability_scores(scored)
     calls = [(probability > 0.5) == up for _, probability, up in scored if probability != 0.5]
     hits = f"{fmean(calls):.1%} of {len(calls)} calls right" if calls else "no call away from 50%"
     return (f"{name}: {len(scored)} scored, {hits}. Brier {brier:.4f}, always 50% {0.25:.4f}, "
@@ -579,37 +677,55 @@ def _score_line(name, scored):
 
 def _funding_rows(connection):
     # The read-only report also works before the first run has copied the old ledger.
-    if not _table_exists(connection, "paper_funding"):
-        return "SELECT 'opus' AS book, instrument, funding_time, amount FROM opus_funding"
-    return "SELECT book, instrument, funding_time, amount FROM paper_funding"
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(paper_funding)")}
+    if not columns:
+        return "SELECT 'opus' AS book, instrument, funding_time, amount, NULL AS recorded_at FROM opus_funding"
+    recorded = "recorded_at" if "recorded_at" in columns else "NULL AS recorded_at"
+    return f"SELECT book, instrument, funding_time, amount, {recorded} FROM paper_funding"
+
+
+def _coin_trades(connection, coin, cutoff=None):
+    sql = """SELECT side, qty, price, fee_cost + slippage_cost, executed_at, reason
+             FROM paper_trades WHERE predictor = ? AND instrument = ?"""
+    params = (BOOK, coin)
+    if cutoff is not None:
+        sql += " AND executed_at <= ? AND (recorded_at IS NULL OR recorded_at <= ?)"
+        params += (cutoff, cutoff)
+    opened = None
+    for row in connection.execute(sql + " ORDER BY id", params):
+        if row[0] == "flat":
+            if opened is not None:
+                yield opened, row
+            opened = None
+        else:
+            opened = row
+    if opened is not None:
+        yield opened, None
 
 
 def book_trades(connection):
     """(day opened, result before costs with funding, costs) of every trade. An open one counts at its last mark."""
     trades = []
+    funding_rows = _funding_rows(connection)
     for coin in COINS:
-        opened = None
-        rows = connection.execute("SELECT side, qty, price, fee_cost + slippage_cost, executed_at FROM paper_trades "
-                                  "WHERE predictor = ? AND instrument = ? ORDER BY id", (BOOK, coin)).fetchall()
-        for row in rows:
-            if row[0] != "flat":
-                opened = row
+        for opened, closed in _coin_trades(connection, coin):
+            if closed is None:
+                price = connection.execute("SELECT mark_price FROM paper_equity_curve WHERE predictor = ? AND instrument = ? "
+                                           "ORDER BY id DESC LIMIT 1", (BOOK, coin)).fetchone()[0]
+                trades.append(_trade_result(connection, coin, opened, price, 0.0, "still open", funding_rows))
             else:
-                trades.append(_trade_result(connection, coin, opened, row[2], row[3], row[4]))
-                opened = None
-        if opened:
-            price = connection.execute("SELECT mark_price FROM paper_equity_curve WHERE predictor = ? AND instrument = ? "
-                                       "ORDER BY id DESC LIMIT 1", (BOOK, coin)).fetchone()[0]
-            trades.append(_trade_result(connection, coin, opened, price, 0.0, "still open"))
+                trades.append(_trade_result(connection, coin, opened, closed[2], closed[3], closed[4], funding_rows))
     return trades
 
 
-def _trade_result(connection, coin, opened, exit_price, exit_cost, closed_at):
-    side, quantity, price, cost, opened_at = opened
+def _trade_result(connection, coin, opened, exit_price, exit_cost, closed_at, funding_rows, cutoff=None):
+    side, quantity, price, cost, opened_at, _ = opened
     # "still open" sorts after every date, so an open trade counts all the funding that is in its cash.
-    funding = connection.execute(f"SELECT total(amount) FROM ({_funding_rows(connection)}) "
-                                 "WHERE book = ? AND instrument = ? AND funding_time >= ? AND funding_time < ?",
-                                 (BOOK, coin, opened_at, closed_at)).fetchone()[0]
+    funding = connection.execute(f"""
+        SELECT total(amount) FROM ({funding_rows})
+        WHERE book = ? AND instrument = ? AND funding_time >= ? AND funding_time < ?
+          AND (? IS NULL OR recorded_at IS NULL OR recorded_at <= ?)
+    """, (BOOK, coin, opened_at, closed_at, cutoff, cutoff)).fetchone()[0]
     move = quantity * (exit_price - price) * (1 if side == "long" else -1)
     return opened_at[:10], move + funding, cost + exit_cost
 

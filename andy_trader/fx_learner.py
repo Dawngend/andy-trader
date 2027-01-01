@@ -35,6 +35,9 @@ _OPUS_REASONS = {
     "close": "Opus changed its decision; wait until the trade closes.",
     "flat": "Opus decided to stay out.",
 }
+_EXIT_REASONS = {0: "by hand", 1: "by hand", 2: "by hand", 3: "own close", 4: "stop", 5: "target"}
+_TRADE_DETAILS = {"gross_pnl": "REAL", "swap": "REAL", "commission": "REAL", "exit_reason": "TEXT",
+                  "recorded_at": "TEXT"}
 
 
 class _Skip(ValueError):
@@ -82,10 +85,11 @@ def init_tables(connection):
             intent_id INTEGER PRIMARY KEY, instrument TEXT NOT NULL, label TEXT NOT NULL,
             side TEXT NOT NULL, volume REAL NOT NULL, opened_at TEXT NOT NULL,
             closed_at TEXT NOT NULL, net_pnl REAL NOT NULL, net_return REAL NOT NULL,
-            counts INTEGER NOT NULL DEFAULT 1
+            counts INTEGER NOT NULL DEFAULT 1, gross_pnl REAL, swap REAL, commission REAL,
+            exit_reason TEXT, recorded_at TEXT
         )
     """)
-    _add_counts_column(connection)
+    _migrate_trades(connection)
     connection.execute("""
         CREATE TABLE IF NOT EXISTS fx_learner_decisions (
             decided_at TEXT NOT NULL, instrument TEXT NOT NULL, label TEXT, score REAL,
@@ -107,15 +111,16 @@ def init_tables(connection):
     """)
 
 
-def _add_counts_column(connection):
-    """Add the counts column to an older table and mark the forced closes, once."""
+def _migrate_trades(connection):
     columns = {row[1] for row in connection.execute("PRAGMA table_info(fx_learner_trades)")}
-    if "counts" in columns:
-        return
-    with connection:
-        connection.execute("ALTER TABLE fx_learner_trades ADD COLUMN counts INTEGER NOT NULL DEFAULT 1")
-        connection.execute("UPDATE fx_learner_trades SET counts = 0 WHERE intent_id BETWEEN ? AND ?",
-                           _FORCED_CLOSES)
+    if "counts" not in columns:
+        with connection:
+            connection.execute("ALTER TABLE fx_learner_trades ADD COLUMN counts INTEGER NOT NULL DEFAULT 1")
+            connection.execute("UPDATE fx_learner_trades SET counts = 0 WHERE intent_id BETWEEN ? AND ?",
+                               _FORCED_CLOSES)
+    for name, kind in _TRADE_DETAILS.items():
+        if name not in columns:
+            connection.execute(f"ALTER TABLE fx_learner_trades ADD COLUMN {name} {kind}")
 
 
 def _load_bars(connection, instrument, venue, limit, now):
@@ -311,9 +316,13 @@ def _finished_trade(deals, volume, filled_at, offset):
         return None
     starts = [_field(d, "time") for d in deals if _field(d, "entry") == 0]
     opened_at = mt5_collector.to_utc(min(starts), offset).isoformat() if starts else filled_at
-    closed = mt5_collector.to_utc(max(_field(d, "time") for d in exits), offset)
-    pnl = fsum(_field(d, k) or 0 for d in deals for k in ("profit", "swap", "commission", "fee"))
-    return opened_at, closed.isoformat(), pnl
+    # A position may close in several deals, even within the same second.
+    last = max(exits, key=lambda d: (_field(d, "time"), _field(d, "time_msc") or 0, _field(d, "ticket") or 0))
+    closed_at = mt5_collector.to_utc(_field(last, "time"), offset).isoformat()
+    gross = fsum(_field(d, "profit") or 0 for d in deals)
+    swap = fsum(_field(d, "swap") or 0 for d in deals)
+    commission = fsum(_field(d, k) or 0 for d in deals for k in ("commission", "fee"))
+    return opened_at, closed_at, gross, swap, commission, _EXIT_REASONS.get(_field(last, "reason"), "other")
 
 
 def _positive_spec_value(raw, field):
@@ -350,7 +359,7 @@ def _broker_spec(connection, instrument, config):
     )
 
 
-def _record_finished(connection, mt5, config, open_tickets, offset):
+def _record_finished(connection, mt5, config, open_tickets, offset, now):
     pending = connection.execute("""
         SELECT i.id, i.instrument, i.label, i.side, f.volume, f.fill_price, f.filled_at, f.position_ticket
         FROM fx_order_intents i JOIN fx_demo_fills f ON f.intent_id = i.id
@@ -365,7 +374,8 @@ def _record_finished(connection, mt5, config, open_tickets, offset):
         result = _finished_trade(deals or (), volume, filled_at, offset)
         if result is None:
             continue
-        opened_at, closed_at, pnl = result
+        opened_at, closed_at, gross, swap, commission, exit_reason = result
+        pnl = fsum((gross, swap, commission))
         try:
             spec = _broker_spec(connection, instrument, config)
         except _Skip as exc:
@@ -375,9 +385,11 @@ def _record_finished(connection, mt5, config, open_tickets, offset):
         notional = fx_sizing.notional_account(spec, volume, b2a)
         connection.execute("""
             INSERT INTO fx_learner_trades
-                (intent_id, instrument, label, side, volume, opened_at, closed_at, net_pnl, net_return)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (intent_id, instrument, label, side, volume, opened_at, closed_at, pnl, pnl / notional))
+                (intent_id, instrument, label, side, volume, opened_at, closed_at, net_pnl, net_return,
+                 gross_pnl, swap, commission, exit_reason, recorded_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (intent_id, instrument, label, side, volume, opened_at, closed_at, pnl, pnl / notional,
+              gross, swap, commission, exit_reason, now.isoformat()))
 
 
 def _record_account(connection, now, account, positions, config):
@@ -394,7 +406,7 @@ def _record_account(connection, now, account, positions, config):
           for p in positions if _field(p, "magic") == config["magic"] and _field(p, "symbol") in instruments])
 
 
-def _demo_snapshot(connection, config, offset):
+def _demo_snapshot(connection, config, offset, now):
     mt5 = mt5_collector._mt5()
     with mt5_collector.ready_terminal(mt5):
         account = mt5_demo_sender._require_demo_account(mt5)
@@ -404,7 +416,7 @@ def _demo_snapshot(connection, config, offset):
         held, blocked = _inventory(connection, positions, config)
         if offset is not None:
             with connection:
-                _record_finished(connection, mt5, config, {_field(p, "ticket") for p in positions}, offset)
+                _record_finished(connection, mt5, config, {_field(p, "ticket") for p in positions}, offset, now)
         return account, positions, held, blocked
 
 
@@ -508,7 +520,7 @@ def run_once(connection, config, now, server_utc_offset_hours):
     fx_orders.init_tables(connection)
     mt5_demo_sender.init_tables(connection)
     mt5_collector.initialize_spec_table(connection)
-    account, positions, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours)
+    account, positions, held, blocked = _demo_snapshot(connection, config, server_utc_offset_hours, now)
     opus_decides = "decided_by" in config["learner"]
     if opus_decides:
         opus_trader.create_decisions_table(connection)
