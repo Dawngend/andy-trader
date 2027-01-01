@@ -955,6 +955,52 @@ def test_never_invents_fill_price_or_volume_in_reconcile(db, tmp_path):
         assert db.execute("SELECT 1 FROM fx_demo_fills WHERE intent_id = ?", (intent_item["id"],)).fetchone() is None
 
 
+def test_reconcile_waits_when_positions_are_unavailable(db, tmp_path, monkeypatch):
+    cfg = make_config(tmp_path, reconcile_after_seconds=60)
+    intent = add_intent(db, slot="nopos|EUR-USD")
+    old_ts = (NOW - timedelta(seconds=120)).isoformat()
+    with db:
+        db.execute(
+            """
+            INSERT INTO fx_demo_orders (intent_id, status, created_at, updated_at, symbol, volume)
+            VALUES (?, 'sending', ?, ?, 'EURUSD', 0.10)
+            """,
+            (intent["id"], old_ts, old_ts),
+        )
+
+    fake = FakeMT5(deals=[])
+    monkeypatch.setattr(fake, "positions_get", lambda symbol=None: None)
+
+    assert mt5_demo_sender.reconcile(db, fake, cfg, NOW, 0) == {"filled": 0, "failed": 0}
+    status = db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (intent["id"],)).fetchone()[0]
+    assert status == "sending"
+    assert db.execute("SELECT 1 FROM fx_demo_fills WHERE intent_id = ?", (intent["id"],)).fetchone() is None
+
+    fake2 = FakeMT5(
+        positions=[
+            SimpleNamespace(
+                ticket=7202,
+                identifier=7202,
+                symbol="EURUSD",
+                volume=0.10,
+                price_open=1.10022,
+                comment=f"fxi{intent['id']}",
+            )
+        ]
+    )
+
+    assert mt5_demo_sender.reconcile(db, fake2, cfg, NOW + timedelta(seconds=60), 0) == {"filled": 1, "failed": 0}
+    fill = db.execute(
+        "SELECT position_ticket, fill_price FROM fx_demo_fills WHERE intent_id = ?",
+        (intent["id"],),
+    ).fetchone()
+    assert fill[0] == 7202
+    assert fill[1] == pytest.approx(1.10022)
+    status = db.execute("SELECT status FROM fx_demo_orders WHERE intent_id = ?", (intent["id"],)).fetchone()[0]
+    assert status == "filled"
+    assert not any(name == "order_send" for name, _ in fake2.calls)
+
+
 def test_send_one_rechecks_demo_and_kill_switch_right_before_order_send_and_skips_unauthorized(db, tmp_path):
     cfg = make_config(tmp_path)
 

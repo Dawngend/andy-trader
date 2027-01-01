@@ -821,7 +821,10 @@ def reconcile(
     # Deal times are broker server time, so the search window is shifted by the server offset.
     server_now = now_dt + timedelta(hours=float(server_utc_offset_hours))
     deals = mt5.history_deals_get(server_now - timedelta(days=1), server_now) or ()
-    positions = mt5.positions_get() or ()
+    positions = mt5.positions_get()
+    if positions is None:
+        # MT5 failed to list open positions; leave rows sending so the next run retries.
+        return counts
 
     for intent_id, row_symbol in stale:
         tag = intent_comment(intent_id)
