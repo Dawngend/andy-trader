@@ -215,8 +215,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     horizons = tuple(args.horizons.split(",")) if args.horizons else DEFAULT_HORIZONS
     requested_venues = tuple(args.venues.split(",")) if args.venues else SCHEDULED_VENUES
     database_path = default_database_path()
-    backed_off_venues: tuple[str, ...] = ()
-    venues = requested_venues
+    stale_hours = DEFAULT_VENUE_STALE_HOURS
+    probe_minutes = DEFAULT_VENUE_PROBE_INTERVAL_MINUTES
     if not args.venues:
         stale_hours = float(
             os.environ.get("CRYPTO_VENUE_STALE_HOURS", str(DEFAULT_VENUE_STALE_HOURS))
@@ -229,14 +229,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if stale_hours <= 0 or probe_minutes <= 0:
             raise ValueError("venue stale and probe intervals must be positive")
-        with connect(database_path) as connection:
-            venues, backed_off_venues = _venues_with_probe_backoff(
-                connection,
-                requested_venues,
-                now=datetime.now(UTC),
-                stale_after_hours=stale_hours,
-                probe_interval_minutes=probe_minutes,
-            )
     maximum_data_age_minutes = float(
         os.environ.get("CRYPTO_MAX_DATA_AGE_MINUTES", str(DEFAULT_MAX_DATA_AGE_MINUTES))
     )
@@ -256,16 +248,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     retrain_instruments = tuple(i.strip() for i in retrain_spec.split(",") if i.strip())
 
     stamp = datetime.now(UTC).isoformat(timespec="seconds")
-    _journal(
-        "cycle_started",
-        instruments=list(instruments),
-        intervals=list(intervals),
-        horizons=list(horizons),
-        requested_venues=list(requested_venues),
-        venues=list(venues),
-        backed_off_venues=list(backed_off_venues),
-    )
+    backed_off_venues: tuple[str, ...] = ()
+    venues = requested_venues
     try:
+        if not args.venues:
+            with connect(database_path) as connection:
+                venues, backed_off_venues = _venues_with_probe_backoff(
+                    connection,
+                    requested_venues,
+                    now=datetime.now(UTC),
+                    stale_after_hours=stale_hours,
+                    probe_interval_minutes=probe_minutes,
+                )
+        _journal(
+            "cycle_started",
+            instruments=list(instruments),
+            intervals=list(intervals),
+            horizons=list(horizons),
+            requested_venues=list(requested_venues),
+            venues=list(venues),
+            backed_off_venues=list(backed_off_venues),
+        )
         candles, problems = collect(
             instruments=instruments,
             intervals=intervals,
