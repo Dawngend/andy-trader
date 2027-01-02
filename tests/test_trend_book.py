@@ -341,3 +341,122 @@ def test_trend_funding_waits_for_the_rate_and_the_exact_hour_price(db, missing):
     trend_book.run_once(db, now=later)
     amount, = db.execute("SELECT amount FROM paper_funding").fetchone()
     assert amount == pytest.approx(-opened.qty * 110 * 0.01)
+
+
+def _capture_risk_checks(monkeypatch):
+    captured = {}
+    real_check = trend_book.check_and_enforce
+
+    def wrapper(*args, **kwargs):
+        decision = real_check(*args, **kwargs)
+        captured[(kwargs["predictor"], kwargs["instrument"])] = (kwargs.get("day_open_equity"), decision)
+        return decision
+
+    monkeypatch.setattr(trend_book, "check_and_enforce", wrapper)
+    return captured
+
+
+def _seed_overnight_long(db, book, *, instrument=INSTRUMENT):
+    midnight = NOW.replace(hour=0)
+    opened_at = midnight - timedelta(hours=12)
+    ended_at = midnight - timedelta(minutes=5)
+    execute_paper_trade(
+        db, predictor=book, instrument=instrument, target_side="long",
+        price=100.0, now_iso=opened_at.isoformat(), starting_cash=1000.0,
+        fee_bps=0.0, slippage_bps=0.0, reason="overnight entry",
+    )
+    mark_to_market(db, predictor=book, instrument=instrument, price=90.0,
+                   now_iso=opened_at.isoformat(), starting_cash=1000.0)
+    mark_to_market(db, predictor=book, instrument=instrument, price=100.0,
+                   now_iso=ended_at.isoformat(), starting_cash=1000.0)
+
+
+def test_overnight_loss_of_6pct_forces_trend40_exit_and_spares_nostop(db, monkeypatch):
+    for book in ("trend40", "trend40_nostop"):
+        _seed_overnight_long(db, book)
+    record(db, rising_closes() + [price_bar(price=94.0)])
+
+    checks = _capture_risk_checks(monkeypatch)
+    trend_book.run_once(db, now=NOW)
+
+    day_open, trend_decision = checks[("trend40", INSTRUMENT)]
+    assert day_open == pytest.approx(1000.0)
+    assert trend_decision.daily_loss_pct == pytest.approx(6.0)
+    assert trend_decision.allowed is False
+    trend_state = get_or_create_state(db, predictor="trend40", instrument=INSTRUMENT, now_iso=NOW.isoformat())
+    assert trend_state.position_qty == 0.0
+    trend_trades = db.execute(
+        "SELECT side, reason FROM paper_trades WHERE predictor = 'trend40' ORDER BY id"
+    ).fetchall()
+    assert [row["side"] for row in trend_trades] == ["long", "flat"]
+    assert trend_trades[-1]["reason"].startswith("trend40 RISK INTERLOCK forced exit: daily loss 6.00%")
+
+    nostop_open, nostop_decision = checks[("trend40_nostop", INSTRUMENT)]
+    assert nostop_open == pytest.approx(1000.0)
+    assert nostop_decision.daily_loss_pct == pytest.approx(6.0)
+    assert nostop_decision.allowed is True
+    nostop_state = get_or_create_state(db, predictor="trend40_nostop", instrument=INSTRUMENT, now_iso=NOW.isoformat())
+    assert nostop_state.position_qty == pytest.approx(10.0)
+    nostop_trades = db.execute(
+        "SELECT side FROM paper_trades WHERE predictor = 'trend40_nostop' ORDER BY id"
+    ).fetchall()
+    assert [row["side"] for row in nostop_trades] == ["long"]
+    assert db.execute(
+        "SELECT tripped FROM risk_kill_switch WHERE predictor = 'trend40_nostop' AND instrument = ?",
+        (INSTRUMENT,),
+    ).fetchone() is None
+
+
+def test_overnight_loss_of_4pct_keeps_both_books_open(db, monkeypatch):
+    for book in ("trend40", "trend40_nostop"):
+        _seed_overnight_long(db, book)
+    record(db, rising_closes() + [price_bar(price=96.0)])
+
+    checks = _capture_risk_checks(monkeypatch)
+    trend_book.run_once(db, now=NOW)
+
+    for book in ("trend40", "trend40_nostop"):
+        day_open, decision = checks[(book, INSTRUMENT)]
+        assert day_open == pytest.approx(1000.0)
+        assert decision.daily_loss_pct == pytest.approx(4.0)
+        assert decision.allowed is True
+        state = get_or_create_state(db, predictor=book, instrument=INSTRUMENT, now_iso=NOW.isoformat())
+        assert state.position_qty == pytest.approx(10.0)
+        trades = db.execute("SELECT side FROM paper_trades WHERE predictor = ? ORDER BY id", (book,)).fetchall()
+        assert [row["side"] for row in trades] == ["long"]
+
+
+def test_instrument_without_previous_equity_retains_first_day_behavior(db, monkeypatch):
+    other = "ETH-USD"
+    midnight = NOW.replace(hour=0)
+    _seed_overnight_long(db, "trend40", instrument=INSTRUMENT)
+    execute_paper_trade(
+        db, predictor="trend40", instrument=other, target_side="long",
+        price=100.0, now_iso=midnight.isoformat(), starting_cash=1000.0,
+        fee_bps=0.0, slippage_bps=0.0, reason="first day entry",
+    )
+    record(db, [daily(offset, 200 - offset, instrument=other) for offset in range(1, 42)]
+           + [price_bar(price=94.0, instrument=other, at=midnight)], at=midnight)
+
+    checks = _capture_risk_checks(monkeypatch)
+    trend_book.run_once(db, now=midnight)
+
+    # First mark at today's UTC midnight has no prior equity: daily loss is 0% and position stays open.
+    day_open, decision = checks[("trend40", other)]
+    assert day_open is None
+    assert decision.daily_loss_pct == pytest.approx(0.0)
+    assert decision.allowed is True
+    state = get_or_create_state(db, predictor="trend40", instrument=other, now_iso=midnight.isoformat())
+    assert state.position_qty == pytest.approx(10.0)
+
+    # Later the same day, today's midnight mark is excluded from prior-day lookup and used via fallback ($940 -> $883.60 = 6%).
+    record(db, [price_bar(price=88.36, instrument=other, at=NOW)], at=NOW)
+    trend_book.run_once(db, now=NOW)
+
+    day_open_later, decision_later = checks[("trend40", other)]
+    assert day_open_later is None
+    assert decision_later.daily_loss_pct == pytest.approx(6.0)
+    assert decision_later.allowed is False
+    state_after = get_or_create_state(db, predictor="trend40", instrument=other, now_iso=NOW.isoformat())
+    assert state_after.position_qty == 0.0
+

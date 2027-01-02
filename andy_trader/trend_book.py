@@ -125,6 +125,18 @@ def _has_traded(connection: sqlite3.Connection, book: str, instrument: str) -> b
     ).fetchone() is not None
 
 
+def _previous_day_equity(
+    connection: sqlite3.Connection, book: str, instrument: str, *, day_start_iso: str
+) -> float | None:
+    row = connection.execute(
+        "SELECT equity FROM paper_equity_curve "
+        "WHERE predictor = ? AND instrument = ? AND recorded_at < ? "
+        "ORDER BY recorded_at DESC, id DESC LIMIT 1",
+        (book, instrument, day_start_iso),
+    ).fetchone()
+    return float(row[0]) if row is not None else None
+
+
 def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> None:
     initialize_trend_book(connection)
     initialize_portfolio(connection)
@@ -132,6 +144,7 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
     moment = (now or datetime.now(UTC)).astimezone(UTC)
     moment_iso = moment.isoformat()
     today = moment.date().isoformat()
+    day_start_iso = moment.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
 
     # Record the start even when there are no fresh quotes on the first run.
     started = connection.execute(
@@ -170,6 +183,9 @@ def run_once(connection: sqlite3.Connection, *, now: datetime | None = None) -> 
             decision = check_and_enforce(connection, predictor=book, instrument=instrument,
                                           starting_cash=starting_cash, now_iso=moment_iso,
                                           current_equity=max(0.0, state.cash + state.position_qty * price),
+                                          day_open_equity=_previous_day_equity(
+                                              connection, book, instrument, day_start_iso=day_start_iso
+                                          ),
                                           limits=NO_DAILY_STOP_LIMITS if book == NO_DAILY_STOP_BOOK else DEFAULT_LIMITS)
             if not decision.allowed:
                 if state.position_qty:
